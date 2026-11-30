@@ -126,6 +126,7 @@ fun AppSettings.toSafeJson(): JSONObject = JSONObject().apply {
             put("preloadNextChapter", translation.preloadNextChapter)
             put("autoTranslateUpdates", translation.autoTranslateUpdates)
             put("translateTitles", translation.translateTitles)
+            put("preReadIdiomsBeforeTranslate", translation.preReadIdiomsBeforeTranslate)
         },
     )
     put(
@@ -195,6 +196,7 @@ fun JSONObject.toAppSettings(primaryKey: String, backupKey: String): AppSettings
         preloadNextChapter = t.optBoolean("preloadNextChapter", def.translation.preloadNextChapter),
         autoTranslateUpdates = t.optBoolean("autoTranslateUpdates", def.translation.autoTranslateUpdates),
         translateTitles = t.optBoolean("translateTitles", def.translation.translateTitles),
+        preReadIdiomsBeforeTranslate = t.optBoolean("preReadIdiomsBeforeTranslate", def.translation.preReadIdiomsBeforeTranslate),
     )
 
     val browser = if (b == null) def.browser else BrowserPrefs(

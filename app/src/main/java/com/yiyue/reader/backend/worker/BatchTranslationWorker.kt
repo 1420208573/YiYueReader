@@ -25,6 +25,7 @@ import com.yiyue.reader.domain.contract.BatchTranslationScheduler
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
 import com.yiyue.reader.domain.model.ContentBlock
+import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
 import java.util.UUID
@@ -94,12 +95,35 @@ class BatchTranslationWorker(
                     setForeground(buildForegroundInfo(record.job.bookTitle, chTitle, done, total))
                 }
 
+                // 若开启了开翻前预读，后台锁屏队列静默提取本章语境俚语作为本章临时参考（若本书尚无世界观则自动初始化），不阻塞无人值守任务
+                val autoExtraTerms = if (AppContainer.settings.settings.value.translation.preReadIdiomsBeforeTranslate) {
+                    runCatching {
+                        val preRes = AppContainer.glossary.preReadChapter(record.job.bookId, chIdx, forceRefresh = false)
+                        if (db.getBook(record.job.bookId)?.worldviewNote.isNullOrBlank() && preRes.worldviewDelta.isNotBlank()) {
+                            runCatching { AppContainer.glossary.evolveWorldviewWithDelta(record.job.bookId, preRes.worldviewDelta) }
+                        }
+                        preRes.terms.map { cand ->
+                            GlossaryEntry(
+                                id = "temp-${UUID.randomUUID()}",
+                                bookId = record.job.bookId,
+                                original = cand.original,
+                                translation = cand.contextualMeaning,
+                                category = cand.category,
+                                note = cand.buildNote(),
+                            )
+                        }
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+
                 var chapterFailed = false
                 AppContainer.translation.translateChapter(
                     bookId = record.job.bookId,
                     chapterIndex = chIdx,
                     startParagraph = 0,
                     onlyMissing = record.skipTranslated,
+                    extraTerms = autoExtraTerms,
                 ).collect { ev ->
                     if (ev is TranslationEvent.Failed) {
                         chapterFailed = true

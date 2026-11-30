@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -133,11 +134,13 @@ import coil.compose.AsyncImage
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.ChapterContent
+import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.DisplayMode
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PageMode
+import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.ReaderFont
 import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
@@ -542,6 +545,42 @@ fun ReaderScreen(
                 )
             }
 
+            // 第一步（开翻前预读提取）：顶部轻量状态胶囊，随时可点「跳过直翻」不阻塞阅读
+            if (uiState.isPreReading) {
+                val topPad = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = topPad + 10.dp, start = 16.dp, end = 16.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    color = palette.surface.copy(alpha = 0.96f),
+                    shadowElevation = 6.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = palette.accent,
+                        )
+                        Text(
+                            text = "AI 正在预读本章黑话俚语与设定…",
+                            fontSize = 12.sp,
+                            color = palette.textPrimary,
+                        )
+                        TextButton(
+                            onClick = { vm.skipPreReadAndTranslate() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text("跳过直翻", fontSize = 12.sp, color = palette.accent)
+                        }
+                    }
+                }
+            }
+
             // 屏幕最底端一行极细小字：章节名 · 进度% · 时间 · 电量（点击亦可呼出控制面板）
             Row(
                 modifier = Modifier
@@ -663,6 +702,8 @@ fun ReaderScreen(
                 readingPrefs = readingPrefs,
                 progressFraction = currentProgress.third,
                 isTranslating = uiState.isTranslating,
+                isPreReading = uiState.isPreReading,
+                preReadEnabled = settings.translation.preReadIdiomsBeforeTranslate,
                 isRepairingSite = uiState.isRepairingSite,
                 doneCount = uiState.doneCount,
                 totalCount = uiState.totalCount,
@@ -698,6 +739,17 @@ fun ReaderScreen(
                     }
                 },
                 onToggleTranslate = { vm.toggleTranslate(currentProgress.first) },
+                onTriggerPreRead = {
+                    showControls = false
+                    vm.triggerManualPreRead(currentProgress.first)
+                },
+                onTogglePreReadPref = { enabled ->
+                    scope.launch {
+                        AppContainer.settings.update {
+                            it.copy(translation = it.translation.copy(preReadIdiomsBeforeTranslate = enabled))
+                        }
+                    }
+                },
                 onAiRepair = { showControls = false; vm.repairChapterWithAi() },
                 onRefetchChapter = { showControls = false; vm.refetchCurrentChapter() },
                 onResetSiteRule = { showControls = false; vm.resetSiteRuleAndRefetch() },
@@ -957,6 +1009,24 @@ fun ReaderScreen(
                 }
             }
         }
+    }
+
+    // 新章开翻前「第一步：黑话/俚语/双关语与世界观生长增量」审校确认弹窗
+    uiState.preReadResult?.let { preResult ->
+        PreReadConfirmDialog(
+            result = preResult,
+            hasExistingWorldview = !uiState.book?.worldviewNote.isNullOrBlank(),
+            onConfirm = { selectedTerms, saveToBookGlossary, applyDelta, editedDelta ->
+                vm.confirmPreRead(
+                    selectedTerms = selectedTerms,
+                    saveToBookGlossary = saveToBookGlossary,
+                    applyWorldviewDelta = applyDelta,
+                    editedWorldviewDelta = editedDelta,
+                )
+            },
+            onSkip = { vm.skipPreReadAndTranslate() },
+            onDismiss = { vm.dismissPreReadDialog() },
+        )
     }
 }
 
@@ -1265,6 +1335,8 @@ private fun ReaderControlSheet(
     readingPrefs: ReadingPrefs,
     progressFraction: Float,
     isTranslating: Boolean,
+    isPreReading: Boolean,
+    preReadEnabled: Boolean,
     isRepairingSite: Boolean,
     doneCount: Int,
     totalCount: Int,
@@ -1274,6 +1346,8 @@ private fun ReaderControlSheet(
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
     onToggleTranslate: () -> Unit,
+    onTriggerPreRead: () -> Unit,
+    onTogglePreReadPref: (Boolean) -> Unit,
     onAiRepair: () -> Unit,
     onRefetchChapter: () -> Unit,
     onResetSiteRule: () -> Unit,
@@ -1339,6 +1413,37 @@ private fun ReaderControlSheet(
                     enabled = chapter.hasNext,
                     modifier = Modifier.weight(1f),
                 ) { Text("下一章") }
+            }
+
+            // 第一步语境预读快捷栏：手动预读本章黑话俚语/世界观增量 + 新章自动预读开关
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = onTriggerPreRead,
+                    enabled = !isPreReading,
+                    modifier = Modifier.weight(1.35f),
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (isPreReading) "预读提取中…" else "预读本章黑话与设定",
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                    )
+                }
+                FilterChip(
+                    selected = preReadEnabled,
+                    onClick = { onTogglePreReadPref(!preReadEnabled) },
+                    label = { Text("新章自动预读", fontSize = 12.sp, maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.accent,
+                        selectedLabelColor = palette.onAccent,
+                    ),
+                )
             }
 
             // 显示模式：纯净中文 / 上下双语 / 仅原文
@@ -1646,4 +1751,228 @@ private fun copyFontToPrivateDir(context: Context, uri: Uri): Pair<String, Strin
         } ?: return null
         dest.absolutePath to displayName.substringBeforeLast('.')
     }.getOrNull()
+}
+
+@Composable
+private fun PreReadConfirmDialog(
+    result: ChapterPreReadResult,
+    hasExistingWorldview: Boolean,
+    onConfirm: (
+        selectedTerms: List<PreReadTermCandidate>,
+        saveToBookGlossary: Boolean,
+        applyWorldviewDelta: Boolean,
+        editedWorldviewDelta: String,
+    ) -> Unit,
+    onSkip: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalYiYuePalette.current
+    var itemsState by remember(result.terms) {
+        mutableStateOf(result.terms.map { it to true })
+    }
+    var saveToBookGlossary by remember { mutableStateOf(true) }
+    var applyDelta by remember(result.worldviewDelta) {
+        mutableStateOf(result.worldviewDelta.isNotBlank())
+    }
+    var editedDelta by remember(result.worldviewDelta) {
+        mutableStateOf(result.worldviewDelta)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("开翻前语境与黑话预读", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "扫一眼勾选认可的词条与设定，AI 将严格按此语境精翻本章",
+                    fontSize = 11.5.sp,
+                    color = palette.textSecondary,
+                )
+            }
+        },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(370.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (result.worldviewDelta.isNotBlank()) {
+                    item(key = "preread_worldview_delta") {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.surfaceVariant.copy(alpha = 0.72f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = applyDelta,
+                                        onCheckedChange = { applyDelta = it },
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (hasExistingWorldview) "🌱 发现新设定 / 新角色口吻" else "🌍 初始化本书世界观与口吻设定",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textPrimary,
+                                        )
+                                        Text(
+                                            text = if (hasExistingWorldview) "将浓缩合并进本书设定集（自动控长 ≤650字）" else "翻译每段时自动置顶参考",
+                                            fontSize = 11.sp,
+                                            color = palette.textSecondary,
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = editedDelta,
+                                    onValueChange = { editedDelta = it },
+                                    minLines = 2,
+                                    maxLines = 5,
+                                    label = { Text("世界观 / 角色口吻内容（可微调）", fontSize = 11.5.sp) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (itemsState.isNotEmpty()) {
+                    item(key = "preread_scope_row") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = saveToBookGlossary,
+                                onClick = { saveToBookGlossary = true },
+                                label = { Text("存入本书词典", fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = palette.accent,
+                                    selectedLabelColor = palette.onAccent,
+                                ),
+                            )
+                            FilterChip(
+                                selected = !saveToBookGlossary,
+                                onClick = { saveToBookGlossary = false },
+                                label = { Text("仅本章临时生效", fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = palette.accent,
+                                    selectedLabelColor = palette.onAccent,
+                                ),
+                            )
+                        }
+                    }
+
+                    items(itemsState.size) { idx ->
+                        val (cand, checked) = itemsState[idx]
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.surface,
+                            tonalElevation = 1.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { c ->
+                                            itemsState = itemsState.toMutableList().apply {
+                                                this[idx] = cand to c
+                                            }
+                                        },
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = cand.original,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.textPrimary,
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(5.dp),
+                                                color = palette.surfaceVariant,
+                                            ) {
+                                                Text(
+                                                    text = cand.category.label,
+                                                    fontSize = 10.5.sp,
+                                                    color = palette.textSecondary,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                        if (cand.literalTrap.isNotBlank()) {
+                                            Text(
+                                                text = "勿直译为：${cand.literalTrap}",
+                                                fontSize = 11.5.sp,
+                                                color = palette.quoteBar,
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = cand.contextualMeaning,
+                                    onValueChange = { newMeaning ->
+                                        itemsState = itemsState.toMutableList().apply {
+                                            this[idx] = cand.copy(contextualMeaning = newMeaning) to checked
+                                        }
+                                    },
+                                    label = { Text("本章准确意思（可改）", fontSize = 11.5.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (cand.explanation.isNotBlank()) {
+                                    Text(
+                                        text = cand.explanation,
+                                        fontSize = 11.5.sp,
+                                        color = palette.textSecondary,
+                                    )
+                                }
+                                if (cand.sampleQuote.isNotBlank()) {
+                                    Text(
+                                        text = "原句：${cand.sampleQuote}",
+                                        fontSize = 11.sp,
+                                        color = palette.textSecondary.copy(alpha = 0.8f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val chosen = itemsState.filter { it.second && it.first.contextualMeaning.isNotBlank() }.map { it.first }
+                    onConfirm(chosen, saveToBookGlossary, applyDelta, editedDelta.trim())
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accent,
+                    contentColor = palette.onAccent,
+                ),
+            ) {
+                Text("采纳并开始精翻")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onSkip) {
+                Text("跳过直翻")
+            }
+        },
+    )
 }

@@ -95,6 +95,7 @@ class RealSettingsRepository(
     override suspend fun exportShareable(target: Uri): String = withContext(Dispatchers.IO) {
         val patches = db.listSitePatches()
         val publicGlossary = db.listAllPublicGlossaryWithMeta()
+        val publicWorldviews = db.listBooks().filter { !it.isPrivate && !it.worldviewNote.isNullOrBlank() }
         val root = JSONObject().apply {
             put("type", "yiyue_share_v1")
             put("exportedAt", System.currentTimeMillis())
@@ -107,6 +108,21 @@ class RealSettingsRepository(
                                 put("hostname", p.hostname)
                                 put("ruleJson", p.ruleJson)
                                 put("reason", p.reason)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "worldviews",
+                JSONArray().apply {
+                    publicWorldviews.forEach { b ->
+                        put(
+                            JSONObject().apply {
+                                put("bookId", b.id)
+                                put("sourceUrl", SiteRules.cleanUrl(b.sourceUrl))
+                                put("titleOriginal", b.titleOriginal)
+                                put("worldviewNote", b.worldviewNote)
                             },
                         )
                     }
@@ -136,7 +152,7 @@ class RealSettingsRepository(
             out.write(root.toString(2).toByteArray(Charsets.UTF_8))
         } ?: error("无法写入分享文件")
 
-        "已生成脱敏分享包（含 ${patches.size} 条站点规则、${publicGlossary.size} 条公开词典，已自动剔除密钥与私密记录）"
+        "已生成脱敏分享包（含 ${patches.size} 条站点规则、${publicWorldviews.size} 本世界观设定、${publicGlossary.size} 条公开词典，已自动剔除密钥与私密记录）"
     }
 
     override suspend fun exportFullBackup(target: Uri): String = withContext(Dispatchers.IO) {
@@ -201,6 +217,7 @@ class RealSettingsRepository(
                     put("readingChapterIndex", b.readingChapterIndex)
                     put("readingParagraphIndex", b.readingParagraphIndex)
                     put("readingScrollOffset", b.readingScrollOffset)
+                    if (!b.worldviewNote.isNullOrBlank()) put("worldviewNote", b.worldviewNote)
                     if (b.readingChapterTitle != null) put("readingChapterTitle", b.readingChapterTitle)
                     put("lastReadAt", b.lastReadAt)
                     put(
@@ -258,8 +275,26 @@ class RealSettingsRepository(
         }
 
         if (root.optString("type") == "yiyue_share_v1") {
-            val gArr = root.optJSONArray("glossary") ?: JSONArray()
             val allLocalBooks = db.listBooks()
+            val wvArr = root.optJSONArray("worldviews") ?: JSONArray()
+            var wvCount = 0
+            for (i in 0 until wvArr.length()) {
+                val w = wvArr.optJSONObject(i) ?: continue
+                val rawBookId = w.optString("bookId", "")
+                val srcUrl = w.optString("sourceUrl", "")
+                val origTitle = w.optString("titleOriginal", "")
+                val wvNote = w.optString("worldviewNote", "").trim()
+                if (wvNote.isEmpty()) continue
+                val matchedBook = (if (rawBookId.isNotEmpty()) db.getBook(rawBookId) else null)
+                    ?: (if (srcUrl.isNotEmpty()) db.findBookBySourceUrl(srcUrl) else null)
+                    ?: (if (origTitle.isNotEmpty()) allLocalBooks.firstOrNull { it.titleOriginal.equals(origTitle, ignoreCase = true) } else null)
+                if (matchedBook != null && matchedBook.worldviewNote.isNullOrBlank()) {
+                    db.updateBookWorldview(matchedBook.id, wvNote)
+                    wvCount++
+                }
+            }
+
+            val gArr = root.optJSONArray("glossary") ?: JSONArray()
             var gCount = 0
             for (i in 0 until gArr.length()) {
                 val g = gArr.optJSONObject(i) ?: continue
@@ -275,21 +310,22 @@ class RealSettingsRepository(
                     ?: (if (origTitle.isNotEmpty()) allLocalBooks.firstOrNull { it.titleOriginal.equals(origTitle, ignoreCase = true) } else null)
 
                 if (matchedBook != null) {
+                    val prev = db.findGlossaryEntry(matchedBook.id, orig)
                     db.upsertGlossary(
                         GlossaryEntry(
-                            id = UUID.randomUUID().toString(),
+                            id = prev?.id ?: UUID.randomUUID().toString(),
                             bookId = matchedBook.id,
                             original = orig,
                             translation = trans,
                             category = runCatching { GlossaryCategory.valueOf(g.optString("category")) }.getOrDefault(GlossaryCategory.CHARACTER),
-                            gender = g.optNullableString("gender")?.let { runCatching { Gender.valueOf(it) }.getOrNull() },
-                            note = g.optString("note", ""),
+                            gender = g.optNullableString("gender")?.let { runCatching { Gender.valueOf(it) }.getOrNull() } ?: prev?.gender,
+                            note = g.optString("note", "").ifBlank { prev?.note.orEmpty() },
                         ),
                     )
                     gCount++
                 }
             }
-            return@withContext "已导入脱敏分享包：$importedPatches 条站点规则，$gCount 条匹配到本地书籍的词典"
+            return@withContext "已导入脱敏分享包：$importedPatches 条站点规则，$wvCount 本世界观设定，$gCount 条匹配到本地书籍的词典"
         }
 
         val tagsArr = root.optJSONArray("tags") ?: JSONArray()
@@ -331,6 +367,7 @@ class RealSettingsRepository(
                 readingParagraphIndex = obj.optInt("readingParagraphIndex", 0),
                 readingScrollOffset = obj.optInt("readingScrollOffset", 0),
                 inShelf = obj.optBoolean("inShelf", true),
+                worldviewNote = obj.optNullableString("worldviewNote"),
                 readingChapterTitle = obj.optNullableString("readingChapterTitle"),
                 lastReadAt = obj.optLong("lastReadAt", System.currentTimeMillis()),
             )

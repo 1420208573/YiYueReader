@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -89,6 +90,9 @@ fun GlossaryScreen(
 
     var selectedCategory by remember { mutableStateOf<GlossaryCategory?>(null) }
     var isScanning by remember { mutableStateOf(false) }
+    var isGeneratingWorldview by remember { mutableStateOf(false) }
+    var worldviewExpanded by remember { mutableStateOf(false) }
+    var showWorldviewEditor by remember { mutableStateOf(false) }
     var scannedCandidates by remember { mutableStateOf<List<GlossaryCandidate>?>(null) }
     var editingEntry by remember { mutableStateOf<GlossaryEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -105,7 +109,7 @@ fun GlossaryScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("角色与专有名词词典", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text("世界观与专属词典", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                         book?.let {
                             Text(
                                 text = it.displayTitle,
@@ -183,11 +187,11 @@ fun GlossaryScreen(
                             color = palette.onAccent,
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("AI 正在扫描前几章人物…")
+                        Text("AI 正在扫描前几章人物与世界观…")
                     } else {
                         Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("AI 扫描前几章自动提取角色与译名")
+                        Text("AI 扫描前几章提取角色译名与世界观")
                     }
                 }
 
@@ -208,10 +212,10 @@ fun GlossaryScreen(
                             scope.launch {
                                 val text = AppContainer.glossary.exportAsText(bookId)
                                 if (text.isBlank()) {
-                                    snackbarHostState.showSnackbar("当前词典为空")
+                                    snackbarHostState.showSnackbar("当前设定与词典为空")
                                 } else {
                                     clipboard.setText(AnnotatedString(text))
-                                    snackbarHostState.showSnackbar("已复制整套词典（共 ${entries.size} 条）")
+                                    snackbarHostState.showSnackbar("已复制本书世界观与词典（共 ${entries.size} 条词条）")
                                 }
                             }
                         },
@@ -257,16 +261,129 @@ fun GlossaryScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 84.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // 置顶卡片：本书专属《世界观背景、人物口吻与行文基调设定集》
+                item(key = "worldview_bible_card") {
+                    val wvText = book?.worldviewNote?.trim().orEmpty()
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = palette.surface),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "🌍 世界观与人物口吻设定集",
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = palette.surfaceVariant,
+                                ) {
+                                    Text(
+                                        text = if (wvText.isEmpty()) "未建立" else "${wvText.length}/650字",
+                                        fontSize = 11.sp,
+                                        color = palette.textSecondary,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+
+                            if (wvText.isEmpty()) {
+                                Text(
+                                    text = "记录本书【世界观背景 + 主角说话口吻 + 行文基调】，每次翻译自动顶在系统提示词最前面，并随后续章节自动浓缩生长，彻底告别机翻感。",
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp,
+                                    color = palette.textSecondary,
+                                )
+                            } else {
+                                Text(
+                                    text = wvText,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
+                                    color = palette.textPrimary,
+                                    maxLines = if (worldviewExpanded) Int.MAX_VALUE else 5,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { worldviewExpanded = !worldviewExpanded },
+                                )
+                                if (wvText.lines().size > 4 || wvText.length > 140) {
+                                    Text(
+                                        text = if (worldviewExpanded) "收起 ▲" else "点击展开完整设定 ▼",
+                                        fontSize = 11.5.sp,
+                                        color = palette.accent,
+                                        modifier = Modifier.clickable { worldviewExpanded = !worldviewExpanded },
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (isGeneratingWorldview) return@OutlinedButton
+                                        scope.launch {
+                                            isGeneratingWorldview = true
+                                            try {
+                                                AppContainer.glossary.generateOrRefreshWorldview(bookId, 3)
+                                                worldviewExpanded = true
+                                                snackbarHostState.showSnackbar("已提炼本书世界观与人物口吻设定集")
+                                            } catch (e: Exception) {
+                                                snackbarHostState.showSnackbar("生成失败：${e.message ?: "请先打开正文或检查接口配置"}")
+                                            } finally {
+                                                isGeneratingWorldview = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !isGeneratingWorldview,
+                                    modifier = Modifier.weight(1.2f),
+                                ) {
+                                    if (isGeneratingWorldview) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("提炼中…", fontSize = 12.5.sp)
+                                    } else {
+                                        Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(if (wvText.isEmpty()) "AI 自动提取设定" else "AI 刷新设定", fontSize = 12.5.sp)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { showWorldviewEditor = true },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Rounded.Edit, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("手动编辑", fontSize = 12.5.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (filtered.isEmpty()) {
                     item {
                         Box(
                             modifier = Modifier
-                                .fillParentMaxHeight(0.55f)
-                                .fillMaxWidth(),
+                                .fillMaxWidth()
+                                .padding(vertical = 42.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "暂无词条，可点上方「AI 自动提取」或粘贴已有译名表",
+                                text = "暂无词条，可点上方「AI 扫描提取」或开启新章俚语自动预读",
                                 fontSize = 13.5.sp,
                                 color = palette.textSecondary,
                             )
@@ -349,6 +466,21 @@ fun GlossaryScreen(
         }
     }
 
+    // 手动编辑本书《世界观与人物口吻设定集》弹窗
+    if (showWorldviewEditor) {
+        WorldviewEditorDialog(
+            initialText = book?.worldviewNote.orEmpty(),
+            onSave = { updated ->
+                scope.launch {
+                    AppContainer.glossary.saveWorldview(bookId, updated)
+                    snackbarHostState.showSnackbar("已保存本书世界观与人物口吻设定集")
+                }
+                showWorldviewEditor = false
+            },
+            onDismiss = { showWorldviewEditor = false },
+        )
+    }
+
     // AI 预扫描待确认弹窗
     scannedCandidates?.let { candidates ->
         CandidateConfirmDialog(
@@ -411,7 +543,7 @@ fun GlossaryScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "每行一条，支持格式：\nAlice = 爱丽丝 #女 // 女主\nSilver Crown : 银冠",
+                        text = "每行一条，支持格式：\nAlice = 爱丽丝 #女 // 说话简短冷酷\nToo Blue = 筋疲力竭 #俚语 // 神经连接过载\nDeck : 神经接入舱 #设定",
                         fontSize = 12.sp,
                         color = palette.textSecondary,
                     )
@@ -420,7 +552,7 @@ fun GlossaryScreen(
                         onValueChange = { text = it },
                         minLines = 5,
                         maxLines = 10,
-                        placeholder = { Text("粘贴角色译名对照表…") },
+                        placeholder = { Text("粘贴角色译名或黑话俚语对照表…") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -442,6 +574,63 @@ fun GlossaryScreen(
             },
         )
     }
+}
+
+@Composable
+private fun WorldviewEditorDialog(
+    initialText: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalYiYuePalette.current
+    var draft by remember(initialText) { mutableStateOf(initialText) }
+    val template = """
+        1. 世界观背景：（例如：近未来赛博朋克世界，人类与脑机接口高度结合，底层黑客在夹缝求生）
+        2. 人物口吻：（例如：主角 Leo 疲惫愤世嫉俗，对话简短粗糙；AI Seraph 用词极度精确冰冷）
+        3. 行文基调：（例如：冷峻、充满科技疏离感，对话自然接地气）
+    """.trimIndent()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑世界观与人物口吻设定集") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "建议控制在 500~700 字内（当前 ${draft.length} 字）",
+                        fontSize = 12.sp,
+                        color = if (draft.length > 750) palette.quoteBar else palette.textSecondary,
+                    )
+                    if (draft.isBlank()) {
+                        TextButton(
+                            onClick = { draft = template },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) {
+                            Text("填入模板", fontSize = 12.sp)
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    minLines = 7,
+                    maxLines = 12,
+                    placeholder = { Text(template, fontSize = 12.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(draft) }) { Text("保存设定") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
 }
 
 @Composable
@@ -487,6 +676,7 @@ private fun CandidateConfirmDialog(
                                         text = buildString {
                                             append(cand.category.label)
                                             cand.gender?.let { append(" · ${it.label}") }
+                                            if (cand.evidence.isNotBlank()) append(" · ${cand.evidence}")
                                         },
                                         fontSize = 11.5.sp,
                                     )
@@ -541,14 +731,14 @@ private fun EntryEditorDialog(
                 OutlinedTextField(
                     value = original,
                     onValueChange = { original = it },
-                    label = { Text("外文原名") },
+                    label = { Text("外文原词 / 原名（如 Too Blue / Leo）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = translation,
                     onValueChange = { translation = it },
-                    label = { Text("中文译名") },
+                    label = { Text("中文译名 / 语境真实含义") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -573,7 +763,7 @@ private fun EntryEditorDialog(
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
-                    label = { Text("备注（可选）") },
+                    label = { Text("口吻或语境备注（如：说话简短冷酷 / 勿直译为甲板）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

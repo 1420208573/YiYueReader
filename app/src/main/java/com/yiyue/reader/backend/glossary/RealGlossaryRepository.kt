@@ -7,13 +7,17 @@ import com.yiyue.reader.backend.translator.LlmHttpClient
 import com.yiyue.reader.backend.translator.LlmRefusalException
 import com.yiyue.reader.domain.contract.GlossaryRepository
 import com.yiyue.reader.domain.contract.SettingsRepository
+import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.Gender
 import com.yiyue.reader.domain.model.GlossaryCandidate
 import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
+import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.TextKind
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -26,6 +30,8 @@ class RealGlossaryRepository(
     private val llmClient: LlmHttpClient,
     private val extractorProvider: () -> NovelExtractorService,
 ) : GlossaryRepository {
+
+    private val preReadCache = ConcurrentHashMap<String, ChapterPreReadResult>()
 
     override fun observeEntries(bookId: String): Flow<List<GlossaryEntry>> =
         db.observe(YiYueDatabase.T_GLOSSARY) { it.listGlossary(bookId) }
@@ -46,29 +52,7 @@ class RealGlossaryRepository(
             }
 
             val book = db.getBook(bookId) ?: return@withContext emptyList()
-            val chapters = db.listChapters(bookId)
-            val totalAvailable = chapters.size.coerceAtLeast(book.totalChapters).coerceAtLeast(1)
-            // 优先从第 0 章扫前几章；若前几章没抓下来且当前正在读后面的章节，也把当前已抓章节纳入样本
-            val indicesToTry = linkedSetOf<Int>().apply {
-                for (i in 0 until minOf(chapterCount.coerceAtLeast(1), totalAvailable)) add(i)
-                add(book.readingChapterIndex.coerceIn(0, totalAvailable - 1))
-            }
-
-            val allParagraphs = mutableListOf<String>()
-            for (idx in indicesToTry) {
-                val meta = db.getChapterFetchMeta(bookId, idx)
-                if (meta != null && !meta.fetched && meta.url.startsWith("http")) {
-                    runCatching { extractorProvider().fetchAndSaveChapter(bookId, idx, meta.url) }
-                }
-                val ch = db.loadChapterContent(bookId, idx) ?: continue
-                for (b in ch.blocks) {
-                    if (b is ContentBlock.Text && b.kind != TextKind.DIVIDER && b.original.isNotBlank()) {
-                        allParagraphs.add(b.original)
-                    }
-                }
-                if (allParagraphs.sumOf { it.length } >= 7000) break
-            }
-
+            val allParagraphs = collectBookSampleParagraphs(bookId, chapterCount, maxChars = 7000)
             if (allParagraphs.isEmpty()) {
                 throw IllegalStateException("未读取到正文章节内容，请先打开任意一章加载正文后再试")
             }
@@ -89,6 +73,8 @@ class RealGlossaryRepository(
                     systemPrompt = sysPrompt,
                     userPrompt = fullPrompt,
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (refusal: LlmRefusalException) {
                 // 二次防拒翻兜底：若原文含成人/敏感描写导致模型拒答或返回空串，本地提取高频专有名词与安全短上下文再交由 AI 识别译名！
                 val sanitizedDigest = buildSanitizedProperNounDigest(allParagraphs, existingOriginals)
@@ -100,14 +86,49 @@ class RealGlossaryRepository(
                 )
             }
 
+            // 如果本书尚无世界观设定集，趁着扫描前几章时在后台顺便初始化一份精炼的世界观与人物口吻设定集（失败不阻塞词条结果）
+            if (book.worldviewNote.isNullOrBlank()) {
+                runCatching { generateOrRefreshWorldview(bookId, chapterCount) }
+            }
+
             parseCandidatesJson(raw, existingOriginals)
         }
+
+    private suspend fun collectBookSampleParagraphs(
+        bookId: String,
+        chapterCount: Int,
+        maxChars: Int,
+    ): List<String> {
+        val book = db.getBook(bookId) ?: return emptyList()
+        val chapters = db.listChapters(bookId)
+        val totalAvailable = chapters.size.coerceAtLeast(book.totalChapters).coerceAtLeast(1)
+        val indicesToTry = linkedSetOf<Int>().apply {
+            for (i in 0 until minOf(chapterCount.coerceAtLeast(1), totalAvailable)) add(i)
+            add(book.readingChapterIndex.coerceIn(0, totalAvailable - 1))
+        }
+
+        val allParagraphs = mutableListOf<String>()
+        for (idx in indicesToTry) {
+            val meta = db.getChapterFetchMeta(bookId, idx)
+            if (meta != null && !meta.fetched && meta.url.startsWith("http")) {
+                runCatching { extractorProvider().fetchAndSaveChapter(bookId, idx, meta.url) }
+            }
+            val ch = db.loadChapterContent(bookId, idx) ?: continue
+            for (b in ch.blocks) {
+                if (b is ContentBlock.Text && b.kind != TextKind.DIVIDER && b.original.isNotBlank()) {
+                    allParagraphs.add(b.original)
+                }
+            }
+            if (allParagraphs.sumOf { it.length } >= maxChars) break
+        }
+        return allParagraphs
+    }
 
     private fun buildScanPrompt(existingOriginals: Set<String>, textBody: String): String = """
         请从下面的小说文本或专有名词上下文摘要中，提取重要的人物名字、关键地名、特殊技能或组织名称，并给出推荐的简体中文译名与性别判断。
         要求只输出 JSON 数组，不要 Markdown 代码块，不要解释文字。若未发现则返回 []。
         每个元素的格式：
-        {"original":"外文原名","suggestedTranslation":"中文译名","category":"CHARACTER|PLACE|SKILL|ORGANIZATION|ITEM|OTHER","gender":"MALE|FEMALE|UNKNOWN","occurrences":5,"evidence":"简短身份或上下文说明"}
+        {"original":"外文原名","suggestedTranslation":"中文译名","category":"CHARACTER|PLACE|SKILL|ORGANIZATION|ITEM|OTHER","gender":"MALE|FEMALE|UNKNOWN","occurrences":5,"evidence":"简短身份、性格或说话口吻说明"}
         已有词典请勿重复：${existingOriginals.joinToString(", ").ifBlank { "无" }}
 
         待分析内容：
@@ -138,7 +159,6 @@ class RealGlossaryRepository(
                 if (word.lowercase() in stopWords || word.lowercase() in existing) continue
                 counts[word] = (counts[word] ?: 0) + 1
                 if (word !in snippets) {
-                    // 只记录代词共现线索（he/she/friend/sister/city 等），不含任何露骨词
                     val genderHint = when {
                         Regex("""\b(?:she|her|girl|woman|sister|mother|lady|queen|princess)\b""", RegexOption.IGNORE_CASE).containsMatchIn(p) -> "常见于女性代词附近"
                         Regex("""\b(?:he|him|his|boy|man|brother|father|lord|king|prince)\b""", RegexOption.IGNORE_CASE).containsMatchIn(p) -> "常见于男性代词附近"
@@ -166,7 +186,7 @@ class RealGlossaryRepository(
     }
 
     private fun parseCandidatesJson(raw: String, existingOriginals: Set<String>): List<GlossaryCandidate> {
-        val cleaned = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        val cleaned = stripCodeFence(raw)
         val start = cleaned.indexOf('[')
         val end = cleaned.lastIndexOf(']')
         if (start < 0 || end <= start) return emptyList()
@@ -203,20 +223,419 @@ class RealGlossaryRepository(
     override suspend fun acceptCandidates(bookId: String, candidates: List<GlossaryCandidate>) =
         withContext(Dispatchers.IO) {
             for (c in candidates) {
+                val cleanOrig = c.original.trim()
+                val cleanTrans = c.suggestedTranslation.trim()
+                if (cleanOrig.isEmpty() || cleanTrans.isEmpty()) continue
+                val prev = db.findGlossaryEntry(bookId, cleanOrig)
                 db.upsertGlossary(
                     GlossaryEntry(
-                        id = UUID.randomUUID().toString(),
+                        id = prev?.id ?: UUID.randomUUID().toString(),
                         bookId = bookId,
-                        original = c.original,
-                        translation = c.suggestedTranslation,
+                        original = cleanOrig,
+                        translation = cleanTrans,
                         category = c.category,
-                        gender = c.gender,
-                        note = if (c.evidence.isNotBlank()) "示例：${c.evidence.take(40)}" else "",
+                        gender = c.gender ?: prev?.gender,
+                        note = if (c.evidence.isNotBlank()) c.evidence.take(60) else prev?.note.orEmpty(),
                         autoAdded = false,
                     ),
                 )
             }
         }
+
+    override suspend fun preReadChapter(
+        bookId: String,
+        chapterIndex: Int,
+        forceRefresh: Boolean,
+    ): ChapterPreReadResult = withContext(Dispatchers.IO) {
+        val prefs = settingsRepo.settings.value.translation
+        if (!prefs.primary.hasKey && !(prefs.backupEnabled && prefs.backup.hasKey)) {
+            throw IllegalStateException("请先在「任务与设置」填写主力接口 API Key")
+        }
+
+        val book = db.getBook(bookId)
+        val currentWorldview = book?.worldviewNote?.trim().orEmpty()
+        val cacheKey = "$bookId:$chapterIndex"
+        val existingGlossary = db.listGlossary(bookId)
+        val existingOriginals = existingGlossary.map { it.original.lowercase() }.toSet()
+
+        if (!forceRefresh) {
+            preReadCache[cacheKey]?.let { cached ->
+                val filteredTerms = cached.terms.filter { it.original.lowercase() !in existingOriginals }
+                val delta = if (currentWorldview.isNotEmpty() && cached.worldviewDelta.length > 260) {
+                    // 若缓存时本书尚无世界观（生成了初始长摘要），而现在本书已有世界观，则不再重复弹出整段初始世界观
+                    ""
+                } else {
+                    cached.worldviewDelta
+                }
+                return@withContext ChapterPreReadResult(terms = filteredTerms, worldviewDelta = delta)
+            }
+        }
+
+        val meta = db.getChapterFetchMeta(bookId, chapterIndex)
+        if (meta != null && !meta.fetched && meta.url.startsWith("http")) {
+            runCatching { extractorProvider().fetchAndSaveChapter(bookId, chapterIndex, meta.url) }
+        }
+        val ch = db.loadChapterContent(bookId, chapterIndex)
+            ?: throw IllegalStateException("未读取到当前章节内容")
+
+        val paras = ch.blocks
+            .filterIsInstance<ContentBlock.Text>()
+            .filter { it.kind != TextKind.DIVIDER && it.original.isNotBlank() }
+            .map { it.original }
+        if (paras.isEmpty()) return@withContext ChapterPreReadResult()
+
+        val fullText = paras.joinToString("\n\n")
+        val chapterSample = if (fullText.length <= 15000) {
+            fullText
+        } else {
+            val head = fullText.take(7500)
+            val midStart = (fullText.length / 2 - 2000).coerceAtLeast(head.length)
+            val mid = fullText.substring(midStart, (midStart + 4000).coerceAtMost(fullText.length))
+            val tail = fullText.takeLast(3500)
+            "$head\n\n[...中段节选...]\n$mid\n\n[...章末节选...]\n$tail"
+        }
+
+        val sysPrompt = "你是一名屡获殊荣的小说上下文译审与世界观设定专家。只输出合法的 JSON 对象，不要输出任何 Markdown 代码块标记或多余解释。"
+        val userPrompt = buildPreReadPrompt(existingOriginals, currentWorldview, chapterSample)
+
+        val raw = try {
+            llmClient.completeJsonWithFailover(
+                prefs = prefs,
+                systemPrompt = sysPrompt,
+                userPrompt = userPrompt,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (refusal: LlmRefusalException) {
+            val fallbackDigest = buildSanitizedIdiomDigest(paras, existingOriginals)
+            if (fallbackDigest.isBlank()) return@withContext ChapterPreReadResult()
+            llmClient.completeJsonWithFailover(
+                prefs = prefs,
+                systemPrompt = sysPrompt,
+                userPrompt = buildPreReadPrompt(existingOriginals, currentWorldview, fallbackDigest),
+            )
+        }
+
+        val parsed = parsePreReadResult(raw, existingOriginals)
+        preReadCache[cacheKey] = parsed
+        parsed
+    }
+
+    private fun buildPreReadPrompt(
+        existingOriginals: Set<String>,
+        currentWorldview: String,
+        body: String,
+    ): String {
+        val worldviewInstruction = if (currentWorldview.isEmpty()) {
+            """
+            【任务 A：初始化本书《世界观与人物口吻设定集》（填入 worldviewDelta 字段）】
+            本书目前尚未建立世界观设定。请根据本章内容，用精炼中文（控制在 180~350 字以内）总结出用于辅助翻译的设定集，按以下三行组织：
+            1. 世界观背景：（时代、社会规则或核心奇幻/科幻/现实设定）
+            2. 人物口吻：（主要出场人物的性格特征与说话腔调，如简短冷酷、带反讽、温柔礼貌等）
+            3. 行文基调：（如冷峻疏离、轻松幽默、压抑悬疑、细腻唯美等）
+            """.trimIndent()
+        } else {
+            """
+            【任务 A：检测世界观或新角色口吻“生长增量”（填入 worldviewDelta 字段）】
+            本书当前已有的《世界观与人物口吻设定集》如下：
+            ---
+            $currentWorldview
+            ---
+            请判断本章是否出现了**上面尚未记录**的【全新重要设定/规则/核心地点】或【新登场重要角色及其鲜明说话口吻】：
+            - 若有重要新增：在 worldviewDelta 中用 40~130 字精炼写出新增条目（例如："新角色 Raven：地下诊所医生，说话夹杂医学冷笑话；新增设定 Greyzone：无监管义体黑市。"）。
+            - 若本章没有重大新设定或新核心角色：worldviewDelta **必须输出空字符串 ""**，切勿重复已有设定！
+            """.trimIndent()
+        }
+
+        return """
+            请仔细阅读以下小说章节文本，在正式翻译前完成两项上下文预审任务，并严格输出为一个 JSON 对象：
+
+            $worldviewInstruction
+
+            【任务 B：提取本章非字面含义的俚语、双关语或特定世界观黑话（填入 terms 数组）】
+            1. 只提取“如果按字面直译会翻错、费解或产生明显机翻感”的词或短语（例如小说中用 "too blue" 表示“精神枯竭/筋疲力竭”，而非字面的“太蓝/忧郁”；用 "deck" 指“神经接入舱”而非“甲板”）。
+            2. 普通日常单词、直白对话不要提取；精选本章最关键的 0~8 项即可。若本章语言直白无特殊黑话/双关，terms 直接填 []。
+            3. 已在词典中的词请勿重复：${existingOriginals.take(70).joinToString(", ").ifBlank { "无" }}
+
+            严格只输出如下格式的 JSON 对象（不要 ```json 代码块）：
+            {
+              "worldviewDelta": "按任务A要求填写的字符串或空串",
+              "terms": [
+                {
+                  "original": "原文词或短语",
+                  "contextualMeaning": "结合本章上下文的准确中文译意",
+                  "literalTrap": "字面直译误区",
+                  "explanation": "结合上下文推断的简短说明或角色口吻提示",
+                  "category": "IDIOM|WORLDVIEW|CHARACTER|SKILL|ITEM|OTHER",
+                  "sampleQuote": "包含该词的简短原句"
+                }
+              ]
+            }
+
+            待预读章节内容：
+            $body
+        """.trimIndent()
+    }
+
+    private fun buildSanitizedIdiomDigest(paragraphs: List<String>, existing: Set<String>): String {
+        val candidates = linkedSetOf<String>()
+        val quoteRegex = Regex("""["“'‘]([^"”'’\n]{3,36})["”'’]""")
+        val dashOrHyphen = Regex("""\b([a-zA-Z]{2,14}-[a-zA-Z]{2,14})\b""")
+        val sensitiveRe = Regex("""\b(?:sex|fuck|cock|dick|pussy|cum|rape|slut|whore|bitch|naked|orgasm|blowjob)\w*\b""", RegexOption.IGNORE_CASE)
+
+        for (p in paragraphs) {
+            if (sensitiveRe.containsMatchIn(p)) continue
+            for (m in quoteRegex.findAll(p)) {
+                val phrase = m.groupValues[1].trim()
+                if (phrase.split(Regex("""\s+""")).size in 1..4 && phrase.lowercase() !in existing) {
+                    candidates.add("原句片段: ${p.take(140)}")
+                    if (candidates.size >= 18) break
+                }
+            }
+            for (m in dashOrHyphen.findAll(p)) {
+                val term = m.groupValues[1]
+                if (term.lowercase() !in existing) {
+                    candidates.add("复合词候选 [$term] 上下文: ${p.take(120)}")
+                }
+            }
+            if (candidates.size >= 20) break
+        }
+        return candidates.joinToString("\n")
+    }
+
+    private fun parsePreReadResult(raw: String, existingOriginals: Set<String>): ChapterPreReadResult {
+        val cleaned = stripCodeFence(raw)
+        val objStart = cleaned.indexOf('{')
+        val arrStart = cleaned.indexOf('[')
+
+        // 优先解析标准 JSON 对象 {"worldviewDelta": "...", "terms": [...]}
+        if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) {
+            val objEnd = cleaned.lastIndexOf('}')
+            if (objEnd > objStart) {
+                val root = runCatching { JSONObject(cleaned.substring(objStart, objEnd + 1)) }.getOrNull()
+                if (root != null) {
+                    val delta = root.optString("worldviewDelta", "")
+                        .trim()
+                        .takeIf { it != "无" && it != "null" && it != "None" }
+                        .orEmpty()
+                        .take(500)
+                    val arr = root.optJSONArray("terms") ?: JSONArray()
+                    return ChapterPreReadResult(
+                        terms = parsePreReadTermsArray(arr, existingOriginals),
+                        worldviewDelta = delta,
+                    )
+                }
+            }
+        }
+
+        // 兼容模型直接返回 JSON 数组 [...] 的情况
+        if (arrStart >= 0) {
+            val arrEnd = cleaned.lastIndexOf(']')
+            if (arrEnd > arrStart) {
+                val arr = runCatching { JSONArray(cleaned.substring(arrStart, arrEnd + 1)) }.getOrNull()
+                if (arr != null) {
+                    return ChapterPreReadResult(
+                        terms = parsePreReadTermsArray(arr, existingOriginals),
+                        worldviewDelta = "",
+                    )
+                }
+            }
+        }
+        return ChapterPreReadResult()
+    }
+
+    private fun parsePreReadTermsArray(arr: JSONArray, existingOriginals: Set<String>): List<PreReadTermCandidate> {
+        val seen = mutableSetOf<String>()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val orig = obj.optString("original", "").trim().trim('"', '“', '”', '\'')
+                val meaning = obj.optString("contextualMeaning", "")
+                    .ifBlank { obj.optString("suggestedTranslation", "") }
+                    .trim()
+                val lower = orig.lowercase()
+                if (orig.isEmpty() || meaning.isEmpty() || lower in existingOriginals || !seen.add(lower)) continue
+                val cat = runCatching {
+                    GlossaryCategory.valueOf(obj.optString("category", "IDIOM").uppercase())
+                }.getOrDefault(GlossaryCategory.IDIOM)
+                add(
+                    PreReadTermCandidate(
+                        original = orig,
+                        contextualMeaning = meaning,
+                        literalTrap = obj.optString("literalTrap", "").trim(),
+                        explanation = obj.optString("explanation", "").trim(),
+                        category = cat,
+                        sampleQuote = obj.optString("sampleQuote", "").trim(),
+                    ),
+                )
+            }
+        }
+    }
+
+    override suspend fun acceptPreReadTerms(bookId: String, terms: List<PreReadTermCandidate>) =
+        withContext(Dispatchers.IO) {
+            for (t in terms) {
+                val cleanOrig = t.original.trim()
+                val cleanTrans = t.contextualMeaning.trim()
+                if (cleanOrig.isEmpty() || cleanTrans.isEmpty()) continue
+                val prev = db.findGlossaryEntry(bookId, cleanOrig)
+                db.upsertGlossary(
+                    GlossaryEntry(
+                        id = prev?.id ?: UUID.randomUUID().toString(),
+                        bookId = bookId,
+                        original = cleanOrig,
+                        translation = cleanTrans,
+                        category = t.category,
+                        gender = prev?.gender,
+                        note = t.buildNote().ifBlank { prev?.note.orEmpty() },
+                        autoAdded = false,
+                    ),
+                )
+            }
+        }
+
+    override suspend fun generateOrRefreshWorldview(bookId: String, chapterCount: Int): String =
+        withContext(Dispatchers.IO) {
+            val prefs = settingsRepo.settings.value.translation
+            if (!prefs.primary.hasKey && !(prefs.backupEnabled && prefs.backup.hasKey)) {
+                throw IllegalStateException("请先在「任务与设置」填写主力接口 API Key")
+            }
+
+            val book = db.getBook(bookId) ?: throw IllegalStateException("未找到该书籍")
+            val allParagraphs = collectBookSampleParagraphs(bookId, chapterCount, maxChars = 9500)
+            if (allParagraphs.isEmpty()) {
+                throw IllegalStateException("未读取到正文章节内容，请先打开任意一章加载正文后再试")
+            }
+
+            val existingGlossary = db.listGlossary(bookId).take(35)
+            val glossaryHint = if (existingGlossary.isEmpty()) {
+                "暂无"
+            } else {
+                existingGlossary.joinToString("；") { "${it.original}=${it.translation}" }
+            }
+
+            val sampleSb = StringBuilder()
+            for (p in allParagraphs) {
+                sampleSb.appendLine(p)
+                if (sampleSb.length >= 7500) break
+            }
+
+            val sysPrompt = "你是一位资深小说译审总监。请提炼精准、紧凑的辅助翻译《世界观与人物口吻设定集》，只输出纯文本设定集，不要寒暄或代码块。"
+            fun buildPrompt(sample: String) = """
+                请仔细阅读以下小说《${book.displayTitle}》的章节样本，提取并总结出用于辅助后续 AI 翻译的《世界观与人物口吻设定集》。
+                已知译名参考（请保持人名译名一致）：$glossaryHint
+                ${if (!book.worldviewNote.isNullOrBlank()) "原设定集（请在此基础上结合最新章节刷新完善）：\n${book.worldviewNote}\n" else ""}
+                要求总结精炼、准确，**总字数严格控制在 400~620 个中文字以内**（避免过长喧宾夺主），固定按以下三个维度分段输出：
+                1. 世界观背景：故事发生的时代、核心背景、社会结构或特殊力量/科技规则。
+                2. 人物口吻：主要出场人物的名字、性格特征与说话腔调（如：主角说话简短冷酷接地气；某配角用词精确冰冷或喜欢带反讽）。
+                3. 行文基调：整体叙事氛围与推荐译文文风（如冷峻疏离、压抑悬疑、轻松幽默或细腻古典）。
+
+                小说文本样本：
+                $sample
+            """.trimIndent()
+
+            val raw = try {
+                llmClient.completeJsonWithFailover(
+                    prefs = prefs,
+                    systemPrompt = sysPrompt,
+                    userPrompt = buildPrompt(sampleSb.toString().trim()),
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (refusal: LlmRefusalException) {
+                val safeParas = allParagraphs.filterNot {
+                    Regex("""\b(?:sex|fuck|cock|dick|pussy|cum|rape|slut|whore|naked|orgasm|blowjob)\w*\b""", RegexOption.IGNORE_CASE).containsMatchIn(it)
+                }
+                val safeText = safeParas.joinToString("\n").take(5500)
+                    .ifBlank { buildSanitizedProperNounDigest(allParagraphs, emptySet()) }
+                if (safeText.isBlank()) throw refusal
+                llmClient.completeJsonWithFailover(
+                    prefs = prefs,
+                    systemPrompt = sysPrompt,
+                    userPrompt = buildPrompt(safeText),
+                )
+            }
+
+            val cleaned = stripCodeFence(raw).take(750).trim()
+            if (cleaned.isBlank()) throw IllegalStateException("AI 未返回有效的世界观设定")
+            db.updateBookWorldview(bookId, cleaned)
+            invalidatePreReadWorldviewCache(bookId)
+            cleaned
+        }
+
+    override suspend fun evolveWorldviewWithDelta(bookId: String, delta: String): String =
+        withContext(Dispatchers.IO) {
+            val cleanDelta = delta.trim()
+            val existing = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
+            if (cleanDelta.isEmpty()) return@withContext existing
+
+            // 若本书原先还没有世界观，直接采用本次预读生成的初始世界观
+            if (existing.isEmpty()) {
+                val initial = cleanDelta.take(700)
+                db.updateBookWorldview(bookId, initial)
+                invalidatePreReadWorldviewCache(bookId)
+                return@withContext initial
+            }
+
+            val prefs = settingsRepo.settings.value.translation
+            val merged = runCatching {
+                val sysPrompt = "你是一位小说设定档案管理员。请将新增设定融入原世界观设定集中并做精炼控长，只输出合并后的设定集正文，不要任何多余解释。"
+                val userPrompt = """
+                    请将【本章新发现的设定/角色口吻增量】自然合并进【原有世界观与人物口吻设定集】中：
+                    1. 保留核心世界观、主要角色性格口吻与整体行文基调，补充新登场重要角色或新规则。
+                    2. **严格控制合并后的总长度在 650 个中文字以内**！如果合并后超长，请自动精简次要修饰词，防止提示词膨胀喧宾夺主。
+                    3. 保持“1. 世界观背景 / 2. 人物口吻 / 3. 行文基调”的清晰三段结构。
+
+                    【原有世界观与人物口吻设定集】：
+                    $existing
+
+                    【本章新发现的设定/角色口吻增量】：
+                    $cleanDelta
+                """.trimIndent()
+                stripCodeFence(
+                    llmClient.completeJsonWithFailover(
+                        prefs = prefs,
+                        systemPrompt = sysPrompt,
+                        userPrompt = userPrompt,
+                    ),
+                ).take(750).trim()
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                // 离线或接口波动时本地安全拼接并控长，绝不阻塞翻译
+                val combined = "$existing\n补充：$cleanDelta"
+                if (combined.length <= 720) combined else combined.takeLast(700)
+            }.ifBlank {
+                "$existing\n补充：$cleanDelta".take(720)
+            }
+
+            db.updateBookWorldview(bookId, merged)
+            invalidatePreReadWorldviewCache(bookId)
+            merged
+        }
+
+    override suspend fun saveWorldview(bookId: String, worldview: String) = withContext(Dispatchers.IO) {
+        db.updateBookWorldview(bookId, worldview.trim().take(1200))
+        invalidatePreReadWorldviewCache(bookId)
+    }
+
+    private fun invalidatePreReadWorldviewCache(bookId: String) {
+        val prefix = "$bookId:"
+        for ((k, v) in preReadCache.entries) {
+            if (k.startsWith(prefix) && v.worldviewDelta.isNotEmpty()) {
+                preReadCache[k] = v.copy(worldviewDelta = "")
+            }
+        }
+    }
+
+    private fun stripCodeFence(raw: String): String =
+        raw.trim()
+            .replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```text")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
 
     override suspend fun importFromText(bookId: String, text: String): Int = withContext(Dispatchers.IO) {
         var count = 0
@@ -243,17 +662,30 @@ class RealGlossaryRepository(
                 rhs.contains("#男") -> Gender.MALE
                 else -> null
             }
-            val trans = rhs.replace("#女", "").replace("#男", "").trim()
+            val category = when {
+                rhs.contains("#俚语") || rhs.contains("#双关") -> GlossaryCategory.IDIOM
+                rhs.contains("#设定") || rhs.contains("#黑话") -> GlossaryCategory.WORLDVIEW
+                rhs.contains("#地名") -> GlossaryCategory.PLACE
+                rhs.contains("#技能") -> GlossaryCategory.SKILL
+                else -> GlossaryCategory.CHARACTER
+            }
+            val trans = rhs
+                .replace("#女", "").replace("#男", "")
+                .replace("#俚语", "").replace("#双关", "")
+                .replace("#设定", "").replace("#黑话", "")
+                .replace("#地名", "").replace("#技能", "")
+                .trim()
             if (orig.isNotEmpty() && trans.isNotEmpty()) {
+                val prev = db.findGlossaryEntry(bookId, orig)
                 db.upsertGlossary(
                     GlossaryEntry(
-                        id = UUID.randomUUID().toString(),
+                        id = prev?.id ?: UUID.randomUUID().toString(),
                         bookId = bookId,
                         original = orig,
                         translation = trans,
-                        category = GlossaryCategory.CHARACTER,
-                        gender = gender,
-                        note = note,
+                        category = category,
+                        gender = gender ?: prev?.gender,
+                        note = note.ifBlank { prev?.note.orEmpty() },
                         autoAdded = false,
                     ),
                 )
@@ -264,15 +696,29 @@ class RealGlossaryRepository(
     }
 
     override suspend fun exportAsText(bookId: String): String = withContext(Dispatchers.IO) {
-        db.listGlossary(bookId).joinToString("\n") { e ->
+        val wv = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
+        val header = if (wv.isNotEmpty()) {
+            wv.lines().joinToString("\n") { "# $it" } + "\n\n"
+        } else {
+            ""
+        }
+        val body = db.listGlossary(bookId).joinToString("\n") { e ->
             val g = when (e.gender) {
                 Gender.MALE -> " #男"
                 Gender.FEMALE -> " #女"
                 else -> ""
             }
+            val catTag = when (e.category) {
+                GlossaryCategory.IDIOM -> " #俚语"
+                GlossaryCategory.WORLDVIEW -> " #设定"
+                GlossaryCategory.PLACE -> " #地名"
+                GlossaryCategory.SKILL -> " #技能"
+                else -> ""
+            }
             val n = if (e.note.isNotBlank()) " // ${e.note}" else ""
-            "${e.original} = ${e.translation}$g$n"
+            "${e.original} = ${e.translation}$g$catTag$n"
         }
+        (header + body).trim()
     }
 
     override suspend fun renameAcrossBook(bookId: String, original: String, newTranslation: String): Int =

@@ -72,6 +72,8 @@ data class TranslationPrefs(
     val autoTranslateUpdates: Boolean = true,
     /** 书名与章节标题也汉化 */
     val translateTitles: Boolean = true,
+    /** 新章节正式翻译前，先由 AI 通读全章提取非字面俚语/双关/设定词供确认 */
+    val preReadIdiomsBeforeTranslate: Boolean = true,
 )
 
 data class BrowserPrefs(

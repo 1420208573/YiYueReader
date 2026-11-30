@@ -63,7 +63,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "yiyue_reader.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         const val WEB_INLINE_USAGE_ID = "__web_inline__"
 
         const val T_BOOKS = "books"
@@ -126,6 +126,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 reading_paragraph_index INTEGER NOT NULL DEFAULT 0,
                 reading_scroll_offset INTEGER NOT NULL DEFAULT 0,
                 in_shelf INTEGER NOT NULL DEFAULT 1,
+                worldview_note TEXT,
                 reading_chapter_title TEXT,
                 has_fresh_update INTEGER NOT NULL DEFAULT 0,
                 new_chapter_count INTEGER NOT NULL DEFAULT 0,
@@ -305,6 +306,9 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         if (oldVersion < 3) {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_chapters_url ON $T_CHAPTERS(url)")
         }
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE $T_BOOKS ADD COLUMN worldview_note TEXT") }
+        }
     }
 
     // ==================== 书籍 ====================
@@ -381,6 +385,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 put("reading_paragraph_index", book.readingParagraphIndex)
                 put("reading_scroll_offset", book.readingScrollOffset)
                 put("in_shelf", if (book.inShelf) 1 else 0)
+                if (!book.worldviewNote.isNullOrBlank()) put("worldview_note", book.worldviewNote) else putNull("worldview_note")
                 if (book.readingChapterTitle != null) put("reading_chapter_title", book.readingChapterTitle) else putNull("reading_chapter_title")
                 put("has_fresh_update", if (book.hasFreshTranslatedUpdate) 1 else 0)
                 put("new_chapter_count", book.newChapterCount)
@@ -414,6 +419,8 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     put("tags_json", (existing.tags + book.tags).distinct().toJsonArrayString())
                     put("is_private", if (existing.isPrivate || book.isPrivate) 1 else 0)
                     put("in_shelf", if (existing.inShelf || book.inShelf) 1 else 0)
+                    val mergedWv = existing.worldviewNote?.takeIf { it.isNotBlank() } ?: book.worldviewNote
+                    if (!mergedWv.isNullOrBlank()) put("worldview_note", mergedWv)
                     if (newerRead) {
                         put("reading_chapter_index", book.readingChapterIndex)
                         put("reading_paragraph_index", book.readingParagraphIndex)
@@ -450,6 +457,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 put("reading_paragraph_index", book.readingParagraphIndex)
                 put("reading_scroll_offset", book.readingScrollOffset)
                 put("in_shelf", if (book.inShelf) 1 else 0)
+                if (!book.worldviewNote.isNullOrBlank()) put("worldview_note", book.worldviewNote) else putNull("worldview_note")
                 if (book.readingChapterTitle != null) put("reading_chapter_title", book.readingChapterTitle) else putNull("reading_chapter_title")
                 put("has_fresh_update", 0)
                 put("new_chapter_count", 0)
@@ -652,6 +660,19 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         writableDatabase.update(
             T_BOOKS,
             ContentValues().apply { put("title_zh", titleZh) },
+            "id = ?",
+            arrayOf(bookId),
+        )
+        notifyChanged(T_BOOKS)
+    }
+
+    fun updateBookWorldview(bookId: String, worldview: String?) {
+        val clean = worldview?.trim().orEmpty()
+        writableDatabase.update(
+            T_BOOKS,
+            ContentValues().apply {
+                if (clean.isEmpty()) putNull("worldview_note") else put("worldview_note", clean)
+            },
             "id = ?",
             arrayOf(bookId),
         )
@@ -1753,6 +1774,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         readingChapterTitle = getString(getColumnIndexOrThrow("reading_chapter_title")),
         readingScrollOffset = getColumnIndex("reading_scroll_offset").takeIf { it >= 0 }?.let { getInt(it) } ?: 0,
         inShelf = getColumnIndex("in_shelf").takeIf { it >= 0 }?.let { getInt(it) == 1 } ?: true,
+        worldviewNote = getColumnIndex("worldview_note").takeIf { it >= 0 }?.let { getString(it) },
         hasFreshTranslatedUpdate = getInt(getColumnIndexOrThrow("has_fresh_update")) == 1,
         newChapterCount = getInt(getColumnIndexOrThrow("new_chapter_count")),
         lastReadAt = getLong(getColumnIndexOrThrow("last_read_at")),

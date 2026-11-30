@@ -6,12 +6,15 @@ import androidx.lifecycle.viewModelScope
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.domain.model.ChapterContent
+import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.DisplayMode
 import com.yiyue.reader.domain.model.GlossaryEntry
+import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
+import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -26,6 +29,9 @@ data class ReaderUiState(
     val chapter: ChapterContent? = null,
     val glossaryEntries: List<GlossaryEntry> = emptyList(),
     val isLoading: Boolean = true,
+    val isPreReading: Boolean = false,
+    val preReadResult: ChapterPreReadResult? = null,
+    val pendingTranslateStartPara: Int = 0,
     val isRepairingSite: Boolean = false,
     val initialParagraphIndex: Int = 0,
     val initialScrollOffset: Int = 0,
@@ -47,6 +53,8 @@ class ReaderViewModel(
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
 
     private var translationJob: Job? = null
+    private var preReadJob: Job? = null
+    private val chapterTempTerms = mutableMapOf<Int, List<GlossaryEntry>>()
     private var lastReportedPara = -1
     private var lastReportedOffset = -1
     private var lastReportedChapter = -1
@@ -79,9 +87,12 @@ class ReaderViewModel(
 
     private suspend fun openChapterInternal(chapterIndex: Int, bookSnapshot: Book?) {
         translationJob?.cancel()
+        preReadJob?.cancel()
         _uiState.update {
             it.copy(
                 isLoading = true,
+                isPreReading = false,
+                preReadResult = null,
                 isTranslating = false,
                 previewMap = emptyMap(),
                 expandedOriginalIndices = emptySet(),
@@ -115,9 +126,16 @@ class ReaderViewModel(
         }
         AppContainer.bookshelf.updateReadingProgress(bookId, actualIndex, startPara, startOffset)
 
-        val mode = AppContainer.settings.settings.value.reading.displayMode
+        val settings = AppContainer.settings.settings.value
+        val mode = settings.reading.displayMode
         if (mode != DisplayMode.ORIGINAL && done < textBlocks.size) {
-            startChapterTranslation(startParagraph = startPara, onlyMissing = true)
+            val transPrefs = settings.translation
+            val hasKey = transPrefs.primary.hasKey || (transPrefs.backupEnabled && transPrefs.backup.hasKey)
+            if (transPrefs.preReadIdiomsBeforeTranslate && done == 0 && hasKey) {
+                startPreRead(startParagraph = startPara, autoStartAfter = true, forceRefresh = false)
+            } else {
+                startChapterTranslation(startParagraph = startPara, onlyMissing = true)
+            }
         }
     }
 
@@ -254,8 +272,147 @@ class ReaderViewModel(
         }
     }
 
-    private fun startChapterTranslation(startParagraph: Int, onlyMissing: Boolean) {
+    fun triggerManualPreRead(startParagraph: Int) {
+        startPreRead(startParagraph = startParagraph, autoStartAfter = false, forceRefresh = true)
+    }
+
+    private fun startPreRead(startParagraph: Int, autoStartAfter: Boolean, forceRefresh: Boolean) {
         val ch = _uiState.value.chapter ?: return
+        translationJob?.cancel()
+        preReadJob?.cancel()
+        preReadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isPreReading = true,
+                    isTranslating = false,
+                    pendingTranslateStartPara = startParagraph,
+                    preReadResult = null,
+                )
+            }
+            try {
+                val found = AppContainer.glossary.preReadChapter(
+                    bookId = bookId,
+                    chapterIndex = ch.chapterIndex,
+                    forceRefresh = forceRefresh,
+                )
+                if (!found.isEmpty) {
+                    _uiState.update { it.copy(isPreReading = false, preReadResult = found) }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isPreReading = false,
+                            statusHint = if (autoStartAfter) null else "AI 已通读本章，未发现易误译的特殊黑话或新设定",
+                        )
+                    }
+                    if (autoStartAfter) {
+                        startChapterTranslation(startParagraph = startParagraph, onlyMissing = true)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isPreReading = false,
+                        statusHint = if (autoStartAfter) null else "预读未完成：${err.message ?: "请检查接口配置"}",
+                    )
+                }
+                if (autoStartAfter) {
+                    startChapterTranslation(startParagraph = startParagraph, onlyMissing = true)
+                }
+            }
+        }
+    }
+
+    fun skipPreReadAndTranslate() {
+        preReadJob?.cancel()
+        val state = _uiState.value
+        val startPara = state.pendingTranslateStartPara
+        _uiState.update { it.copy(isPreReading = false, preReadResult = null) }
+        if (state.doneCount < state.totalCount) {
+            startChapterTranslation(startParagraph = startPara, onlyMissing = true)
+        }
+    }
+
+    fun dismissPreReadDialog() {
+        _uiState.update { it.copy(preReadResult = null) }
+    }
+
+    fun confirmPreRead(
+        selectedTerms: List<PreReadTermCandidate>,
+        saveToBookGlossary: Boolean,
+        applyWorldviewDelta: Boolean,
+        editedWorldviewDelta: String,
+    ) {
+        val ch = _uiState.value.chapter ?: return
+        val state = _uiState.value
+        val startPara = state.pendingTranslateStartPara
+        val hadTranslatedAlready = state.doneCount > 0
+        _uiState.update { it.copy(preReadResult = null) }
+
+        viewModelScope.launch {
+            var worldviewUpdated = false
+            if (applyWorldviewDelta && editedWorldviewDelta.isNotBlank()) {
+                runCatching {
+                    AppContainer.glossary.evolveWorldviewWithDelta(bookId, editedWorldviewDelta)
+                    worldviewUpdated = true
+                }
+            }
+
+            if (selectedTerms.isNotEmpty()) {
+                if (saveToBookGlossary) {
+                    runCatching { AppContainer.glossary.acceptPreReadTerms(bookId, selectedTerms) }
+                } else {
+                    val tempEntries = selectedTerms.map { cand ->
+                        GlossaryEntry(
+                            id = "temp-${UUID.randomUUID()}",
+                            bookId = bookId,
+                            original = cand.original.trim(),
+                            translation = cand.contextualMeaning.trim(),
+                            category = cand.category,
+                            note = cand.buildNote(),
+                        )
+                    }
+                    val mergedTemp = (tempEntries + chapterTempTerms[ch.chapterIndex].orEmpty())
+                        .distinctBy { it.original.lowercase() }
+                    chapterTempTerms[ch.chapterIndex] = mergedTemp
+                }
+            }
+
+            val hintParts = buildList {
+                if (worldviewUpdated) add("已更新本书世界观设定")
+                if (selectedTerms.isNotEmpty()) {
+                    add(
+                        if (saveToBookGlossary) {
+                            "已将 ${selectedTerms.size} 项语境词存入本书词典"
+                        } else {
+                            "已启用 ${selectedTerms.size} 项本章临时语境词"
+                        },
+                    )
+                }
+            }
+            if (hintParts.isNotEmpty()) {
+                _uiState.update { it.copy(statusHint = hintParts.joinToString("，") + "，开始精翻") }
+            }
+
+            val forceTerms = if (hadTranslatedAlready) selectedTerms.map { it.original } else emptyList()
+            if (state.doneCount < state.totalCount || forceTerms.isNotEmpty()) {
+                startChapterTranslation(
+                    startParagraph = startPara,
+                    onlyMissing = true,
+                    forceRetranslateTerms = forceTerms,
+                )
+            }
+        }
+    }
+
+    private fun startChapterTranslation(
+        startParagraph: Int,
+        onlyMissing: Boolean,
+        forceRetranslateTerms: List<String> = emptyList(),
+    ) {
+        val ch = _uiState.value.chapter ?: return
+        val extra = chapterTempTerms[ch.chapterIndex].orEmpty()
         translationJob?.cancel()
         translationJob = viewModelScope.launch {
             _uiState.update { it.copy(isTranslating = true, previewMap = emptyMap()) }
@@ -264,6 +421,8 @@ class ReaderViewModel(
                 chapterIndex = ch.chapterIndex,
                 startParagraph = startParagraph,
                 onlyMissing = onlyMissing,
+                extraTerms = extra,
+                forceRetranslateTerms = forceRetranslateTerms,
             ).collect { event ->
                 handleTranslationEvent(event)
             }
@@ -424,6 +583,7 @@ class ReaderViewModel(
 
     override fun onCleared() {
         translationJob?.cancel()
+        preReadJob?.cancel()
         super.onCleared()
     }
 

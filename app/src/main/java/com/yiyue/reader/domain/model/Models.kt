@@ -34,6 +34,8 @@ data class Book(
     val readingScrollOffset: Int = 0,
     /** 是否已被用户收进书架（仅点逛书【精读】而未点【收书架】为 false，可在设置中一键清理临时缓存） */
     val inShelf: Boolean = true,
+    /** 本书专属《世界观背景、人物口吻与行文基调设定集》（建议精炼控制在 600 字以内） */
+    val worldviewNote: String? = null,
     /** 下拉刷新发现更新且已自动翻好 —— 显示「熟肉就绪」 */
     val hasFreshTranslatedUpdate: Boolean = false,
     val newChapterCount: Int = 0,
@@ -122,7 +124,14 @@ sealed interface TranslationEvent {
 }
 
 enum class GlossaryCategory(val label: String) {
-    CHARACTER("人物"), PLACE("地名"), SKILL("技能招式"), ORGANIZATION("组织势力"), ITEM("物品"), OTHER("其他")
+    CHARACTER("人物"),
+    PLACE("地名"),
+    IDIOM("俚语/双关"),
+    WORLDVIEW("世界观黑话"),
+    SKILL("技能招式"),
+    ORGANIZATION("组织势力"),
+    ITEM("物品"),
+    OTHER("其他"),
 }
 
 enum class Gender(val label: String) { MALE("男"), FEMALE("女"), UNKNOWN("未知") }
@@ -148,6 +157,29 @@ data class GlossaryCandidate(
     val occurrences: Int,
     val evidence: String,
 )
+
+/** 新章节开翻前「第一步：AI 全章预读提取」识别出的非字面俚语、双关语或特定世界观语境词 */
+data class PreReadTermCandidate(
+    val original: String,
+    val contextualMeaning: String,
+    val literalTrap: String = "",
+    val explanation: String = "",
+    val category: GlossaryCategory = GlossaryCategory.IDIOM,
+    val sampleQuote: String = "",
+) {
+    fun buildNote(): String = buildList {
+        if (explanation.isNotBlank()) add("语境/口吻：$explanation")
+        if (literalTrap.isNotBlank()) add("勿直译为：$literalTrap")
+    }.joinToString("；")
+}
+
+/** 单章开翻前「全章预读」输出：包含非字面俚语/术语候选 + 世界观/新角色口吻增量生长建议 */
+data class ChapterPreReadResult(
+    val terms: List<PreReadTermCandidate> = emptyList(),
+    val worldviewDelta: String = "",
+) {
+    val isEmpty: Boolean get() = terms.isEmpty() && worldviewDelta.isBlank()
+}
 
 enum class BatchStatus(val label: String) {
     QUEUED("排队中"), RUNNING("翻译中"), PAUSED("已暂停"), DONE("已完成"), FAILED("有失败"), CANCELLED("已取消")

@@ -370,6 +370,18 @@ fun SettingsScreen() {
                         HorizontalDivider(color = palette.divider)
 
                         SettingSwitchRow(
+                            title = "新章开翻前 AI 预读俚语与黑话",
+                            subtitle = "先通读全章提取非字面俚语/双关/设定词（如 too blue=筋疲力竭），勾选确认后再正式精翻",
+                            checked = settings.translation.preReadIdiomsBeforeTranslate,
+                            onCheckedChange = { v ->
+                                scope.launch {
+                                    AppContainer.settings.update {
+                                        it.copy(translation = it.translation.copy(preReadIdiomsBeforeTranslate = v))
+                                    }
+                                }
+                            },
+                        )
+                        SettingSwitchRow(
                             title = "读到 70% 时后台提前预翻下一章",
                             subtitle = "点下一章直接秒看中文，不用等",
                             checked = settings.translation.preloadNextChapter,

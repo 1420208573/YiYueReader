@@ -61,12 +61,14 @@ object AppContainer {
 
             val settingsRepo = RealSettingsRepository(appCtx, vault, db, llmClient)
             lateinit var extractor: NovelExtractorService
-            val translationEngine = RealTranslationEngine(db, settingsRepo, llmClient) { extractor }
+            lateinit var glossaryRepo: GlossaryRepository
+            val translationEngine = RealTranslationEngine(db, settingsRepo, llmClient, { extractor }, { glossaryRepo })
             extractor = NovelExtractorService(db, settingsRepo, llmClient)
+            glossaryRepo = RealGlossaryRepository(db, settingsRepo, llmClient) { extractor }
 
             settings = settingsRepo
             translation = translationEngine
-            glossary = RealGlossaryRepository(db, settingsRepo, llmClient) { extractor }
+            glossary = glossaryRepo
             bookshelf = SqlBookshelfRepository(db, { settingsRepo }, { extractor }, { translationEngine })
             reader = SqlReaderRepository(db) { extractor }
             bookmarks = SqlBookmarkRepository(db)

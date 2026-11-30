@@ -3,11 +3,13 @@ package com.yiyue.reader.backend.translator
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.domain.contract.GlossaryRepository
 import com.yiyue.reader.domain.contract.SettingsRepository
 import com.yiyue.reader.domain.contract.TranslationEngine
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
+import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
@@ -40,6 +42,7 @@ class RealTranslationEngine(
     private val settingsRepo: SettingsRepository,
     private val llmClient: LlmHttpClient,
     private val extractorProvider: () -> NovelExtractorService,
+    private val glossaryProvider: () -> GlossaryRepository,
 ) : TranslationEngine {
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -52,6 +55,8 @@ class RealTranslationEngine(
         chapterIndex: Int,
         startParagraph: Int,
         onlyMissing: Boolean,
+        extraTerms: List<GlossaryEntry>,
+        forceRetranslateTerms: List<String>,
     ): Flow<TranslationEvent> = channelFlow {
         val prefs = settingsRepo.settings.value.translation
         if (!prefs.primary.hasKey) {
@@ -101,7 +106,14 @@ class RealTranslationEngine(
             .filter { it.kind != TextKind.DIVIDER }
 
         val targets = allTextBlocks
-            .filter { if (onlyMissing) it.translation.isNullOrBlank() else !it.manuallyEdited }
+            .filter { blk ->
+                val forcedHit = forceRetranslateTerms.any { term -> matchesGlossaryTerm(blk.original, term) }
+                when {
+                    forcedHit -> !blk.manuallyEdited
+                    onlyMissing -> blk.translation.isNullOrBlank()
+                    else -> !blk.manuallyEdited
+                }
+            }
             .map { ParagraphUnit(it.index, it.original) }
 
         if (targets.isEmpty()) {
@@ -113,7 +125,9 @@ class RealTranslationEngine(
         val alreadyDone = (totalChapterParas - targets.size).coerceAtLeast(0)
         send(TranslationEvent.Started(totalChapterParas))
 
-        val glossary = db.listGlossary(bookId)
+        // 合并本书常驻词典与本章临时预读语境词（临时词优先覆盖同名项），并读取本书世界观与人物口吻设定集
+        val worldviewNote = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
+        val mergedGlossary = (extraTerms + db.listGlossary(bookId)).distinctBy { it.original.lowercase() }
         val chunks = buildChunks(targets, prefs.chunkSize)
         // 「滑到哪优先翻哪」：当前可见段落所在分块优先
         val orderedChunks = chunks.filter { block -> block.last().index >= startParagraph } +
@@ -132,7 +146,8 @@ class RealTranslationEngine(
                             bookId = bookId,
                             chapterIndex = chapterIndex,
                             block = block,
-                            glossary = glossary,
+                            worldviewNote = worldviewNote,
+                            glossary = mergedGlossary,
                             prefs = prefs,
                             persistToDb = true,
                             onPreview = { idx, text -> trySend(TranslationEvent.Preview(idx, text)) },
@@ -192,6 +207,7 @@ class RealTranslationEngine(
         val totalParas = allTextBlocks.size.coerceAtLeast(1)
         val baseDone = allTextBlocks.count { it.index != paragraphIndex && !it.translation.isNullOrBlank() }
         send(TranslationEvent.Started(totalParas))
+        val worldviewNote = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
         val glossary = db.listGlossary(bookId)
         val unit = listOf(ParagraphUnit(block.index, block.original))
 
@@ -200,6 +216,7 @@ class RealTranslationEngine(
                 bookId = bookId,
                 chapterIndex = chapterIndex,
                 block = unit,
+                worldviewNote = worldviewNote,
                 glossary = glossary,
                 prefs = if (forceBackup) prefs.copy(primary = prefs.backup, backupEnabled = false) else prefs,
                 persistToDb = true,
@@ -240,7 +257,12 @@ class RealTranslationEngine(
                 val missing = ch.blocks.filterIsInstance<ContentBlock.Text>()
                     .any { it.kind != TextKind.DIVIDER && it.translation.isNullOrBlank() }
                 if (missing) {
-                    translateChapter(bookId, nextIdx, startParagraph = 0, onlyMissing = true).collect { }
+                    if (prefs.preReadIdiomsBeforeTranslate) {
+                        // 开启「开翻前预读确认」时：70% 提前静默预读下一章俚语清单与设定生长增量，等用户翻到下一章时 0 秒弹窗确认后再精翻！
+                        glossaryProvider().preReadChapter(bookId, nextIdx, forceRefresh = false)
+                    } else {
+                        translateChapter(bookId, nextIdx, startParagraph = 0, onlyMissing = true).collect { }
+                    }
                 }
             } catch (_: Exception) {
                 // 静默预加载失败不打扰用户阅读
@@ -262,6 +284,7 @@ class RealTranslationEngine(
         }
         val targets = items.map { ParagraphUnit(it.first, it.second) }
         send(TranslationEvent.Started(targets.size))
+        val worldviewNote = if (bookId != null) db.getBook(bookId)?.worldviewNote?.trim().orEmpty() else ""
         val glossary = if (bookId != null) db.listGlossary(bookId) else emptyList()
         val chunks = buildChunks(targets, prefs.chunkSize)
         val doneCounter = AtomicInteger(0)
@@ -275,6 +298,7 @@ class RealTranslationEngine(
                             bookId = bookId,
                             chapterIndex = 0,
                             block = block,
+                            worldviewNote = worldviewNote,
                             glossary = glossary,
                             prefs = prefs,
                             persistToDb = false,
@@ -344,6 +368,7 @@ class RealTranslationEngine(
         bookId: String?,
         chapterIndex: Int,
         block: List<ParagraphUnit>,
+        worldviewNote: String,
         glossary: List<GlossaryEntry>,
         prefs: TranslationPrefs,
         persistToDb: Boolean,
@@ -362,6 +387,7 @@ class RealTranslationEngine(
                     bookId = bookId,
                     chapterIndex = chapterIndex,
                     pending = pending,
+                    worldviewNote = worldviewNote,
                     glossary = glossary,
                     style = prefs.style,
                     config = prefs.primary,
@@ -396,6 +422,7 @@ class RealTranslationEngine(
                 bookId = bookId,
                 chapterIndex = chapterIndex,
                 pending = pending.toList(),
+                worldviewNote = worldviewNote,
                 glossary = glossary,
                 style = prefs.style,
                 config = prefs.backup,
@@ -417,6 +444,7 @@ class RealTranslationEngine(
         bookId: String?,
         chapterIndex: Int,
         pending: List<ParagraphUnit>,
+        worldviewNote: String,
         glossary: List<GlossaryEntry>,
         style: TranslationStyle,
         config: ApiConfig,
@@ -432,7 +460,7 @@ class RealTranslationEngine(
         } else {
             pending.first().text
         }
-        val sysPrompt = buildSystemPrompt(style, glossary, userPrompt, numbered)
+        val sysPrompt = buildSystemPrompt(style, worldviewNote, glossary, userPrompt, numbered)
 
         val result = llmClient.translateText(
             config = config,
@@ -493,22 +521,35 @@ class RealTranslationEngine(
 
     private fun buildSystemPrompt(
         style: TranslationStyle,
+        worldviewNote: String,
         glossary: List<GlossaryEntry>,
         chunkText: String,
         numbered: Boolean,
     ): String = buildString {
-        appendLine("你是一名专业的小说译者。请识别原文语言，将小说文本翻译成自然流畅的简体中文。")
-        when (style) {
-            TranslationStyle.LITERARY -> appendLine("文风要求：细腻文学风——保留原作的文学意象、修辞张力与人物情感细节，行文雅致自然。")
-            TranslationStyle.LIGHT_NOVEL -> appendLine("文风要求：日系轻小说风——保留轻小说对话节奏、语气助词与角色萌感，吐槽与心理描写自然灵动。")
-            TranslationStyle.WEB_NOVEL -> appendLine("文风要求：通俗网文风——用词通俗流畅、节奏明快，符合中文长篇网络小说阅读习惯。")
-        }
-        appendLine("通用准则：忠实原文，不擅自删减剧情或输出任何解释/免责声明，只输出译文。")
+        appendLine("【小说翻译专家系统】")
+        appendLine("你是一位屡获殊荣的资深小说翻译家。请识别原文语言，将用户输入的小说段落翻译为自然流畅、符合中文阅读习惯的简体中文译文。")
 
-        val matchedTerms = glossary.filter { matchesGlossaryTerm(chunkText, it.original) }.take(25)
-        if (matchedTerms.isNotEmpty()) {
-            appendLine("\n专有名词与人名译名对照表（必须严格统一遵守）：")
-            matchedTerms.forEach { t ->
+        val styleHint = when (style) {
+            TranslationStyle.LITERARY -> "细腻文学风——保留原作的文学意象、修辞张力与人物情感细节，行文雅致自然。"
+            TranslationStyle.LIGHT_NOVEL -> "日系轻小说风——保留对话节奏、语气助词与角色鲜活感，吐槽与心理描写自然灵动。"
+            TranslationStyle.WEB_NOVEL -> "通俗网文风——用词地道流畅、节奏明快，符合中文长篇小说阅读习惯。"
+        }
+
+        if (worldviewNote.isNotBlank()) {
+            appendLine("\n请严格遵循以下本书《世界观与人物口吻设定集》进行翻译：")
+            appendLine(worldviewNote.take(750))
+            appendLine("全局文风偏好：$styleHint")
+        } else {
+            appendLine("文风要求：$styleHint")
+        }
+
+        val matchedTerms = glossary.filter { matchesGlossaryTerm(chunkText, it.original) }.take(32)
+        val (idiomTerms, properTerms) = matchedTerms.partition {
+            it.category == GlossaryCategory.IDIOM || it.category == GlossaryCategory.WORLDVIEW
+        }
+        if (properTerms.isNotEmpty()) {
+            appendLine("\n专属人名、专有名词与角色口吻对照表（绝对遵守）：")
+            properTerms.forEach { t ->
                 val extra = buildList {
                     t.gender?.let { add("性别:${it.label}") }
                     if (t.note.isNotBlank()) add(t.note)
@@ -516,6 +557,18 @@ class RealTranslationEngine(
                 appendLine("- ${t.original} -> ${t.translation}${if (extra.isNotEmpty()) "（$extra）" else ""}")
             }
         }
+        if (idiomTerms.isNotEmpty()) {
+            appendLine("\n本章专属黑话、俚语与双关语对照表（绝对遵守，切勿按字面死译）：")
+            idiomTerms.forEach { t ->
+                val notePart = if (t.note.isNotBlank()) "（${t.note}）" else ""
+                appendLine("- \"${t.original}\" -> 本章真实意思：${t.translation}$notePart")
+            }
+        }
+
+        appendLine("\n翻译原则：")
+        appendLine("1. 拒绝机翻味，不要逐字死译，允许在不改变原意的情况下调整语序，使人物对话贴合其性格与说话口吻。")
+        appendLine("2. 若遇到未在术语表中列出、但明显属于特定行话/俚语/双关的词汇，请结合世界观背景与上下文自然意译。")
+        appendLine("3. 忠实原文剧情，不擅自删减，绝不输出任何解释、注释或免责声明，只输出译文。")
 
         if (numbered) {
             appendLine("\n输入使用独立编号 [[P1]]、[[P2]] 等标记原文段落。请严格按顺序原样输出每个编号并紧接对应译文，所有编号准确且各出现一次，不要用代码块包裹。")
@@ -524,7 +577,7 @@ class RealTranslationEngine(
         }
     }
 
-    /** 英文词条按单词边界匹配（防 May 误中 maybe、Will 误中 willing），日文/符号词条按子串匹配 */
+    /** 英文词条/多词俚语按整词及常见词尾变形边界匹配（兼容跨行空格与复数/时态），日文/符号词条按子串匹配 */
     private fun matchesGlossaryTerm(chunkText: String, rawTerm: String): Boolean {
         val term = rawTerm.trim()
         if (term.isEmpty()) return false
@@ -533,7 +586,8 @@ class RealTranslationEngine(
         val isAsciiWord = (first in 'A'..'Z' || first in 'a'..'z' || first in '0'..'9') &&
             (last in 'A'..'Z' || last in 'a'..'z' || last in '0'..'9')
         return if (isAsciiWord) {
-            Regex("""\b${Regex.escape(term)}(?:'s|’s|s)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(chunkText)
+            val flexWords = term.split(Regex("""\s+""")).joinToString("""\s+""") { Regex.escape(it) }
+            Regex("""\b$flexWords(?:'s|’s|s|d|ed|ing)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(chunkText)
         } else {
             chunkText.contains(term, ignoreCase = true)
         }

@@ -9,12 +9,14 @@ import com.yiyue.reader.domain.model.Bookmark
 import com.yiyue.reader.domain.model.CacheStats
 import com.yiyue.reader.domain.model.ChapterContent
 import com.yiyue.reader.domain.model.ChapterInfo
+import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ConnectionTestResult
 import com.yiyue.reader.domain.model.ExportOptions
 import com.yiyue.reader.domain.model.ExportResult
 import com.yiyue.reader.domain.model.GlossaryCandidate
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PageAnalysis
+import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.ReaderTarget
 import com.yiyue.reader.domain.model.TranslationEvent
 import com.yiyue.reader.domain.model.UpdateCheckResult
@@ -76,6 +78,8 @@ interface TranslationEngine {
         chapterIndex: Int,
         startParagraph: Int = 0,
         onlyMissing: Boolean = true,
+        extraTerms: List<GlossaryEntry> = emptyList(),
+        forceRetranslateTerms: List<String> = emptyList(),
     ): Flow<TranslationEvent>
 
     /** 单独重翻一段；forceBackup=true 时强制使用备用接口 */
@@ -99,6 +103,15 @@ interface GlossaryRepository {
     /** AI 扫描前几章，列出主要角色 / 名词及建议译名，供用户确认 */
     suspend fun scanCandidates(bookId: String, chapterCount: Int = 3): List<GlossaryCandidate>
     suspend fun acceptCandidates(bookId: String, candidates: List<GlossaryCandidate>)
+
+    /** 第一步（预读提取）：通读单章全文，提取非字面俚语、双关语、特定设定词及世界观增量建议 */
+    suspend fun preReadChapter(bookId: String, chapterIndex: Int, forceRefresh: Boolean = false): ChapterPreReadResult
+    suspend fun acceptPreReadTerms(bookId: String, terms: List<PreReadTermCandidate>)
+
+    /** 本书《世界观、人物口吻与基调设定集》：AI 扫描生成 / 随章节浓缩生长（控长 <= 650字）/ 手动编辑保存 */
+    suspend fun generateOrRefreshWorldview(bookId: String, chapterCount: Int = 3): String
+    suspend fun evolveWorldviewWithDelta(bookId: String, delta: String): String
+    suspend fun saveWorldview(bookId: String, worldview: String)
 
     /** 粘贴导入，支持「Alice = 爱丽丝 #女」等常见格式，返回导入条数 */
     suspend fun importFromText(bookId: String, text: String): Int
