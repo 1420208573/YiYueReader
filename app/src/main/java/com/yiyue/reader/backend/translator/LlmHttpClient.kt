@@ -1,0 +1,463 @@
+package com.yiyue.reader.backend.translator
+
+import com.yiyue.reader.domain.model.ApiConfig
+import com.yiyue.reader.domain.model.ConnectionTestResult
+import com.yiyue.reader.domain.model.TranslationPrefs
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+
+class LlmRefusalException(message: String) : Exception(message)
+class LlmFatalException(message: String) : Exception(message)
+class LlmTransientException(message: String) : Exception(message)
+
+data class LlmCompletionResult(
+    val text: String,
+    val cutOff: Boolean,
+    val inputTokens: Long,
+    val outputTokens: Long,
+    val costCny: Double,
+)
+
+/**
+ * 兼容 OpenAI 格式的 HTTP + SSE 流式大模型客户端。
+ * 支持：模型列表拉取、连通性测速、流式实时接收、不兼容代理自动降级非流式、敏感词拒翻识别、Token 与预估花费核算。
+ */
+class LlmHttpClient {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(95, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val refusalMsgRegex = Regex(
+        """content|policy|safety|moderation|sensitive|filter|prohibit|inappropriate|blocked|violat|nsfw|sexual|harm|违规|敏感|安全策略|无法翻译|不能提供""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val refusalReplyRegex = Regex(
+        """^(?:I(?:'m| am)?\s+(?:sorry|unable)|As an AI|I cannot|I can't|抱歉[，,]?\s*我(?:无法|不能)|对不起[，,]?\s*我(?:无法|不能)|该内容(?:涉及|包含|违反))""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun chatEndpoint(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
+        require(clean.startsWith("http://") || clean.startsWith("https://")) { "请填写有效的 HTTP(S) API Base URL" }
+        return if (clean.endsWith("/chat/completions", ignoreCase = true)) clean else "$clean/chat/completions"
+    }
+
+    fun modelsEndpoint(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/').replace(Regex("""/chat/completions$""", RegexOption.IGNORE_CASE), "")
+        require(clean.startsWith("http://") || clean.startsWith("https://")) { "请填写有效的 HTTP(S) API Base URL" }
+        return "$clean/models"
+    }
+
+    suspend fun fetchModels(config: ApiConfig): List<String> = withContext(Dispatchers.IO) {
+        if (config.apiKey.isBlank()) throw IllegalStateException("请先填写 API Key")
+        val req = Request.Builder()
+            .url(modelsEndpoint(config.baseUrl))
+            .header("Authorization", "Bearer ${config.apiKey.trim()}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseErrorMessage(body, resp.code))
+            }
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+            val out = linkedSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                val id = when (item) {
+                    is String -> item
+                    is JSONObject -> item.optString("id").ifBlank { item.optString("name") }
+                    else -> ""
+                }.trim().removePrefix("models/")
+                if (id.isNotEmpty()) out.add(id)
+            }
+            out.sorted()
+        }
+    }
+
+    suspend fun testConnection(config: ApiConfig): ConnectionTestResult = withContext(Dispatchers.IO) {
+        if (config.apiKey.isBlank()) return@withContext ConnectionTestResult(false, 0L, "请先填写 API Key")
+        if (config.model.isBlank()) return@withContext ConnectionTestResult(false, 0L, "请填写模型名称")
+        val started = System.currentTimeMillis()
+        runCatching {
+            val res = executeNonStreaming(
+                config = config,
+                systemPrompt = "只回复 OK。",
+                userPrompt = "OK",
+                temperature = 0.0,
+                maxTokens = 16,
+            )
+            val elapsed = System.currentTimeMillis() - started
+            ConnectionTestResult(true, elapsed, "连通正常 · ${elapsed}ms · 回复「${res.text.take(24)}」")
+        }.getOrElse { err ->
+            val elapsed = System.currentTimeMillis() - started
+            ConnectionTestResult(false, elapsed, "测试失败：${err.message ?: "连接异常"}")
+        }
+    }
+
+    suspend fun completeJson(
+        config: ApiConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int? = null,
+    ): String {
+        return executeNonStreaming(
+            config = config,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            temperature = 0.15,
+            maxTokens = maxTokens,
+        ).text
+    }
+
+    /**
+     * 带「主力重试 + 备用兜底接口自动接管」的 JSON/结构化调用：
+     * 解决推理模型思考 token 耗尽返回空串、网络抖动或敏感文本触发主力审查的问题。
+     */
+    suspend fun completeJsonWithFailover(
+        prefs: TranslationPrefs,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int? = null,
+    ): String {
+        val candidates = buildList {
+            if (prefs.primary.hasKey && prefs.primary.model.isNotBlank()) add(prefs.primary)
+            if (prefs.backupEnabled && prefs.backup.hasKey && prefs.backup.model.isNotBlank()) add(prefs.backup)
+        }
+        if (candidates.isEmpty()) {
+            throw LlmFatalException("请先在「任务与设置」中填写并保存主力接口 API Key")
+        }
+
+        var lastErr: Exception? = null
+        for ((cfgIdx, cfg) in candidates.withIndex()) {
+            val maxTries = if (cfgIdx == 0) 2 else 1
+            for (attempt in 0 until maxTries) {
+                try {
+                    return executeNonStreaming(
+                        config = cfg,
+                        systemPrompt = systemPrompt,
+                        userPrompt = userPrompt,
+                        temperature = 0.15,
+                        maxTokens = maxTokens,
+                    ).text
+                } catch (fatal: LlmFatalException) {
+                    lastErr = fatal
+                    break
+                } catch (refusal: LlmRefusalException) {
+                    lastErr = refusal
+                    break
+                } catch (transient: Exception) {
+                    lastErr = transient
+                    if (attempt + 1 < maxTries) delay(600L)
+                }
+            }
+        }
+        throw lastErr ?: LlmTransientException("AI 接口未返回有效内容，请稍后重试")
+    }
+
+    suspend fun translateText(
+        config: ApiConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        stream: Boolean,
+        onPreview: suspend (String) -> Unit,
+    ): LlmCompletionResult {
+        if (config.apiKey.isBlank()) throw LlmFatalException("请先在设置中填写 API Key")
+        if (config.model.isBlank()) throw LlmFatalException("请先填写模型名称")
+
+        return if (stream) {
+            try {
+                executeStreaming(config, systemPrompt, userPrompt, onPreview)
+            } catch (fallback: FallbackToNonStreamException) {
+                executeNonStreaming(config, systemPrompt, userPrompt, temperature = 0.3, maxTokens = null)
+            }
+        } else {
+            executeNonStreaming(config, systemPrompt, userPrompt, temperature = 0.3, maxTokens = null)
+        }
+    }
+
+    private class FallbackToNonStreamException : Exception()
+
+    private suspend fun executeNonStreaming(
+        config: ApiConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Double,
+        maxTokens: Int?,
+    ): LlmCompletionResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("model", config.model.trim())
+            put("temperature", temperature)
+            put("stream", false)
+            if (maxTokens != null) put("max_tokens", maxTokens)
+            put(
+                "messages",
+                JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    put(JSONObject().put("role", "user").put("content", userPrompt))
+                },
+            )
+        }
+        val req = Request.Builder()
+            .url(chatEndpoint(config.baseUrl))
+            .header("Authorization", "Bearer ${config.apiKey.trim()}")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(req).awaitExecute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw classifyHttpError(resp.code, parseErrorMessage(raw, resp.code))
+            }
+            val data = runCatching { JSONObject(raw) }.getOrElse {
+                throw LlmTransientException("解析接口返回 JSON 失败")
+            }
+            if (data.has("error") && !data.isNull("error")) {
+                val errMsg = data.optJSONObject("error")?.optString("message") ?: "接口返回错误"
+                throw classifyHttpError(resp.code, errMsg)
+            }
+            val choice = data.optJSONArray("choices")?.optJSONObject(0)
+                ?: throw LlmTransientException("接口未返回 choices")
+            val finishReason = choice.optString("finish_reason", "")
+            val msgObj = choice.optJSONObject("message")
+            val contentText = extractMessageText(msgObj?.opt("content")).trim()
+            // 兼容部分 OpenAI 兼容网关把 JSON 放在 tool / text 字段或流式回退的情况
+            val text = contentText.ifBlank { choice.optString("text", "").trim() }
+
+            if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
+                throw LlmRefusalException("接口触发内容审查过滤 ($finishReason)")
+            }
+            if (text.isBlank()) {
+                if (finishReason == "length") {
+                    throw LlmTransientException("模型思考长度超限导致输出为空，正在自动重试")
+                }
+                throw LlmRefusalException("接口返回空内容，可能是该模型触发内容过滤或临时繁忙")
+            }
+            if (userPrompt.length > 80 && text.length < 220 && refusalReplyRegex.containsMatchIn(text)) {
+                throw LlmRefusalException("模型拒绝翻译：$text")
+            }
+
+            val usage = data.optJSONObject("usage")
+            val inTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0 }
+                ?: ((systemPrompt.length + userPrompt.length) / 3L + 12L)
+            val outTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0 }
+                ?: (text.length / 2L + 10L)
+
+            LlmCompletionResult(
+                text = text,
+                cutOff = finishReason.isNotEmpty() && finishReason != "stop",
+                inputTokens = inTok,
+                outputTokens = outTok,
+                costCny = estimateCostCny(config.model, inTok, outTok),
+            )
+        }
+    }
+
+    private suspend fun executeStreaming(
+        config: ApiConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        onPreview: suspend (String) -> Unit,
+    ): LlmCompletionResult {
+        val payload = JSONObject().apply {
+            put("model", config.model.trim())
+            put("temperature", 0.3)
+            put("stream", true)
+            put(
+                "messages",
+                JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    put(JSONObject().put("role", "user").put("content", userPrompt))
+                },
+            )
+        }
+        val req = Request.Builder()
+            .url(chatEndpoint(config.baseUrl))
+            .header("Authorization", "Bearer ${config.apiKey.trim()}")
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        return client.newCall(req).awaitExecute().use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                if (resp.code in setOf(400, 405, 406, 415, 422, 501) && errBody.isBlank()) {
+                    throw FallbackToNonStreamException()
+                }
+                throw classifyHttpError(resp.code, parseErrorMessage(errBody, resp.code))
+            }
+
+            val contentType = resp.header("Content-Type").orEmpty()
+            val body = resp.body ?: throw FallbackToNonStreamException()
+
+            if (contentType.contains("application/json", ignoreCase = true)) {
+                // 个别中转站即便 stream=true 也直接返回 JSON
+                val raw = withContext(Dispatchers.IO) { body.string() }
+                val data = runCatching { JSONObject(raw) }.getOrNull() ?: throw FallbackToNonStreamException()
+                val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: throw FallbackToNonStreamException()
+                val text = extractMessageText(choice.optJSONObject("message")?.opt("content")).trim()
+                val reason = choice.optString("finish_reason", "")
+                if (reason in setOf("content_filter", "safety")) throw LlmRefusalException("内容过滤")
+                if (text.isBlank()) throw LlmRefusalException("空回复")
+                onPreview(text)
+                val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
+                val outTok = (text.length / 2L + 10L)
+                return@use LlmCompletionResult(
+                    text = text,
+                    cutOff = reason.isNotEmpty() && reason != "stop",
+                    inputTokens = inTok,
+                    outputTokens = outTok,
+                    costCny = estimateCostCny(config.model, inTok, outTok),
+                )
+            }
+
+            val sb = StringBuilder()
+            var finishReason = ""
+            var sawDone = false
+            var sawEvent = false
+            var lastEmitAt = 0L
+
+            withContext(Dispatchers.IO) {
+                val source = body.source()
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
+                    if (trimmed.startsWith("{") && !sawEvent) {
+                        // 某些接口不带 data: 直接返回 JSON 错误或结果
+                        throw FallbackToNonStreamException()
+                    }
+                    if (!trimmed.startsWith("data:")) continue
+                    val dataStr = trimmed.removePrefix("data:").trim()
+                    if (dataStr == "[DONE]") {
+                        sawDone = true
+                        break
+                    }
+                    val ev = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                    sawEvent = true
+                    if (ev.has("error") && !ev.isNull("error")) {
+                        val msg = ev.optJSONObject("error")?.optString("message") ?: "流式接口错误"
+                        throw classifyHttpError(400, msg)
+                    }
+                    val choice = ev.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    val delta = choice.optJSONObject("delta")
+                    val piece = extractMessageText(delta?.opt("content"))
+                    if (piece.isNotEmpty()) {
+                        sb.append(piece)
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitAt >= 90L) {
+                            lastEmitAt = now
+                            onPreview(sb.toString())
+                        }
+                    }
+                    val reason = choice.optString("finish_reason", "")
+                    if (reason.isNotEmpty() && reason != "null") finishReason = reason
+                }
+            }
+
+            if (!sawEvent && sb.isEmpty()) throw FallbackToNonStreamException()
+
+            val resultText = sb.toString().trim()
+            if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
+                if (resultText.isEmpty()) throw LlmRefusalException("触发内容审查过滤")
+            }
+            if (resultText.isEmpty()) throw LlmRefusalException("流式返回空译文")
+            if (userPrompt.length > 80 && resultText.length < 220 && refusalReplyRegex.containsMatchIn(resultText)) {
+                throw LlmRefusalException("模型拒绝翻译：$resultText")
+            }
+
+            onPreview(resultText)
+            val cutOff = if (finishReason.isNotEmpty()) finishReason != "stop" else !sawDone
+            val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
+            val outTok = (resultText.length / 2L + 10L)
+            LlmCompletionResult(
+                text = resultText,
+                cutOff = cutOff,
+                inputTokens = inTok,
+                outputTokens = outTok,
+                costCny = estimateCostCny(config.model, inTok, outTok),
+            )
+        }
+    }
+
+    private suspend fun Call.awaitExecute(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(LlmTransientException("网络错误：${e.message}"))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) cont.resume(response) else response.close()
+                }
+            },
+        )
+    }
+
+    private fun extractMessageText(raw: Any?): String = when (raw) {
+        is String -> raw
+        is JSONArray -> buildString {
+            for (i in 0 until raw.length()) {
+                val part = raw.optJSONObject(i) ?: continue
+                if (part.optString("type") == "text") append(part.optString("text", ""))
+            }
+        }
+        else -> ""
+    }
+
+    private fun parseErrorMessage(raw: String, code: Int): String {
+        val parsed = runCatching { JSONObject(raw).optJSONObject("error")?.optString("message") }.getOrNull()
+        return parsed?.takeIf { it.isNotBlank() } ?: "HTTP $code"
+    }
+
+    private fun classifyHttpError(code: Int, message: String): Exception {
+        if (code in setOf(400, 422, 451) && refusalMsgRegex.containsMatchIn(message)) {
+            return LlmRefusalException("接口内容拦截：$message")
+        }
+        if (code in setOf(401, 402, 403, 404)) {
+            return LlmFatalException("鉴权或模型配置错误：$message")
+        }
+        if (code in setOf(408, 429) || code >= 500) {
+            return LlmTransientException("接口暂时不可用 ($code)：$message")
+        }
+        return LlmTransientException(message)
+    }
+
+    /** 估算每次调用的人民币成本（按主流模型公开单价粗略估算） */
+    private fun estimateCostCny(model: String, inputTokens: Long, outputTokens: Long): Double {
+        val m = model.lowercase()
+        val (inPerMillion, outPerMillion) = when {
+            "deepseek" in m -> 2.0 to 8.0
+            "flash" in m || "mini" in m || "glm-4-flash" in m -> 1.0 to 4.0
+            "gpt-4o" in m -> 18.0 to 72.0
+            "claude" in m || "pro" in m -> 21.0 to 105.0
+            else -> 3.0 to 9.0
+        }
+        return (inputTokens * inPerMillion + outputTokens * outPerMillion) / 1_000_000.0
+    }
+}

@@ -1,0 +1,392 @@
+package com.yiyue.reader.backend.extractor
+
+import android.net.Uri
+import com.yiyue.reader.backend.db.YiYueDatabase
+import com.yiyue.reader.backend.db.optNullableString
+import com.yiyue.reader.domain.model.BookLanguage
+import org.json.JSONObject
+
+data class SiteRule(
+    val id: String,
+    val hostRegex: Regex,
+    val bookTitleSelector: String? = null,
+    val titleSelector: String? = null,
+    val authorSelector: String? = null,
+    val contentSelector: String? = null,
+    val nextPageSelector: String? = null,
+    val nextChapterSelector: String? = null,
+    val prevChapterSelector: String? = null,
+    val choiceSelector: String? = null,
+    val bodyParagraphs: Boolean = false,
+    val metaFilter: Boolean = false,
+    val strictVisibility: Boolean = false,
+    val multiPageChapter: Boolean = false,
+    val unwrapPre: Boolean = false,
+    val metaContent: Boolean = false,
+    val guessNextChapter: Boolean = false,
+    val defaultLanguage: BookLanguage = BookLanguage.ENGLISH,
+)
+
+/**
+ * 13+ 主流外文小说站点适配规则 + 同书归属识别 + 年龄确认穿透 + 元信息防误删过滤。
+ * 移植并增强自原脚本。
+ */
+object SiteRules {
+
+    val builtinRules: List<SiteRule> = listOf(
+        SiteRule(
+            id = "mcstories",
+            hostRegex = Regex("""(^|\.)mcstories\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = "h3.title, h2.title, .mc_title, article > h1, h1",
+            titleSelector = "h3.title, h2.title, .mc_title, article > h1, h2, h1, .title",
+            contentSelector = "#mcstories, article, div.story",
+            bodyParagraphs = true,
+            metaFilter = true,
+            guessNextChapter = true,
+        ),
+        SiteRule(
+            id = "literotica",
+            hostRegex = Regex("""(^|\.)literotica\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = "h1[class*=\"_title\"], h1.headline, .b-story-header h1, .j_bm h1, h1",
+            titleSelector = "h1[class*=\"_title\"], h1.headline, .b-story-header h1, .j_bm h1, h1",
+            contentSelector = ".aa_ht > div, .aa_ht, .b-story-body-x > div, .b-story-body-x, [class*=\"_article__content\"], .panel.article",
+            nextPageSelector = "a[class*=\"_pagination__item\"][title*=\"Next\"], a.l_bJ[title*=\"Next\"], .b-pager-next a[href*=\"?page=\"], a[rel=\"next\"][href*=\"?page=\"]",
+            nextChapterSelector = "[class*=\"_series__next\"] a[href*=\"/s/\"], [class*=\"_ReadNext\"] a[href*=\"/s/\"], .b-pager-next a:not([href*=\"?page=\"]), a.b-Controls__next",
+            prevChapterSelector = "[class*=\"_series__prev\"] a[href*=\"/s/\"], .b-pager-prev a:not([href*=\"?page=\"]), a.b-Controls__prev",
+            multiPageChapter = true,
+        ),
+        SiteRule(
+            id = "readonlymind",
+            hostRegex = Regex("""(^|\.)readonlymind\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = ".chapter-overview > header h1, .story-overview h1, meta[property=\"og:title\"]",
+            titleSelector = ".chapter-overview > header h2, .chapter-title, .chapter-overview > header h1",
+            authorSelector = "meta[name=\"author\"], .chapter-overview > header h3 a, .chapter-overview a.author, .story-overview a.author",
+            contentSelector = "section#chapter-content, #chapter-content, .chapter-prose, .chapter-content",
+            nextChapterSelector = ".chapter-navigation-next a, nav.chapter-navigation a[rel=\"next\"]",
+            prevChapterSelector = ".chapter-navigation-previous a, nav.chapter-navigation a[rel=\"prev\"]",
+            guessNextChapter = true,
+        ),
+        SiteRule(
+            id = "ao3",
+            hostRegex = Regex("""(^|\.)archiveofourown\.org$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = "h2.title.heading, .preface h2.title",
+            titleSelector = "#chapters > .chapter h3.title, h2.title.heading, h1",
+            authorSelector = ".preface a[rel=\"author\"], h3.byline a[rel=\"author\"]",
+            contentSelector = "#chapters > .chapter > div.userstuff[role=\"article\"], #chapters div.userstuff[role=\"article\"], #workskin div.userstuff",
+            nextChapterSelector = "li.chapter.next a",
+            prevChapterSelector = "li.chapter.previous a",
+        ),
+        SiteRule(
+            id = "royalroad",
+            hostRegex = Regex("""(^|\.)royalroad\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = ".fic-header h2, .fic-header h1, .fic-title h1",
+            titleSelector = ".fic-header h1, h1.font-white, h1",
+            authorSelector = ".fic-header h4 a, .fic-header a[href*=\"/profile/\"]",
+            contentSelector = ".chapter-inner.chapter-content",
+            nextChapterSelector = ".nav-buttons a[rel=\"next\"]",
+            prevChapterSelector = ".nav-buttons a[rel=\"prev\"]",
+            strictVisibility = true,
+        ),
+        SiteRule(
+            id = "scribblehub",
+            hostRegex = Regex("""(^|\.)scribblehub\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = ".chp_byauthor a[href*=\"/series/\"], .fic_title",
+            titleSelector = ".chapter-title, h1",
+            authorSelector = ".chp_byauthor a[href*=\"/profile/\"], .auth_name_fic",
+            contentSelector = "#chp_raw",
+            nextChapterSelector = "a.btn-next",
+            prevChapterSelector = "a.btn-prev",
+        ),
+        SiteRule(
+            id = "fanfiction",
+            hostRegex = Regex("""(^|\.)fanfiction\.net$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = "#profile_top b.xcontrast_txt",
+            titleSelector = "#profile_top b.xcontrast_txt, h1",
+            authorSelector = "#profile_top a.xcontrast_txt[href*=\"/u/\"]",
+            contentSelector = "#storytext",
+        ),
+        SiteRule(
+            id = "chyoa",
+            hostRegex = Regex("""(^|\.)chyoa\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = ".story-head h1, header.question-header h1",
+            titleSelector = "header.question-header h1, .story-head h1, h1",
+            contentSelector = ".chapter-content",
+            choiceSelector = ".question-content ul li a[href]",
+        ),
+        SiteRule(
+            id = "syosetu",
+            hostRegex = Regex("""(^|\.)syosetu\.com$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = ".p-novel__title, .novel_title, .c-announce a[href*=\"/\"]",
+            titleSelector = ".p-novel__subtitle, .novel_subtitle, .p-novel__title, h1",
+            authorSelector = ".p-novel__author a, .novel_writername a",
+            contentSelector = ".js-novel-text.p-novel__text--honbun, .p-novel__body, #novel_honbun",
+            nextChapterSelector = ".c-pager__item--next, a.novelview_pager-next",
+            prevChapterSelector = ".c-pager__item--before, a.novelview_pager-before",
+            defaultLanguage = BookLanguage.JAPANESE,
+        ),
+        SiteRule(
+            id = "kakuyomu",
+            hostRegex = Regex("""(^|\.)kakuyomu\.jp$""", RegexOption.IGNORE_CASE),
+            bookTitleSelector = "#contentMain-header-workTitle, .widget-workTitle",
+            titleSelector = ".widget-episodeTitle, h1",
+            authorSelector = "#contentMain-header-author a",
+            contentSelector = ".widget-episodeBody",
+            nextChapterSelector = "#contentMain-readNextEpisode, a[href*=\"/episodes/\"][rel=\"next\"]",
+            prevChapterSelector = "#contentMain-readPreviousEpisode, a[href*=\"/episodes/\"][rel=\"prev\"]",
+            defaultLanguage = BookLanguage.JAPANESE,
+        ),
+        SiteRule(
+            id = "nifty",
+            hostRegex = Regex("""(^|\.)nifty\.org$""", RegexOption.IGNORE_CASE),
+            titleSelector = "h1, h2, title",
+            unwrapPre = true,
+            metaFilter = true,
+        ),
+        SiteRule(
+            id = "wattpad",
+            hostRegex = Regex("""(^|\.)wattpad\.com$""", RegexOption.IGNORE_CASE),
+            titleSelector = "header h1, h2.part-title, h1",
+            contentSelector = "pre > p, .panel-reading pre, [data-page-number]",
+            nextChapterSelector = "a.next-part-link",
+        ),
+        SiteRule(
+            id = "pixiv",
+            hostRegex = Regex("""(^|\.)pixiv\.net$""", RegexOption.IGNORE_CASE),
+            titleSelector = "h1, .title, [class*=\"title\"]",
+            metaContent = true,
+            defaultLanguage = BookLanguage.JAPANESE,
+        ),
+    )
+
+    val contentSelectorHints = listOf(
+        "article", "[role=\"article\"]", "main", "[role=\"main\"]",
+        "#chapter-content", ".chapter-content", ".chapter-inner", "#chp_raw",
+        "#storytext", ".storytext", ".story-text", ".story-body", ".b-story-body-x", ".aa_ht",
+        "#novel_honbun", ".p-novel__body", ".widget-episodeBody",
+        ".entry-content", ".post-content", ".read-content", "#nr1", "#booktxt", "#txtcontent",
+        ".prose", "#story", ".chapter", "#content", ".content",
+    )
+
+    val sceneBreakRegex = Regex("""^(?:[*＊✦✧★☆◆◇•·~～=\-_—─]{2,}|(?:\s*[*＊✦✧◆◇•·~～\-]\s*){3,}|#{3,})$""")
+    val noiseRegex = Regex(
+        """\b(?:ad|ads|advert|advertisement|sponsor|sponsored|banner|promo|related|recommend|comments?|disqus|respond|reply|share|social|follow|subscribe|newsletter|sidebar|widget|footer|copyright|breadcrumb|pagination|pager|nav-links|post-navigation|cookie|consent|popup|modal|login-prompt|donate|patreon|author-bio)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val nonChapterPathRegex = Regex(
+        """/(?:login|logout|signin|signup|register|search|tags?|categor(?:y|ies)|authors?|users?|members?|profile|account|settings|donate|patreon|ko-fi|discord|privacy|terms|contact|report|abuse|comments?|reviews?|bookmarks?|feed|rss)(?:/|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val staticExtRegex = Regex(
+        """\.(?:jpg|jpeg|png|gif|webp|svg|ico|css|js|mjs|json|xml|pdf|zip|rar|7z|epub|mobi|mp3|mp4|webm)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun match(url: String, db: YiYueDatabase? = null): SiteRule? {
+        val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+        if (host.isEmpty()) return null
+        val base = builtinRules.firstOrNull { it.hostRegex.containsMatchIn(host) }
+        val patch = db?.getSitePatch(host) ?: return base
+        val obj = runCatching { JSONObject(patch.ruleJson) }.getOrNull() ?: return base
+        return SiteRule(
+            id = obj.optNullableString("id") ?: base?.id ?: "$host-ai",
+            hostRegex = base?.hostRegex ?: Regex("(^|\\.)${Regex.escape(host)}$", RegexOption.IGNORE_CASE),
+            bookTitleSelector = obj.optNullableString("bookTitleSelector") ?: base?.bookTitleSelector,
+            titleSelector = obj.optNullableString("titleSelector") ?: base?.titleSelector,
+            authorSelector = obj.optNullableString("authorSelector") ?: base?.authorSelector,
+            contentSelector = obj.optNullableString("contentSelector") ?: base?.contentSelector,
+            nextPageSelector = base?.nextPageSelector,
+            nextChapterSelector = obj.optNullableString("nextChapterSelector") ?: base?.nextChapterSelector,
+            prevChapterSelector = obj.optNullableString("prevChapterSelector") ?: base?.prevChapterSelector,
+            choiceSelector = base?.choiceSelector,
+            bodyParagraphs = if (obj.has("bodyParagraphs")) obj.optBoolean("bodyParagraphs") else (base?.bodyParagraphs ?: false),
+            metaFilter = if (obj.has("metaFilter")) obj.optBoolean("metaFilter") else (base?.metaFilter ?: false),
+            strictVisibility = base?.strictVisibility ?: false,
+            multiPageChapter = base?.multiPageChapter ?: false,
+            unwrapPre = if (obj.has("unwrapPre")) obj.optBoolean("unwrapPre") else (base?.unwrapPre ?: false),
+            metaContent = base?.metaContent ?: false,
+            guessNextChapter = if (obj.has("guessNextChapter")) obj.optBoolean("guessNextChapter") else (base?.guessNextChapter ?: false),
+            defaultLanguage = base?.defaultLanguage ?: BookLanguage.ENGLISH,
+        )
+    }
+
+    fun cleanUrl(rawUrl: String): String {
+        return runCatching {
+            val normalizedInput = rawUrl.trim().replace("%40", "@")
+            val uri = Uri.parse(normalizedInput)
+            val rawEncodedPath = uri.encodedPath?.replace("%40", "@") ?: ""
+            val normPath = when {
+                rawEncodedPath.isEmpty() -> ""
+                rawEncodedPath.length > 1 && rawEncodedPath.endsWith("/") -> rawEncodedPath.trimEnd('/')
+                else -> rawEncodedPath
+            }
+            val builder = uri.buildUpon().encodedPath(normPath).fragment(null).clearQuery()
+            for (name in uri.queryParameterNames) {
+                if (!Regex("""^(?:utm_\w+|aa_ht|fbclid|gclid|igshid|spm|from|ref|source|_t|confirm_adult|view_adult)$""", RegexOption.IGNORE_CASE).matches(name)) {
+                    uri.getQueryParameters(name).forEach { builder.appendQueryParameter(name, it) }
+                }
+            }
+            builder.build().toString()
+        }.getOrDefault(rawUrl)
+    }
+
+    /** 生成用于后台 HTTP 抓取的 URL：保留 @ 路径并为需要的站点补齐规范后缀/参数 */
+    fun toFetchUrl(rawUrl: String): String {
+        val cleaned = cleanUrl(rawUrl)
+        return runCatching {
+            val uri = Uri.parse(cleaned)
+            val host = uri.host.orEmpty().lowercase()
+            when {
+                host.endsWith("readonlymind.com") -> {
+                    val path = uri.encodedPath.orEmpty().replace("%40", "@")
+                    if (Regex("""^/@[^/]+/[^/]+(?:/\d+)?$""").matches(path) && !path.endsWith("/")) {
+                        uri.buildUpon().encodedPath("$path/").build().toString()
+                    } else {
+                        cleaned
+                    }
+                }
+                host.endsWith("archiveofourown.org") -> {
+                    if (uri.getQueryParameter("view_adult") == null) {
+                        uri.buildUpon().appendQueryParameter("view_adult", "true").build().toString()
+                    } else cleaned
+                }
+                else -> cleaned
+            }
+        }.getOrDefault(cleaned)
+    }
+
+    fun chapterStoryKey(rawUrl: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val origin = "${uri.scheme ?: "https"}://${uri.host ?: ""}"
+        val path = (uri.path ?: "/").trimEnd('/').ifEmpty { "/" }
+        val host = (uri.host ?: "").lowercase()
+
+        // 通用 /@author/story(/chapter) 结构（兼容 Fediverse / WriteFreely / ReadOnlyMind 等各类创作站）
+        Regex("""^(/@[^/]+/[^/]+)(?:/\d+.*)?$""").find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        Regex("""^(/works/\d+)(?:/chapters/\d+)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        Regex("""^(/fiction/\d+)(?:/[^/]+)?(?:/chapter/\d+(?:/[^/]+)?)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        Regex("""^(/s/\d+)(?:/\d+(?:/.*)?)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        Regex("""^/(?:read|series)/(\d+)""", RegexOption.IGNORE_CASE).find(path)?.let {
+            return "$origin/sh/${it.groupValues[1]}"
+        }
+        Regex("""^(/works/\d+)(?:/episodes/\d+)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        if (host.endsWith("literotica.com")) {
+            Regex("""^/s/([a-z0-9-]+?)(?:-(?:ch|chap|chapter|pt|part)-\d+|-\d{1,3})?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+                return "$origin/s/${it.groupValues[1]}"
+            }
+        }
+        Regex("""^(.+?)/(?:ch(?:ap(?:ter)?)?[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        return origin + path
+    }
+
+    fun isSameStoryUrl(candidate: String, originUrl: String, storyKey: String = chapterStoryKey(originUrl)): Boolean {
+        val candUri = runCatching { Uri.parse(candidate) }.getOrNull() ?: return false
+        val origUri = runCatching { Uri.parse(originUrl) }.getOrNull() ?: return false
+        if (!candUri.host.equals(origUri.host, ignoreCase = true)) return false
+        val path = (candUri.path ?: "").trimEnd('/')
+        if (staticExtRegex.containsMatchIn(path) || nonChapterPathRegex.containsMatchIn(path)) return false
+        val host = (candUri.host ?: "").lowercase()
+        val origPath = (origUri.path ?: "").trimEnd('/')
+        if (Regex("""^/@[^/]+/[^/]+(?:/.*)?$""").matches(origPath)) {
+            return Regex("""^/@[^/]+/[^/]+/\d+$""").matches(path) && chapterStoryKey(candidate) == storyKey
+        }
+        if (chapterStoryKey(candidate) == storyKey) return true
+        if (host.endsWith("literotica.com") && Regex("""^/s/[a-z0-9-]+$""", RegexOption.IGNORE_CASE).matches(path)) return true
+        if (host.endsWith("chyoa.com") && Regex("""^/chapter/""", RegexOption.IGNORE_CASE).containsMatchIn(path)) return true
+        return false
+    }
+
+    private val ageGateOrErrorRegex = Regex(
+        """(?:age\s+verification|verify\s+your\s+age|confirm\s+your\s+age|adult\s+content\s+warning|this\s+story\s+contains\s+adult|are\s+you\s+(?:over|at\s+least)\s+18|just\s+a\s+moment|attention\s+required|checking\s+your\s+browser|access\s+denied|404\s+not\s+found|需要年龄验证|年龄验证|年[龄齡][确確]认|请确认年龄|章节抓取失败|未命名章节)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isAgeGateOrErrorText(text: String?): Boolean {
+        val s = text?.trim().orEmpty()
+        if (s.isEmpty()) return true
+        return ageGateOrErrorRegex.containsMatchIn(s)
+    }
+
+    fun humanizeSlugFromUrl(rawUrl: String): String? {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return null
+        val segments = (uri.path ?: "").trim('/').split('/').filter { it.isNotBlank() }
+        val candidate = when {
+            segments.size >= 2 && segments.last().all { it.isDigit() } -> segments[segments.size - 2]
+            segments.size >= 2 && segments.first().startsWith("@") -> segments[1]
+            else -> segments.lastOrNull()
+        } ?: return null
+        if (candidate.all { it.isDigit() } || candidate.length < 2) return null
+        val spaced = candidate
+            .replace(Regex("""[-_]+"""), " ")
+            .replace(Regex("""([a-z])([A-Z])"""), "$1 $2")
+            .trim()
+        return spaced.takeIf { it.isNotBlank() }
+    }
+
+    fun detectLanguage(sample: String, fallback: BookLanguage = BookLanguage.ENGLISH): BookLanguage {
+        val hasHiraganaOrKatakana = sample.any { it in '\u3040'..'\u30FF' }
+        return if (hasHiraganaOrKatakana) BookLanguage.JAPANESE else fallback
+    }
+
+    fun normalizeParagraph(text: String): String =
+        text.replace('\u00a0', ' ')
+            .replace(Regex("""[\u200b-\u200d\ufeff]"""), "")
+            .replace("\r", "")
+            .replace(Regex("""[ \t]+\n"""), "\n")
+            .trim()
+
+    fun unwrapHardWrappedText(raw: String): List<String> {
+        val normalized = raw.replace('\u00a0', ' ').replace("\r", "")
+        val blocks = normalized.split(Regex("""\n\s*\n""")).map { it.trim() }.filter { it.isNotEmpty() }
+        if (blocks.size < 2) {
+            return normalized.split('\n').map { normalizeParagraph(it) }.filter { it.isNotEmpty() }
+        }
+        return blocks.mapNotNull { block ->
+            val lines = block.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            when {
+                lines.isEmpty() -> null
+                lines.size == 1 -> lines[0]
+                else -> {
+                    val avg = lines.sumOf { it.length }.toDouble() / lines.size
+                    if (avg in 35.0..90.0) lines.joinToString(" ").replace(Regex("""\s{2,}"""), " ").trim()
+                    else lines.joinToString("\n")
+                }
+            }
+        }
+    }
+
+    fun isBoundaryMetaParagraph(text: String, index: Int, total: Int): Boolean {
+        val nearStart = index < 8
+        val nearEnd = index >= (total - 5).coerceAtLeast(0)
+        if (!nearStart && !nearEnd) return false
+        val clean = text.trim()
+        if (clean.length > 220) return false
+        if (nearStart) {
+            if (Regex("""^(?:disclaimer|copyright|legal\s+notice|archive\s+notes?|author'?s?\s+notes?|intro\s*comments?|synopsis|summary|tags?|codes?|categories|warnings?)\s*[:：\-—]""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) return true
+            if (Regex("""^copyright\s+(?:©|\(c\)|\d{4}|by\b)""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) return true
+            if (clean.length <= 75 &&
+                Regex("""^by\s+[A-Za-z0-9_@.\-' ]+$""", RegexOption.IGNORE_CASE).matches(clean) &&
+                !Regex("""^by\s+(?:the|then|now|far|all|some|any|most|no|this|that|these|those|my|his|her|our|their|its|morning|night|noon|evening|midnight|dawn|dusk|time|way)\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)
+            ) {
+                return true
+            }
+        }
+        if (nearEnd) {
+            if (clean.length <= 120 && Regex("""^(?:end\s+of\s+(?:part|chapter|book)|to\s+be\s+continued\.{0,3}|send\s+feedback\s+to\b|comments?\s+and\s+feedback\b|return\s+to\s+(?:index|top|story))""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+                return true
+            }
+        }
+        return false
+    }
+}

@@ -1,0 +1,301 @@
+package com.yiyue.reader.backend.worker
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.yiyue.reader.backend.db.BatchJobRecord
+import com.yiyue.reader.backend.db.YiYueDatabase
+import com.yiyue.reader.domain.contract.AppContainer
+import com.yiyue.reader.domain.contract.BatchTranslationScheduler
+import com.yiyue.reader.domain.model.BatchJob
+import com.yiyue.reader.domain.model.BatchStatus
+import com.yiyue.reader.domain.model.ContentBlock
+import com.yiyue.reader.domain.model.TextKind
+import com.yiyue.reader.domain.model.TranslationEvent
+import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * 安卓 15 锁屏/后台批量翻译 Foreground Worker：
+ * 1. 通过 FOREGROUND_SERVICE_DATA_SYNC 通知栏保活；
+ * 2. 持有 PARTIAL_WAKE_LOCK 防止锁屏后断流；
+ * 3. 每完成一章即写入 SQLite，支持随时暂停/继续/断点重连。
+ */
+class BatchTranslationWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    companion object {
+        const val KEY_JOB_ID = "job_id"
+        private const val CHANNEL_PROGRESS = "yiyue_batch_progress"
+        private const val CHANNEL_DONE = "yiyue_batch_done"
+        private const val NOTIF_PROGRESS_ID = 4101
+        private const val NOTIF_DONE_ID = 4102
+    }
+
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        AppContainer.init(applicationContext)
+        val jobId = inputData.getString(KEY_JOB_ID) ?: return@withContext Result.failure()
+
+        ensureChannels()
+        val db = AppContainer.internalDatabase() ?: return@withContext Result.failure()
+        val record = db.getBatchJobRecord(jobId) ?: return@withContext Result.success()
+
+        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "YiYue:BatchTranslate")?.apply {
+            setReferenceCounted(false)
+        }
+        runCatching { wakeLock?.acquire(15 * 60 * 1000L) }
+
+        try {
+            val total = record.chapterIndices.size.coerceAtLeast(1)
+            var done = record.job.doneChapters.coerceIn(0, total)
+            var failed = record.job.failedChapters
+
+            runCatching {
+                setForeground(buildForegroundInfo(record.job.bookTitle, "准备开始…", done, total))
+            }
+
+            for (pos in done until record.chapterIndices.size) {
+                if (isStopped) return@withContext Result.retry()
+                // 每翻译一章自动续期 15 分钟防休眠锁，支持数百章超长篇挂机不断流
+                runCatching { wakeLock?.acquire(15 * 60 * 1000L) }
+
+                val latest = db.getBatchJobRecord(jobId) ?: break
+                if (latest.job.status == BatchStatus.PAUSED || latest.job.status == BatchStatus.CANCELLED) {
+                    return@withContext Result.success()
+                }
+                val chIdx = record.chapterIndices[pos]
+                val chTitle = db.getChapterMetaTitle(record.job.bookId, chIdx) ?: "第 ${chIdx + 1} 章"
+
+                db.updateBatchJobProgress(jobId, done, failed, chTitle, BatchStatus.RUNNING)
+                runCatching {
+                    setForeground(buildForegroundInfo(record.job.bookTitle, chTitle, done, total))
+                }
+
+                var chapterFailed = false
+                AppContainer.translation.translateChapter(
+                    bookId = record.job.bookId,
+                    chapterIndex = chIdx,
+                    startParagraph = 0,
+                    onlyMissing = record.skipTranslated,
+                ).collect { ev ->
+                    if (ev is TranslationEvent.Failed) {
+                        chapterFailed = true
+                    }
+                }
+
+                if (chapterFailed) failed++ else done++
+                db.updateBatchJobProgress(jobId, done, failed, chTitle, BatchStatus.RUNNING)
+            }
+
+            val latest = db.getBatchJobRecord(jobId)
+            if (latest != null && latest.job.status == BatchStatus.RUNNING) {
+                val finalStatus = if (failed > 0 && done == 0) BatchStatus.FAILED else BatchStatus.DONE
+                db.updateBatchJobProgress(jobId, done, failed, null, finalStatus)
+                postCompletionNotification(record.job.bookTitle, done, failed)
+            }
+            Result.success()
+        } finally {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            }
+        }
+    }
+
+    private fun ensureChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_PROGRESS) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL_PROGRESS, "后台批量翻译进度", NotificationManager.IMPORTANCE_LOW),
+                )
+            }
+            if (nm.getNotificationChannel(CHANNEL_DONE) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL_DONE, "批量翻译完成提醒", NotificationManager.IMPORTANCE_DEFAULT),
+                )
+            }
+        }
+    }
+
+    private fun buildForegroundInfo(
+        bookTitle: String,
+        chapterTitle: String,
+        done: Int,
+        total: Int,
+    ): ForegroundInfo {
+        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_PROGRESS)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("正在翻译《$bookTitle》")
+            .setContentText("$chapterTitle（$done/$total 章）")
+            .setProgress(total, done, false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIF_PROGRESS_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIF_PROGRESS_ID, notification)
+        }
+    }
+
+    private fun postCompletionNotification(bookTitle: String, done: Int, failed: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val msg = if (failed == 0) {
+            "《$bookTitle》共 $done 章已全部翻译完成，可随时阅读或导出电子书"
+        } else {
+            "《$bookTitle》已完成 $done 章，另有 $failed 章失败"
+        }
+        val notif = NotificationCompat.Builder(applicationContext, CHANNEL_DONE)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("译阅 · 批量翻译完成")
+            .setContentText(msg)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(NOTIF_DONE_ID, notif)
+    }
+}
+
+class RealBatchScheduler(
+    private val context: Context,
+    private val db: YiYueDatabase,
+) : BatchTranslationScheduler {
+
+    private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    init {
+        // 启动时自动检查是否有因系统强杀而孤立卡在「翻译中」的任务，自动置为「已暂停」方便一键继续
+        recoveryScope.launch {
+            runCatching {
+                val wm = WorkManager.getInstance(context)
+                for (job in db.listBatchJobs()) {
+                    if (job.status == BatchStatus.RUNNING || job.status == BatchStatus.QUEUED) {
+                        val infos = runCatching { wm.getWorkInfosForUniqueWork("yiyue_${job.id}").get() }
+                            .getOrDefault(emptyList())
+                        val stillAlive = infos.any {
+                            it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
+                        }
+                        if (!stillAlive) {
+                            db.updateBatchJobProgress(
+                                jobId = job.id,
+                                doneChapters = job.doneChapters,
+                                failedChapters = job.failedChapters,
+                                currentTitle = job.currentChapterTitle,
+                                status = BatchStatus.PAUSED,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun observeJobs(): Flow<List<BatchJob>> =
+        db.observe(YiYueDatabase.T_BATCH) { it.listBatchJobs() }
+
+    override suspend fun enqueue(
+        bookId: String,
+        chapterIndices: List<Int>,
+        skipTranslated: Boolean,
+    ): String = withContext(Dispatchers.IO) {
+        val book = db.getBook(bookId)
+        val filtered = if (skipTranslated) {
+            chapterIndices.filter { idx ->
+                val ch = db.loadChapterContent(bookId, idx)
+                if (ch == null) true
+                else ch.blocks.filterIsInstance<ContentBlock.Text>()
+                    .any { it.kind != TextKind.DIVIDER && it.translation.isNullOrBlank() }
+            }.ifEmpty { chapterIndices }
+        } else {
+            chapterIndices
+        }
+
+        val jobId = "batch-" + UUID.randomUUID().toString().take(8)
+        val firstTitle = db.getChapterMetaTitle(bookId, filtered.firstOrNull() ?: 0)
+        val job = BatchJob(
+            id = jobId,
+            bookId = bookId,
+            bookTitle = book?.displayTitle ?: "未命名书籍",
+            totalChapters = filtered.size,
+            doneChapters = 0,
+            failedChapters = 0,
+            currentChapterTitle = firstTitle,
+            status = BatchStatus.RUNNING,
+            startedAt = System.currentTimeMillis(),
+        )
+        db.upsertBatchJob(BatchJobRecord(job, filtered, skipTranslated))
+        enqueueWorker(jobId)
+        jobId
+    }
+
+    override suspend fun pause(jobId: String) = withContext(Dispatchers.IO) {
+        val rec = db.getBatchJobRecord(jobId) ?: return@withContext
+        db.updateBatchJobProgress(
+            jobId = jobId,
+            doneChapters = rec.job.doneChapters,
+            failedChapters = rec.job.failedChapters,
+            currentTitle = rec.job.currentChapterTitle,
+            status = BatchStatus.PAUSED,
+        )
+        WorkManager.getInstance(context).cancelUniqueWork("yiyue_$jobId")
+        Unit
+    }
+
+    override suspend fun resume(jobId: String) = withContext(Dispatchers.IO) {
+        val rec = db.getBatchJobRecord(jobId) ?: return@withContext
+        db.updateBatchJobProgress(
+            jobId = jobId,
+            doneChapters = rec.job.doneChapters,
+            failedChapters = rec.job.failedChapters,
+            currentTitle = rec.job.currentChapterTitle,
+            status = BatchStatus.RUNNING,
+        )
+        enqueueWorker(jobId)
+    }
+
+    override suspend fun cancel(jobId: String) = withContext(Dispatchers.IO) {
+        WorkManager.getInstance(context).cancelUniqueWork("yiyue_$jobId")
+        db.deleteBatchJob(jobId)
+    }
+
+    private fun enqueueWorker(jobId: String) {
+        val req = OneTimeWorkRequestBuilder<BatchTranslationWorker>()
+            .setInputData(workDataOf(BatchTranslationWorker.KEY_JOB_ID to jobId))
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "yiyue_$jobId",
+            ExistingWorkPolicy.REPLACE,
+            req,
+        )
+    }
+}

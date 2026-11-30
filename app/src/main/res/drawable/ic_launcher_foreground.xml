@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 《译阅》极简书本图标：一本翻开的书 + 一枚朱砂书签 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 左页 -->
+    <path
+        android:fillColor="@color/yiyue_icon_ink"
+        android:pathData="M30,38 C38,35 46,35 53,39 L53,72 C46,68 38,68 30,71 Z" />
+    <!-- 右页 -->
+    <path
+        android:fillColor="@color/yiyue_icon_ink"
+        android:fillAlpha="0.78"
+        android:pathData="M55,39 C62,35 70,35 78,38 L78,71 C70,68 62,68 55,72 Z" />
+    <!-- 左页文字线 -->
+    <path
+        android:strokeColor="@color/yiyue_icon_bg"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M35,46 L48,47 M35,52 L48,53 M35,58 L45,59" />
+    <!-- 书签 -->
+    <path
+        android:fillColor="@color/yiyue_icon_accent"
+        android:pathData="M66,36 L72,36 L72,50 L69,47 L66,50 Z" />
+</vector>

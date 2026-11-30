@@ -1,0 +1,88 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+}
+
+android {
+    namespace = "com.yiyue.reader"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.yiyue.reader"
+        minSdk = 26
+        targetSdk = 35 // Android 15
+        versionCode = 5
+        versionName = "1.2.0"
+        vectorDrawables { useSupportLibrary = true }
+    }
+
+    signingConfigs {
+        val storePath = System.getenv("SIGNING_STORE_FILE")?.takeIf { it.isNotBlank() }
+        val localPropsFile = rootProject.file("keystore.properties")
+        when {
+            storePath != null && file(storePath).exists() -> {
+                create("releaseSign") {
+                    storeFile = file(storePath)
+                    storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: ""
+                    keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: ""
+                    keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: ""
+                }
+            }
+            localPropsFile.exists() -> {
+                val props = java.util.Properties().apply { localPropsFile.inputStream().use { load(it) } }
+                create("releaseSign") {
+                    storeFile = rootProject.file(props.getProperty("storeFile", ""))
+                    storePassword = props.getProperty("storePassword", "")
+                    keyAlias = props.getProperty("keyAlias", "")
+                    keyPassword = props.getProperty("keyPassword", "")
+                }
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("releaseSign") ?: signingConfigs.getByName("debug")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+    }
+    packaging {
+        resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+    }
+}
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.fragment.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.navigation.compose)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.biometric)
+    implementation(libs.coil.compose)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.okhttp)
+    implementation(libs.jsoup)
+    implementation(libs.androidx.work.runtime.ktx)
+    debugImplementation(libs.androidx.compose.ui.tooling)
+}

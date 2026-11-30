@@ -1,0 +1,342 @@
+package com.yiyue.reader.backend.db
+
+import android.content.ContentValues
+import android.net.Uri
+import com.yiyue.reader.backend.extractor.NovelExtractorService
+import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.translator.RealTranslationEngine
+import com.yiyue.reader.domain.contract.BookmarkRepository
+import com.yiyue.reader.domain.contract.BookshelfRepository
+import com.yiyue.reader.domain.contract.ReaderRepository
+import com.yiyue.reader.domain.contract.SettingsRepository
+import com.yiyue.reader.domain.contract.TranslationEngine
+import com.yiyue.reader.domain.model.Book
+import com.yiyue.reader.domain.model.BookStatus
+import com.yiyue.reader.domain.model.Bookmark
+import com.yiyue.reader.domain.model.ChapterContent
+import com.yiyue.reader.domain.model.ChapterInfo
+import com.yiyue.reader.domain.model.ContentBlock
+import com.yiyue.reader.domain.model.TextKind
+import com.yiyue.reader.domain.model.UpdateCheckResult
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.jsoup.Jsoup
+
+class SqlBookshelfRepository(
+    private val db: YiYueDatabase,
+    private val settingsProvider: () -> SettingsRepository,
+    private val extractorProvider: () -> NovelExtractorService,
+    private val translatorProvider: () -> TranslationEngine,
+) : BookshelfRepository {
+
+    private val healScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    init {
+        // 启动后静默自愈旧版本入库的年龄验证污染书名（如「需要年龄验证」）
+        healScope.launch {
+            runCatching {
+                val polluted = db.listBooks().filter {
+                    SiteRules.isAgeGateOrErrorText(it.titleOriginal) || SiteRules.isAgeGateOrErrorText(it.titleZh)
+                }
+                for (b in polluted) {
+                    if (runCatching { extractorProvider().healBookIfNeeded(b.id) }.getOrDefault(false)) {
+                        (translatorProvider() as? RealTranslationEngine)?.let { engine ->
+                            runCatching { engine.translateBookTitleIfNeeded(b.id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun observeBooks(): Flow<List<Book>> =
+        db.observe(YiYueDatabase.T_BOOKS) { it.listBooks() }
+
+    override fun observeBook(bookId: String): Flow<Book?> =
+        db.observe(YiYueDatabase.T_BOOKS) { it.getBook(bookId) }
+
+    override suspend fun getBookSnapshot(bookId: String): Book? = withContext(Dispatchers.IO) {
+        db.getBook(bookId)
+    }
+
+    override fun observeTags(): Flow<List<String>> =
+        db.observe(YiYueDatabase.T_TAGS) { it.listTags() }
+
+    override fun observeChapters(bookId: String): Flow<List<ChapterInfo>> =
+        db.observe(YiYueDatabase.T_CHAPTERS, YiYueDatabase.T_BLOCKS, YiYueDatabase.T_BOOKS) {
+            it.listChapters(bookId)
+        }
+
+    override suspend fun checkForUpdates(): UpdateCheckResult = withContext(Dispatchers.IO) {
+        val books = db.listBooks().filter { it.inShelf && !it.isPrivate && it.status != BookStatus.COMPLETED }
+        val extractor = extractorProvider()
+        val translator = translatorProvider()
+        val autoTranslate = settingsProvider().settings.value.translation.autoTranslateUpdates
+
+        var booksWithUpdates = 0
+        var totalNewChapters = 0
+        var autoTranslatedCount = 0
+
+        for (book in books) {
+            if (!book.sourceUrl.startsWith("http")) continue
+            val oldCount = book.totalChapters
+            val addedIndices = runCatching { extractor.refreshBookChapters(book.id, book.sourceUrl) }
+                .getOrDefault(emptyList())
+            if (addedIndices.isNotEmpty()) {
+                booksWithUpdates++
+                totalNewChapters += addedIndices.size
+                var hasFreshReady = false
+
+                if (autoTranslate && settingsProvider().settings.value.translation.primary.hasKey) {
+                    // 发现新章节后自动把最新几章拉取并提前翻成熟肉
+                    for (idx in addedIndices.take(3)) {
+                        val meta = db.getChapterFetchMeta(book.id, idx) ?: continue
+                        runCatching {
+                            if (!meta.fetched) {
+                                extractor.fetchAndSaveChapter(book.id, idx, meta.url)
+                            }
+                            translator.translateChapter(book.id, idx, startParagraph = 0, onlyMissing = true)
+                                .collect { }
+                            autoTranslatedCount++
+                            hasFreshReady = true
+                        }
+                    }
+                }
+
+                db.writableDatabase.update(
+                    YiYueDatabase.T_BOOKS,
+                    ContentValues().apply {
+                        put("total_chapters", oldCount + addedIndices.size)
+                        put("new_chapter_count", book.newChapterCount + addedIndices.size)
+                        put("has_fresh_update", if (hasFreshReady) 1 else 0)
+                    },
+                    "id = ?",
+                    arrayOf(book.id),
+                )
+                db.notifyChanged(YiYueDatabase.T_BOOKS)
+            }
+        }
+
+        UpdateCheckResult(
+            checkedBooks = books.size,
+            booksWithUpdates = booksWithUpdates,
+            newChapters = totalNewChapters,
+            autoTranslateQueued = autoTranslatedCount,
+        )
+    }
+
+    override suspend fun setPrivate(bookId: String, private: Boolean) = withContext(Dispatchers.IO) {
+        db.setBookPrivate(bookId, private)
+    }
+
+    override suspend fun setInShelf(bookId: String, inShelf: Boolean) = withContext(Dispatchers.IO) {
+        db.setBookInShelf(bookId, inShelf)
+    }
+
+    override suspend fun renameBook(bookId: String, newTitle: String) = withContext(Dispatchers.IO) {
+        db.renameBookDisplayTitle(bookId, newTitle)
+    }
+
+    override suspend fun recognizeBookTitleWithAi(bookId: String): Pair<String, String> = withContext(Dispatchers.IO) {
+        extractorProvider().recognizeBookTitleWithAi(bookId)
+    }
+
+    override suspend fun setTags(bookId: String, tags: List<String>) = withContext(Dispatchers.IO) {
+        db.setBookTags(bookId, tags)
+    }
+
+    override suspend fun createTag(name: String) = withContext(Dispatchers.IO) {
+        db.createTag(name)
+    }
+
+    override suspend fun deleteTag(name: String) = withContext(Dispatchers.IO) {
+        db.deleteTag(name)
+    }
+
+    override suspend fun removeBook(bookId: String) = withContext(Dispatchers.IO) {
+        db.deleteBook(bookId)
+    }
+
+    override suspend fun markFreshUpdateSeen(bookId: String) = withContext(Dispatchers.IO) {
+        db.markBookFreshUpdateSeen(bookId)
+    }
+
+    override suspend fun updateReadingProgress(bookId: String, chapterIndex: Int, paragraphIndex: Int, scrollOffset: Int) =
+        withContext(Dispatchers.IO) {
+            db.updateReadingProgress(bookId, chapterIndex, paragraphIndex, scrollOffset)
+        }
+}
+
+class SqlReaderRepository(
+    private val db: YiYueDatabase,
+    private val extractorProvider: () -> NovelExtractorService,
+) : ReaderRepository {
+
+    private val probedTailUrls = ConcurrentHashMap.newKeySet<String>()
+    private val healedBookIds = ConcurrentHashMap.newKeySet<String>()
+
+    override suspend fun loadChapter(bookId: String, chapterIndex: Int): ChapterContent =
+        withContext(Dispatchers.IO) {
+            val extractor = extractorProvider()
+            var targetIdx = chapterIndex
+
+            // 对旧版单章入库或污染书名的书籍做一次性自愈与目录对齐
+            if (healedBookIds.add(bookId)) {
+                val book = db.getBook(bookId)
+                val chapters = db.listChapters(bookId)
+                if (book != null && (chapters.size <= 1 || SiteRules.isAgeGateOrErrorText(book.titleOriginal))) {
+                    val curUrl = chapters.firstOrNull { it.index == targetIdx }?.url
+                    runCatching { extractor.healBookIfNeeded(bookId) }
+                    if (!curUrl.isNullOrBlank()) {
+                        val updatedList = db.listChapters(bookId)
+                        updatedList.firstOrNull { SiteRules.cleanUrl(it.url) == SiteRules.cleanUrl(curUrl) }?.let {
+                            targetIdx = it.index
+                        }
+                    }
+                }
+            }
+
+            val meta = db.getChapterFetchMeta(bookId, targetIdx)
+            val cached = db.loadChapterContent(bookId, targetIdx)
+            val cachedLooksInvalid = cached == null || cached.blocks.isEmpty() ||
+                cached.blocks.any { it is ContentBlock.Text && SiteRules.isAgeGateOrErrorText(it.original) }
+
+            if (meta != null && meta.url.startsWith("http") && (!meta.fetched || cachedLooksInvalid)) {
+                runCatching {
+                    val fetched = extractor.fetchAndSaveChapter(bookId, targetIdx, meta.url)
+                    probedTailUrls.add("$bookId:${SiteRules.cleanUrl(meta.url)}")
+                    return@withContext fetched
+                }.onFailure { err ->
+                    if (cached != null && cached.blocks.isNotEmpty() && !cachedLooksInvalid) {
+                        return@withContext cached
+                    }
+                    return@withContext ChapterContent(
+                        bookId = bookId,
+                        chapterIndex = targetIdx,
+                        titleOriginal = db.getChapterMetaTitle(bookId, targetIdx) ?: "Chapter ${targetIdx + 1}",
+                        titleZh = null,
+                        url = meta.url,
+                        blocks = listOf(
+                            ContentBlock.Text(
+                                index = 0,
+                                original = "章节抓取失败：${err.message ?: "请检查网络或先在内置浏览器通过站点验证后重试"}",
+                                translation = "章节抓取失败：${err.message ?: "请检查网络或先在内置浏览器通过站点验证后重试"}",
+                                kind = TextKind.BODY,
+                            ),
+                        ),
+                        hasPrev = targetIdx > 0,
+                        hasNext = targetIdx < (db.listChapters(bookId).size - 1),
+                    )
+                }
+            }
+
+            val content = db.loadChapterContent(bookId, targetIdx)
+                ?: return@withContext ChapterContent(
+                    bookId = bookId,
+                    chapterIndex = targetIdx,
+                    titleOriginal = "未找到章节",
+                    titleZh = null,
+                    url = "",
+                    blocks = listOf(
+                        ContentBlock.Text(0, "暂无该章节正文内容。", "暂无该章节正文内容。"),
+                    ),
+                    hasPrev = targetIdx > 0,
+                    hasNext = false,
+                )
+
+            // 如果当前已在末尾章节且尚未探测过下一章，自动后台探测一次目录/nextUrl 以确保「下一章」可点
+            if (!content.hasNext && content.url.startsWith("http")) {
+                val probeKey = "$bookId:${SiteRules.cleanUrl(content.url)}"
+                if (probedTailUrls.add(probeKey)) {
+                    val sourceUrl = db.getBook(bookId)?.sourceUrl ?: content.url
+                    runCatching { extractor.refreshBookChapters(bookId, sourceUrl) }
+                    return@withContext db.loadChapterContent(bookId, targetIdx) ?: content
+                }
+            }
+
+            content
+        }
+
+    override suspend fun refetchChapter(bookId: String, chapterIndex: Int): ChapterContent =
+        withContext(Dispatchers.IO) {
+            val meta = db.getChapterFetchMeta(bookId, chapterIndex)
+                ?: return@withContext loadChapter(bookId, chapterIndex)
+            if (!meta.url.startsWith("http")) return@withContext loadChapter(bookId, chapterIndex)
+            extractorProvider().fetchAndSaveChapter(bookId, chapterIndex, meta.url)
+        }
+
+    override suspend fun repairSiteWithAi(bookId: String, chapterIndex: Int): Pair<ChapterContent, String> =
+        withContext(Dispatchers.IO) {
+            val meta = db.getChapterFetchMeta(bookId, chapterIndex)
+                ?: throw IllegalStateException("找不到当前章节地址，无法诊断网页结构")
+            val extractor = extractorProvider()
+            val html = extractor.fetchHtml(meta.url)
+            val doc = Jsoup.parse(html, meta.url)
+            val rule = SiteRules.match(meta.url, db)
+            val hintsJson = extractor.collectDomHintsFromDoc(doc, meta.url, rule)
+            val patch = extractor.repairSiteWithAi(meta.url, hintsJson)
+            val refreshed = extractor.fetchAndSaveChapter(bookId, chapterIndex, meta.url)
+            refreshed to "AI 提取优化已生效（${patch.reason}）"
+        }
+
+    override suspend fun resetSiteRule(bookId: String, chapterIndex: Int): ChapterContent =
+        withContext(Dispatchers.IO) {
+            val meta = db.getChapterFetchMeta(bookId, chapterIndex)
+            val host = meta?.url?.let { runCatching { Uri.parse(it).host.orEmpty().lowercase() }.getOrDefault("") }.orEmpty()
+            if (host.isNotEmpty()) db.deleteSitePatch(host)
+            refetchChapter(bookId, chapterIndex)
+        }
+
+    override suspend fun openOrAppendChapterUrl(bookId: String, targetUrl: String, fallbackTitle: String): Int =
+        withContext(Dispatchers.IO) {
+            db.findOrAppendChapter(bookId, targetUrl, fallbackTitle)
+        }
+
+    override suspend fun saveManualTranslation(
+        bookId: String,
+        chapterIndex: Int,
+        paragraphIndex: Int,
+        text: String,
+    ) = withContext(Dispatchers.IO) {
+        db.saveParagraphTranslation(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            paragraphIndex = paragraphIndex,
+            translation = text,
+            modelName = null,
+            viaBackup = false,
+            manuallyEdited = true,
+        )
+    }
+}
+
+class SqlBookmarkRepository(
+    private val db: YiYueDatabase,
+) : BookmarkRepository {
+
+    override fun observeBookmarks(): Flow<List<Bookmark>> =
+        db.observe(YiYueDatabase.T_BOOKMARKS) { it.listBookmarks() }
+
+    override suspend fun add(title: String, url: String) = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return@withContext
+        db.addBookmark(
+            Bookmark(
+                id = UUID.randomUUID().toString(),
+                title = title.trim().ifEmpty { cleanUrl },
+                url = cleanUrl,
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    override suspend fun remove(url: String) = withContext(Dispatchers.IO) {
+        db.removeBookmark(url)
+    }
+}
