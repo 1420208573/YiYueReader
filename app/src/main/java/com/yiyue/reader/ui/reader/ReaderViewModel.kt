@@ -9,9 +9,11 @@ import com.yiyue.reader.domain.model.ChapterContent
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.DisplayMode
+import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
 import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +24,7 @@ import kotlinx.coroutines.launch
 data class ReaderUiState(
     val book: Book? = null,
     val chapter: ChapterContent? = null,
+    val glossaryEntries: List<GlossaryEntry> = emptyList(),
     val isLoading: Boolean = true,
     val isRepairingSite: Boolean = false,
     val initialParagraphIndex: Int = 0,
@@ -52,6 +55,11 @@ class ReaderViewModel(
         viewModelScope.launch {
             AppContainer.bookshelf.observeBook(bookId).collect { book ->
                 _uiState.update { it.copy(book = book) }
+            }
+        }
+        viewModelScope.launch {
+            AppContainer.glossary.observeEntries(bookId).collect { entries ->
+                _uiState.update { it.copy(glossaryEntries = entries) }
             }
         }
         viewModelScope.launch {
@@ -136,6 +144,7 @@ class ReaderViewModel(
                     startChapterTranslation(startParagraph = 0, onlyMissing = true)
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.update {
                     it.copy(isRepairingSite = false, statusHint = "重新抓取失败：${err.message ?: "请检查网络"}")
                 }
@@ -172,6 +181,7 @@ class ReaderViewModel(
                     startChapterTranslation(startParagraph = 0, onlyMissing = true)
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.update {
                     it.copy(isRepairingSite = false, statusHint = "AI 修复失败：${err.message ?: "未知错误"}")
                 }
@@ -198,6 +208,7 @@ class ReaderViewModel(
                     )
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.update {
                     it.copy(isRepairingSite = false, statusHint = "恢复失败：${err.message ?: "未知错误"}")
                 }
@@ -218,6 +229,7 @@ class ReaderViewModel(
                 val nextIdx = AppContainer.reader.openOrAppendChapterUrl(bookId, choice.url, choice.text)
                 openChapterInternal(nextIdx, null)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.update { it.copy(statusHint = "分支打开失败：${err.message ?: "未知错误"}") }
             }
         }
@@ -263,16 +275,20 @@ class ReaderViewModel(
         translationJob?.cancel()
         translationJob = viewModelScope.launch {
             _uiState.update { it.copy(isTranslating = true) }
+            var hadFailure = false
             AppContainer.translation.retranslateParagraph(
                 bookId = bookId,
                 chapterIndex = ch.chapterIndex,
                 paragraphIndex = paragraphIndex,
                 forceBackup = forceBackup,
             ).collect { event ->
+                if (event is TranslationEvent.Failed) hadFailure = true
                 handleTranslationEvent(event)
             }
-            _uiState.update {
-                it.copy(statusHint = if (forceBackup) "已用备用接口补译该段" else "已重译该段")
+            if (!hadFailure) {
+                _uiState.update {
+                    it.copy(statusHint = if (forceBackup) "已用备用接口补译该段" else "已重译该段")
+                }
             }
         }
     }
@@ -305,9 +321,12 @@ class ReaderViewModel(
                             block
                         }
                     }
+                    val textBlocks = updatedBlocks.filterIsInstance<ContentBlock.Text>().filter { it.kind != TextKind.DIVIDER }
                     state.copy(
                         chapter = current.copy(blocks = updatedBlocks),
                         previewMap = state.previewMap - event.paragraphIndex,
+                        doneCount = textBlocks.count { !it.translation.isNullOrBlank() },
+                        totalCount = textBlocks.size.coerceAtLeast(1),
                     )
                 }
             }

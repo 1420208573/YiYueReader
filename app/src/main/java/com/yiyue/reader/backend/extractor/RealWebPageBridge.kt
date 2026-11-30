@@ -14,9 +14,10 @@ import com.yiyue.reader.domain.model.PageAnalysis
 import com.yiyue.reader.domain.model.ReaderTarget
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -176,94 +177,100 @@ class RealWebPageBridge(
         return "已恢复 $host 的默认提取规则"
     }
 
-    override fun startInlineTranslation(url: String, js: JsEvaluator): Flow<TranslationEvent> = flow {
-        ensureInjected(url, js)
-        val raw = unquoteJs(js.evaluate("window.__YiYue.prepareInline()"))
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
-        if (arr.length() == 0) {
-            val isGate = analyzePage(url, js).isAgeGate
-            emit(
-                TranslationEvent.Failed(
-                    if (isGate) "当前处于年龄确认页，请先点页面里的确认按钮进入正文（或直接点底部「精读」自动穿透）"
-                    else "当前网页未识别到可原地翻译的正文段落，可点「✨ AI修复」优化提取或点「精读」阅读",
-                ),
-            )
-            return@flow
-        }
-
-        val allItems = buildList {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val idx = obj.optInt("index", -1)
-                val txt = obj.optString("text", "").trim()
-                if (idx >= 0 && txt.isNotEmpty()) add(idx to txt)
-            }
-        }
-
-        val cleanUrl = SiteRules.cleanUrl(url)
-        val existingMatch = withContext(Dispatchers.IO) { db.findBookByChapterUrl(cleanUrl) }
-        val cachedMap = withContext(Dispatchers.IO) {
-            val webMap = db.getWebInlineTranslations(cleanUrl).toMutableMap()
-            existingMatch?.let { (book, chIdx) ->
-                db.loadChapterContent(book.id, chIdx)?.blocks
-                    ?.filterIsInstance<ContentBlock.Text>()
-                    ?.forEach { blk ->
-                        if (!blk.translation.isNullOrBlank() && blk.original.isNotBlank()) {
-                            webMap.putIfAbsent(blk.original.trim(), Triple(blk.translation, blk.translatedBy, blk.viaBackup))
-                        }
-                    }
-            }
-            webMap
-        }
-
-        // 先把已缓存的译文秒渲染回原网页，避免重复扣费
-        val uncachedItems = mutableListOf<Pair<Int, String>>()
-        for ((idx, txt) in allItems) {
-            val hit = cachedMap[txt]
-            if (hit != null) {
-                js.evaluate(
-                    "window.__YiYue && window.__YiYue.setInline($idx, ${JSONObject.quote(hit.first)}, false, ${hit.third});",
+    override fun startInlineTranslation(url: String, js: JsEvaluator): Flow<TranslationEvent> = channelFlow {
+        try {
+            ensureInjected(url, js)
+            val raw = unquoteJs(js.evaluate("window.__YiYue.prepareInline()"))
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+            if (arr.length() == 0) {
+                val isGate = analyzePage(url, js).isAgeGate
+                send(
+                    TranslationEvent.Failed(
+                        if (isGate) "当前处于年龄确认页，请先点页面里的确认按钮进入正文（或直接点底部「精读」自动穿透）"
+                        else "当前网页未识别到可原地翻译的正文段落，可点「✨ AI修复」优化提取或点「精读」阅读",
+                    ),
                 )
-            } else {
-                uncachedItems.add(idx to txt)
+                return@channelFlow
             }
-        }
-        if (uncachedItems.isEmpty()) {
-            emit(TranslationEvent.Progress(allItems.size, allItems.size))
-            emit(TranslationEvent.Finished)
-            return@flow
-        }
 
-        val textByIdx = uncachedItems.toMap()
-        val cachedCount = allItems.size - uncachedItems.size
-        translator.translateInlineParagraphs(
-            items = uncachedItems,
-            bookId = existingMatch?.first?.id,
-        ).collect { ev ->
-            when (ev) {
-                is TranslationEvent.Preview -> {
-                    js.evaluate(
-                        "window.__YiYue && window.__YiYue.setInline(${ev.paragraphIndex}, ${JSONObject.quote(ev.text)}, true, false);",
-                    )
+            val allItems = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val idx = obj.optInt("index", -1)
+                    val txt = obj.optString("text", "").trim()
+                    if (idx >= 0 && txt.isNotEmpty()) add(idx to txt)
                 }
-                is TranslationEvent.ParagraphDone -> {
+            }
+
+            val cleanUrl = SiteRules.cleanUrl(url)
+            val existingMatch = withContext(Dispatchers.IO) { db.findBookByChapterUrl(cleanUrl) }
+            val cachedMap = withContext(Dispatchers.IO) {
+                val webMap = db.getWebInlineTranslations(cleanUrl).toMutableMap()
+                existingMatch?.let { (book, chIdx) ->
+                    db.loadChapterContent(book.id, chIdx)?.blocks
+                        ?.filterIsInstance<ContentBlock.Text>()
+                        ?.forEach { blk ->
+                            if (!blk.translation.isNullOrBlank() && blk.original.isNotBlank()) {
+                                webMap.putIfAbsent(blk.original.trim(), Triple(blk.translation, blk.translatedBy, blk.viaBackup))
+                            }
+                        }
+                }
+                webMap
+            }
+
+            // 先把已缓存的译文秒渲染回原网页，避免重复扣费
+            val uncachedItems = mutableListOf<Pair<Int, String>>()
+            for ((idx, txt) in allItems) {
+                val hit = cachedMap[txt]
+                if (hit != null) {
                     js.evaluate(
-                        "window.__YiYue && window.__YiYue.setInline(${ev.paragraphIndex}, ${JSONObject.quote(ev.text)}, false, ${ev.viaBackup});",
+                        "window.__YiYue && window.__YiYue.setInline($idx, ${JSONObject.quote(hit.first)}, false, ${hit.third});",
                     )
-                    val orig = textByIdx[ev.paragraphIndex]
-                    if (!orig.isNullOrBlank()) {
-                        withContext(Dispatchers.IO) {
-                            db.saveWebInlineTranslation(cleanUrl, orig, ev.text, ev.modelName, ev.viaBackup)
+                } else {
+                    uncachedItems.add(idx to txt)
+                }
+            }
+            if (uncachedItems.isEmpty()) {
+                send(TranslationEvent.Progress(allItems.size, allItems.size))
+                send(TranslationEvent.Finished)
+                return@channelFlow
+            }
+
+            val textByIdx = uncachedItems.toMap()
+            val cachedCount = allItems.size - uncachedItems.size
+            translator.translateInlineParagraphs(
+                items = uncachedItems,
+                bookId = existingMatch?.first?.id,
+            ).collect { ev ->
+                when (ev) {
+                    is TranslationEvent.Preview -> {
+                        js.evaluate(
+                            "window.__YiYue && window.__YiYue.setInline(${ev.paragraphIndex}, ${JSONObject.quote(ev.text)}, true, false);",
+                        )
+                    }
+                    is TranslationEvent.ParagraphDone -> {
+                        js.evaluate(
+                            "window.__YiYue && window.__YiYue.setInline(${ev.paragraphIndex}, ${JSONObject.quote(ev.text)}, false, ${ev.viaBackup});",
+                        )
+                        val orig = textByIdx[ev.paragraphIndex]
+                        if (!orig.isNullOrBlank()) {
+                            withContext(Dispatchers.IO) {
+                                db.saveWebInlineTranslation(cleanUrl, orig, ev.text, ev.modelName, ev.viaBackup)
+                            }
                         }
                     }
+                    is TranslationEvent.Progress -> {
+                        trySend(TranslationEvent.Progress(cachedCount + ev.done, allItems.size))
+                        return@collect
+                    }
+                    else -> Unit
                 }
-                is TranslationEvent.Progress -> {
-                    emit(TranslationEvent.Progress(cachedCount + ev.done, allItems.size))
-                    return@collect
-                }
-                else -> Unit
+                trySend(ev)
             }
-            emit(ev)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            trySend(TranslationEvent.Failed(e.message ?: "原网页直译异常，请刷新页面后重试"))
         }
     }
 

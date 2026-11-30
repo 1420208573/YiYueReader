@@ -39,6 +39,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -103,6 +104,7 @@ fun BookDetailScreen(
     var selectedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var skipTranslated by remember { mutableStateOf(true) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var isExporting by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var pendingExportOptions by remember { mutableStateOf(ExportOptions()) }
     var pendingBatchList by remember { mutableStateOf<List<Int>?>(null) }
@@ -134,8 +136,13 @@ fun BookDetailScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val res = AppContainer.exporter.export(bookId, pendingExportOptions, uri)
-                snackbarHostState.showSnackbar(res.message)
+                isExporting = true
+                try {
+                    val res = AppContainer.exporter.export(bookId, pendingExportOptions, uri)
+                    snackbarHostState.showSnackbar(res.message)
+                } finally {
+                    isExporting = false
+                }
             }
         }
     }
@@ -354,11 +361,18 @@ fun BookDetailScreen(
                             }
                             OutlinedButton(
                                 onClick = { showExportDialog = true },
+                                enabled = !isExporting,
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("导出电子书")
+                                if (isExporting) {
+                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("打包中…")
+                                } else {
+                                    Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("导出电子书")
+                                }
                             }
                         }
                     }

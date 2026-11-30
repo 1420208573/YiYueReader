@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -135,6 +136,7 @@ import com.yiyue.reader.domain.model.ChapterContent
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.DisplayMode
+import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PageMode
 import com.yiyue.reader.domain.model.ReaderFont
 import com.yiyue.reader.domain.model.ReaderThemeMode
@@ -659,10 +661,24 @@ fun ReaderScreen(
             ReaderControlSheet(
                 chapter = chapter!!,
                 readingPrefs = readingPrefs,
+                progressFraction = currentProgress.third,
                 isTranslating = uiState.isTranslating,
                 isRepairingSite = uiState.isRepairingSite,
                 doneCount = uiState.doneCount,
                 totalCount = uiState.totalCount,
+                onSeekProgress = { targetFraction ->
+                    scope.launch {
+                        if (readingPrefs.pageMode == PageMode.PAGED) {
+                            val targetPage = ((pagerState.pageCount - 1) * targetFraction).toInt()
+                                .coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
+                            pagerState.scrollToPage(targetPage)
+                        } else {
+                            val targetItem = ((chapter.blocks.size - 1) * targetFraction).toInt()
+                                .coerceIn(0, (chapter.blocks.size - 1).coerceAtLeast(0))
+                            listState.scrollToItem(targetItem, 0)
+                        }
+                    }
+                },
                 onUpdateReading = { transform ->
                     scope.launch {
                         AppContainer.settings.update { it.copy(reading = transform(it.reading)) }
@@ -815,20 +831,47 @@ fun ReaderScreen(
         )
     }
 
-    // 全书统一修改角色译名弹窗
+    // 全书统一修改角色译名弹窗（支持一键点选本段出现的专有名词与已有词条）
     renamingBlock?.let { block ->
-        var originalTerm by remember(block) { mutableStateOf("") }
-        var newTranslation by remember(block) { mutableStateOf("") }
+        val candidates = remember(block.original, uiState.glossaryEntries) {
+            extractTermCandidatesFromParagraph(block.original, uiState.glossaryEntries)
+        }
+        var originalTerm by remember(block) { mutableStateOf(candidates.firstOrNull()?.first ?: "") }
+        var newTranslation by remember(block) { mutableStateOf(candidates.firstOrNull()?.second ?: "") }
         AlertDialog(
             onDismissRequest = { renamingBlock = null },
             title = { Text("全书统一角色 / 名词译名") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "原文参考：${block.original.take(90)}",
+                        text = "原文参考：${block.original.take(110)}",
                         fontSize = 12.sp,
                         color = palette.textSecondary,
                     )
+                    if (candidates.isNotEmpty()) {
+                        Text(
+                            text = "点选句中人名/名词快速填入：",
+                            fontSize = 11.5.sp,
+                            color = palette.accent,
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(candidates) { (orig, existingZh) ->
+                                FilterChip(
+                                    selected = originalTerm.equals(orig, ignoreCase = true),
+                                    onClick = {
+                                        originalTerm = orig
+                                        if (existingZh.isNotBlank()) newTranslation = existingZh
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (existingZh.isNotBlank()) "$orig → $existingZh" else orig,
+                                            fontSize = 12.sp,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = originalTerm,
                         onValueChange = { originalTerm = it },
@@ -1220,10 +1263,12 @@ private fun ChapterFooterSection(
 private fun ReaderControlSheet(
     chapter: ChapterContent,
     readingPrefs: ReadingPrefs,
+    progressFraction: Float,
     isTranslating: Boolean,
     isRepairingSite: Boolean,
     doneCount: Int,
     totalCount: Int,
+    onSeekProgress: (Float) -> Unit,
     onUpdateReading: ((ReadingPrefs) -> ReadingPrefs) -> Unit,
     onPickCustomFont: () -> Unit,
     onPrevChapter: () -> Unit,
@@ -1247,8 +1292,27 @@ private fun ReaderControlSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 14.dp)
                 .padding(bottom = navPad),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // 本章阅读进度快速拖动滑杆
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "进度 ${(progressFraction * 100).toInt()}%",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    modifier = Modifier.width(64.dp),
+                )
+                Slider(
+                    value = progressFraction.coerceIn(0f, 1f),
+                    onValueChange = onSeekProgress,
+                    valueRange = 0f..1f,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
             // 章节切换与翻译动作
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1524,6 +1588,37 @@ private fun paginateChapter(
     }
     if (current.isNotEmpty()) pages.add(current)
     return pages
+}
+
+/** 从当前段落提取已有词典匹配项及首字母大写/片假名专有名词候选，方便手机端一键点选改名 */
+private fun extractTermCandidatesFromParagraph(
+    paragraph: String,
+    glossary: List<GlossaryEntry>,
+): List<Pair<String, String>> {
+    val out = linkedMapOf<String, Pair<String, String>>()
+    for (g in glossary) {
+        if (paragraph.contains(g.original, ignoreCase = true)) {
+            out[g.original.lowercase()] = g.original to g.translation
+        }
+    }
+    val stopWords = setOf(
+        "the", "and", "but", "for", "with", "that", "this", "from", "have", "what", "when", "where",
+        "which", "while", "there", "their", "they", "them", "then", "than", "into", "onto", "upon",
+        "just", "only", "even", "still", "also", "very", "she", "her", "him", "his", "you", "your",
+        "yes", "yeah", "okay", "sure", "maybe", "never", "always", "after", "before", "about",
+    )
+    for (m in Regex("""\b([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18})?)\b""").findAll(paragraph)) {
+        val w = m.groupValues[1].trim()
+        val key = w.lowercase()
+        if (key !in stopWords && key !in out) {
+            out[key] = w to ""
+        }
+    }
+    for (km in Regex("""[\u30A0-\u30FFー]{2,14}""").findAll(paragraph)) {
+        val kw = km.value
+        if (kw !in out) out[kw] = kw to ""
+    }
+    return out.values.take(10).toList()
 }
 
 private fun formatClock(): String =

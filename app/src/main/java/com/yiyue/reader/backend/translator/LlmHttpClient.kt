@@ -7,8 +7,12 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -162,6 +166,8 @@ class LlmHttpClient {
                         temperature = 0.15,
                         maxTokens = maxTokens,
                     ).text
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (fatal: LlmFatalException) {
                     lastErr = fatal
                     break
@@ -244,8 +250,9 @@ class LlmHttpClient {
             val finishReason = choice.optString("finish_reason", "")
             val msgObj = choice.optJSONObject("message")
             val contentText = extractMessageText(msgObj?.opt("content")).trim()
-            // 兼容部分 OpenAI 兼容网关把 JSON 放在 tool / text 字段或流式回退的情况
-            val text = contentText.ifBlank { choice.optString("text", "").trim() }
+            // 兼容部分网关把结果放在 text 字段，并自动剥离推理模型的 <think>...</think> 思考过程
+            val rawText = contentText.ifBlank { choice.optString("text", "").trim() }
+            val text = stripThinkingTags(rawText, isPreview = false)
 
             if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
                 throw LlmRefusalException("接口触发内容审查过滤 ($finishReason)")
@@ -302,105 +309,123 @@ class LlmHttpClient {
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        return client.newCall(req).awaitExecute().use { resp ->
-            if (!resp.isSuccessful) {
-                val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
-                if (resp.code in setOf(400, 405, 406, 415, 422, 501) && errBody.isBlank()) {
-                    throw FallbackToNonStreamException()
+        val call = client.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.awaitExecute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                    if (resp.code in setOf(400, 405, 406, 415, 422, 501) && errBody.isBlank()) {
+                        throw FallbackToNonStreamException()
+                    }
+                    throw classifyHttpError(resp.code, parseErrorMessage(errBody, resp.code))
                 }
-                throw classifyHttpError(resp.code, parseErrorMessage(errBody, resp.code))
-            }
 
-            val contentType = resp.header("Content-Type").orEmpty()
-            val body = resp.body ?: throw FallbackToNonStreamException()
+                val contentType = resp.header("Content-Type").orEmpty()
+                val body = resp.body ?: throw FallbackToNonStreamException()
 
-            if (contentType.contains("application/json", ignoreCase = true)) {
-                // 个别中转站即便 stream=true 也直接返回 JSON
-                val raw = withContext(Dispatchers.IO) { body.string() }
-                val data = runCatching { JSONObject(raw) }.getOrNull() ?: throw FallbackToNonStreamException()
-                val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: throw FallbackToNonStreamException()
-                val text = extractMessageText(choice.optJSONObject("message")?.opt("content")).trim()
-                val reason = choice.optString("finish_reason", "")
-                if (reason in setOf("content_filter", "safety")) throw LlmRefusalException("内容过滤")
-                if (text.isBlank()) throw LlmRefusalException("空回复")
-                onPreview(text)
+                if (contentType.contains("application/json", ignoreCase = true)) {
+                    // 个别中转站即便 stream=true 也直接返回 JSON
+                    val raw = withContext(Dispatchers.IO) { body.string() }
+                    val data = runCatching { JSONObject(raw) }.getOrNull() ?: throw FallbackToNonStreamException()
+                    val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: throw FallbackToNonStreamException()
+                    val text = stripThinkingTags(
+                        extractMessageText(choice.optJSONObject("message")?.opt("content")),
+                        isPreview = false,
+                    )
+                    val reason = choice.optString("finish_reason", "")
+                    if (reason in setOf("content_filter", "safety")) throw LlmRefusalException("内容过滤")
+                    if (text.isBlank()) throw LlmRefusalException("空回复")
+                    onPreview(text)
+                    val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
+                    val outTok = (text.length / 2L + 10L)
+                    return@use LlmCompletionResult(
+                        text = text,
+                        cutOff = reason.isNotEmpty() && reason != "stop",
+                        inputTokens = inTok,
+                        outputTokens = outTok,
+                        costCny = estimateCostCny(config.model, inTok, outTok),
+                    )
+                }
+
+                val sb = StringBuilder()
+                var finishReason = ""
+                var sawDone = false
+                var sawEvent = false
+                var lastEmitAt = 0L
+
+                withContext(Dispatchers.IO) {
+                    val source = body.source()
+                    while (!source.exhausted()) {
+                        currentCoroutineContext().ensureActive()
+                        val line = source.readUtf8Line() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
+                        if (trimmed.startsWith("{") && !sawEvent) {
+                            // 某些接口不带 data: 直接返回 JSON 错误或结果
+                            throw FallbackToNonStreamException()
+                        }
+                        if (!trimmed.startsWith("data:")) continue
+                        val dataStr = trimmed.removePrefix("data:").trim()
+                        if (dataStr == "[DONE]") {
+                            sawDone = true
+                            break
+                        }
+                        val ev = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                        sawEvent = true
+                        if (ev.has("error") && !ev.isNull("error")) {
+                            val msg = ev.optJSONObject("error")?.optString("message") ?: "流式接口错误"
+                            throw classifyHttpError(400, msg)
+                        }
+                        val choice = ev.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                        val delta = choice.optJSONObject("delta")
+                        val piece = extractMessageText(delta?.opt("content"))
+                        if (piece.isNotEmpty()) {
+                            sb.append(piece)
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitAt >= 90L) {
+                                val cleanedPreview = stripThinkingTags(sb.toString(), isPreview = true)
+                                if (cleanedPreview.isNotEmpty()) {
+                                    lastEmitAt = now
+                                    onPreview(cleanedPreview)
+                                }
+                            }
+                        }
+                        val reason = choice.optString("finish_reason", "")
+                        if (reason.isNotEmpty() && reason != "null") finishReason = reason
+                    }
+                }
+
+                if (!sawEvent && sb.isEmpty()) throw FallbackToNonStreamException()
+
+                val resultText = stripThinkingTags(sb.toString(), isPreview = false)
+                if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
+                    if (resultText.isEmpty()) throw LlmRefusalException("触发内容审查过滤")
+                }
+                if (resultText.isEmpty()) throw LlmRefusalException("流式返回空译文")
+                if (userPrompt.length > 80 && resultText.length < 220 && refusalReplyRegex.containsMatchIn(resultText)) {
+                    throw LlmRefusalException("模型拒绝翻译：$resultText")
+                }
+
+                onPreview(resultText)
+                val cutOff = if (finishReason.isNotEmpty()) finishReason != "stop" else !sawDone
                 val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
-                val outTok = (text.length / 2L + 10L)
-                return@use LlmCompletionResult(
-                    text = text,
-                    cutOff = reason.isNotEmpty() && reason != "stop",
+                val outTok = (resultText.length / 2L + 10L)
+                LlmCompletionResult(
+                    text = resultText,
+                    cutOff = cutOff,
                     inputTokens = inTok,
                     outputTokens = outTok,
                     costCny = estimateCostCny(config.model, inTok, outTok),
                 )
             }
-
-            val sb = StringBuilder()
-            var finishReason = ""
-            var sawDone = false
-            var sawEvent = false
-            var lastEmitAt = 0L
-
-            withContext(Dispatchers.IO) {
-                val source = body.source()
-                while (!source.exhausted()) {
-                    val line = source.readUtf8Line() ?: break
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
-                    if (trimmed.startsWith("{") && !sawEvent) {
-                        // 某些接口不带 data: 直接返回 JSON 错误或结果
-                        throw FallbackToNonStreamException()
-                    }
-                    if (!trimmed.startsWith("data:")) continue
-                    val dataStr = trimmed.removePrefix("data:").trim()
-                    if (dataStr == "[DONE]") {
-                        sawDone = true
-                        break
-                    }
-                    val ev = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
-                    sawEvent = true
-                    if (ev.has("error") && !ev.isNull("error")) {
-                        val msg = ev.optJSONObject("error")?.optString("message") ?: "流式接口错误"
-                        throw classifyHttpError(400, msg)
-                    }
-                    val choice = ev.optJSONArray("choices")?.optJSONObject(0) ?: continue
-                    val delta = choice.optJSONObject("delta")
-                    val piece = extractMessageText(delta?.opt("content"))
-                    if (piece.isNotEmpty()) {
-                        sb.append(piece)
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmitAt >= 90L) {
-                            lastEmitAt = now
-                            onPreview(sb.toString())
-                        }
-                    }
-                    val reason = choice.optString("finish_reason", "")
-                    if (reason.isNotEmpty() && reason != "null") finishReason = reason
-                }
-            }
-
-            if (!sawEvent && sb.isEmpty()) throw FallbackToNonStreamException()
-
-            val resultText = sb.toString().trim()
-            if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
-                if (resultText.isEmpty()) throw LlmRefusalException("触发内容审查过滤")
-            }
-            if (resultText.isEmpty()) throw LlmRefusalException("流式返回空译文")
-            if (userPrompt.length > 80 && resultText.length < 220 && refusalReplyRegex.containsMatchIn(resultText)) {
-                throw LlmRefusalException("模型拒绝翻译：$resultText")
-            }
-
-            onPreview(resultText)
-            val cutOff = if (finishReason.isNotEmpty()) finishReason != "stop" else !sawDone
-            val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
-            val outTok = (resultText.length / 2L + 10L)
-            LlmCompletionResult(
-                text = resultText,
-                cutOff = cutOff,
-                inputTokens = inTok,
-                outputTokens = outTok,
-                costCny = estimateCostCny(config.model, inTok, outTok),
-            )
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -417,6 +442,15 @@ class LlmHttpClient {
                 }
             },
         )
+    }
+
+    /** 自动剥离 DeepSeek-R1 / Qwen3 / 推理模型可能内嵌在 content 中的 <think>...</think> 思考独白 */
+    private fun stripThinkingTags(raw: String, isPreview: Boolean): String {
+        var s = raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "")
+        if (isPreview && s.contains("<think>", ignoreCase = true) && !s.contains("</think>", ignoreCase = true)) {
+            s = s.substringBefore("<think>").substringBefore("<THINK>")
+        }
+        return s.trim()
     }
 
     private fun extractMessageText(raw: Any?): String = when (raw) {

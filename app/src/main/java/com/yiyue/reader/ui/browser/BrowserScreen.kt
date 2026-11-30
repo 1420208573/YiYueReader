@@ -375,6 +375,7 @@ fun BrowserScreen(
 
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             session.isLoading = false
+                                            runCatching { CookieManager.getInstance().flush() }
                                             if (!url.isNullOrBlank() && url != "about:blank") {
                                                 session.activeUrl = url
                                                 session.urlInput = url

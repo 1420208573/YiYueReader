@@ -786,7 +786,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         db.update(
             T_BOOKS,
             ContentValues().apply {
-                put("total_chapters", total)
+                if (total > 0) put("total_chapters", total)
                 put("translated_chapters", done)
             },
             "id = ?",
@@ -984,7 +984,8 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun saveChapterContent(chapter: ChapterContent, preserveExistingTranslations: Boolean = true) {
         val db = writableDatabase
-        val existingTrans = mutableMapOf<String, ContentBlock.Text>()
+        val existingByPosAndOrig = mutableMapOf<String, ContentBlock.Text>()
+        val existingByOrig = mutableMapOf<String, ContentBlock.Text>()
         var existingTitleZh: String? = null
         if (preserveExistingTranslations) {
             db.rawQuery(
@@ -994,21 +995,24 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 if (c.moveToFirst()) existingTitleZh = c.getString(0)
             }
             db.rawQuery(
-                "SELECT original, translation, translated_by, via_backup, manually_edited FROM $T_BLOCKS WHERE book_id = ? AND chapter_index = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
+                "SELECT block_index, original, translation, translated_by, via_backup, manually_edited FROM $T_BLOCKS WHERE book_id = ? AND chapter_index = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
                 arrayOf(chapter.bookId, chapter.chapterIndex.toString()),
             ).use { c ->
                 while (c.moveToNext()) {
-                    val orig = c.getString(0)
-                    val trans = c.getString(1)
+                    val blkIdx = c.getInt(0)
+                    val orig = c.getString(1)
+                    val trans = c.getString(2)
                     if (!trans.isNullOrBlank()) {
-                        existingTrans[orig] = ContentBlock.Text(
-                            index = 0,
+                        val saved = ContentBlock.Text(
+                            index = blkIdx,
                             original = orig,
                             translation = trans,
-                            translatedBy = c.getString(2),
-                            viaBackup = c.getInt(3) == 1,
-                            manuallyEdited = c.getInt(4) == 1,
+                            translatedBy = c.getString(3),
+                            viaBackup = c.getInt(4) == 1,
+                            manuallyEdited = c.getInt(5) == 1,
                         )
+                        existingByPosAndOrig["$blkIdx::$orig"] = saved
+                        existingByOrig.putIfAbsent(orig, saved)
                     }
                 }
             }
@@ -1039,7 +1043,11 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             for (block in chapter.blocks) {
                 when (block) {
                     is ContentBlock.Text -> {
-                        val kept = if (block.translation.isNullOrBlank()) existingTrans[block.original] else null
+                        val kept = if (block.translation.isNullOrBlank()) {
+                            existingByPosAndOrig["${block.index}::${block.original}"] ?: existingByOrig[block.original]
+                        } else {
+                            null
+                        }
                         db.insertWithOnConflict(
                             T_BLOCKS,
                             null,
@@ -1341,6 +1349,16 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     arrayOf(bookId, chIdx.toString(), blkIdx.toString()),
                 )
             }
+            // 同步替换该书所属网页直译缓存表中的旧译名，保持直译与精读一致
+            db.execSQL(
+                """
+                UPDATE $T_WEB_CACHE
+                SET translation = REPLACE(translation, ?, ?)
+                WHERE url_key IN (SELECT url FROM $T_CHAPTERS WHERE book_id = ?)
+                  AND translation LIKE ?
+                """.trimIndent(),
+                arrayOf(oldText, newText, bookId, "%$oldText%"),
+            )
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

@@ -15,13 +15,14 @@ import com.yiyue.reader.domain.model.TranslationPrefs
 import com.yiyue.reader.domain.model.TranslationStyle
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -95,10 +96,12 @@ class RealTranslationEngine(
             }
         }
 
-        val targets = chapter.blocks
+        val allTextBlocks = chapter.blocks
             .filterIsInstance<ContentBlock.Text>()
             .filter { it.kind != TextKind.DIVIDER }
-            .filter { !onlyMissing || it.translation.isNullOrBlank() }
+
+        val targets = allTextBlocks
+            .filter { if (onlyMissing) it.translation.isNullOrBlank() else !it.manuallyEdited }
             .map { ParagraphUnit(it.index, it.original) }
 
         if (targets.isEmpty()) {
@@ -106,7 +109,9 @@ class RealTranslationEngine(
             return@channelFlow
         }
 
-        send(TranslationEvent.Started(targets.size))
+        val totalChapterParas = allTextBlocks.size.coerceAtLeast(1)
+        val alreadyDone = (totalChapterParas - targets.size).coerceAtLeast(0)
+        send(TranslationEvent.Started(totalChapterParas))
 
         val glossary = db.listGlossary(bookId)
         val chunks = buildChunks(targets, prefs.chunkSize)
@@ -134,9 +139,11 @@ class RealTranslationEngine(
                             onParagraphDone = { idx, text, model, viaBackup ->
                                 trySend(TranslationEvent.ParagraphDone(idx, text, model, viaBackup))
                                 val done = doneCounter.incrementAndGet()
-                                trySend(TranslationEvent.Progress(done, targets.size))
+                                trySend(TranslationEvent.Progress(alreadyDone + done, totalChapterParas))
                             },
                         )
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (fatal: LlmFatalException) {
                         fatalError = fatal.message ?: "接口鉴权失败"
                     } catch (e: Exception) {
@@ -156,33 +163,39 @@ class RealTranslationEngine(
         } else {
             send(TranslationEvent.Finished)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     override fun retranslateParagraph(
         bookId: String,
         chapterIndex: Int,
         paragraphIndex: Int,
         forceBackup: Boolean,
-    ): Flow<TranslationEvent> = flow {
+    ): Flow<TranslationEvent> = channelFlow {
         val prefs = settingsRepo.settings.value.translation
         val config = if (forceBackup) prefs.backup else prefs.primary
         if (!config.hasKey) {
-            emit(TranslationEvent.Failed(if (forceBackup) "请先在设置中填写备用接口 API Key" else "请先填写主力接口 API Key"))
-            return@flow
+            send(TranslationEvent.Failed(if (forceBackup) "请先在设置中填写备用接口 API Key" else "请先填写主力接口 API Key"))
+            return@channelFlow
         }
 
         val chapter = db.loadChapterContent(bookId, chapterIndex)
-        val block = chapter?.blocks?.filterIsInstance<ContentBlock.Text>()?.firstOrNull { it.index == paragraphIndex }
+        val allTextBlocks = chapter?.blocks
+            ?.filterIsInstance<ContentBlock.Text>()
+            ?.filter { it.kind != TextKind.DIVIDER }
+            .orEmpty()
+        val block = allTextBlocks.firstOrNull { it.index == paragraphIndex }
         if (block == null) {
-            emit(TranslationEvent.Failed("未找到该段落"))
-            return@flow
+            send(TranslationEvent.Failed("未找到该段落"))
+            return@channelFlow
         }
 
-        emit(TranslationEvent.Started(1))
+        val totalParas = allTextBlocks.size.coerceAtLeast(1)
+        val baseDone = allTextBlocks.count { it.index != paragraphIndex && !it.translation.isNullOrBlank() }
+        send(TranslationEvent.Started(totalParas))
         val glossary = db.listGlossary(bookId)
         val unit = listOf(ParagraphUnit(block.index, block.original))
 
-        runCatching {
+        try {
             translateBlockWithFailover(
                 bookId = bookId,
                 chapterIndex = chapterIndex,
@@ -191,17 +204,19 @@ class RealTranslationEngine(
                 prefs = if (forceBackup) prefs.copy(primary = prefs.backup, backupEnabled = false) else prefs,
                 persistToDb = true,
                 forceMarkBackup = forceBackup,
-                onPreview = { idx, text -> emit(TranslationEvent.Preview(idx, text)) },
+                onPreview = { idx, text -> trySend(TranslationEvent.Preview(idx, text)) },
                 onParagraphDone = { idx, text, model, viaBackup ->
-                    emit(TranslationEvent.ParagraphDone(idx, text, model, viaBackup))
-                    emit(TranslationEvent.Progress(1, 1))
+                    trySend(TranslationEvent.ParagraphDone(idx, text, model, viaBackup))
+                    trySend(TranslationEvent.Progress(baseDone + 1, totalParas))
                 },
             )
-            emit(TranslationEvent.Finished)
-        }.onFailure { err ->
-            emit(TranslationEvent.Failed(err.message ?: "段落重翻失败"))
+            send(TranslationEvent.Finished)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            trySend(TranslationEvent.Failed(err.message ?: "段落重翻失败"))
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     override fun onReadingProgress(bookId: String, chapterIndex: Int, fraction: Float) {
         if (fraction < 0.70f) return
@@ -255,7 +270,7 @@ class RealTranslationEngine(
         val jobs = chunks.map { block ->
             launch {
                 semaphore.withPermit {
-                    runCatching {
+                    try {
                         translateBlockWithFailover(
                             bookId = bookId,
                             chapterIndex = 0,
@@ -270,13 +285,16 @@ class RealTranslationEngine(
                                 trySend(TranslationEvent.Progress(done, targets.size))
                             },
                         )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
                     }
                 }
             }
         }
         jobs.forEach { it.join() }
         send(TranslationEvent.Finished)
-    }
+    }.flowOn(Dispatchers.IO)
 
     suspend fun translateBookTitleIfNeeded(bookId: String) {
         val prefs = settingsRepo.settings.value.translation

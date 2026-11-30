@@ -91,15 +91,15 @@ fun YiYueRoot(
                     Routes.SETTINGS,
                 )
 
-                // 外部浏览器「系统分享」网址进来时，自动切到逛书页打开
+                // 外部浏览器「系统分享」网址进来时，无论当前在阅读器还是目录页都直接切到逛书页打开
                 LaunchedEffect(incomingSharedUrl) {
                     if (!incomingSharedUrl.isNullOrBlank()) {
                         navController.navigate(Routes.BROWSER) {
                             popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = true
+                                saveState = false
                             }
                             launchSingleTop = true
-                            restoreState = true
+                            restoreState = false
                         }
                     }
                 }
