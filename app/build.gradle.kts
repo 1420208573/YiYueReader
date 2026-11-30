@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -30,7 +32,7 @@ android {
                 }
             }
             localPropsFile.exists() -> {
-                val props = java.util.Properties().apply { localPropsFile.inputStream().use { load(it) } }
+                val props = Properties().apply { localPropsFile.inputStream().use { load(it) } }
                 create("releaseSign") {
                     storeFile = rootProject.file(props.getProperty("storeFile", ""))
                     storePassword = props.getProperty("storePassword", "")
