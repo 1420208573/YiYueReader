@@ -51,6 +51,11 @@ data class ApiConfig(
     val apiKey: String = "",
 ) {
     val hasKey: Boolean get() = apiKey.isNotBlank()
+
+    override fun toString(): String {
+        val maskedKey = if (apiKey.isBlank()) "" else "***"
+        return "ApiConfig(providerId=$providerId, baseUrl=$baseUrl, model=$model, apiKey=$maskedKey)"
+    }
 }
 
 data class TranslationPrefs(

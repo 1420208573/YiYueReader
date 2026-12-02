@@ -1,6 +1,5 @@
 package com.yiyue.reader.backend.db
 
-import android.content.ContentValues
 import android.net.Uri
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
@@ -20,6 +19,7 @@ import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.UpdateCheckResult
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,6 +27,15 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
+
+private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
 
 class SqlBookshelfRepository(
     private val db: YiYueDatabase,
@@ -40,14 +49,14 @@ class SqlBookshelfRepository(
     init {
         // 启动后静默自愈旧版本入库的年龄验证污染书名（如「需要年龄验证」）
         healScope.launch {
-            runCatching {
+            runCatchingCancellable {
                 val polluted = db.listBooks().filter {
                     SiteRules.isAgeGateOrErrorText(it.titleOriginal) || SiteRules.isAgeGateOrErrorText(it.titleZh)
                 }
                 for (b in polluted) {
-                    if (runCatching { extractorProvider().healBookIfNeeded(b.id) }.getOrDefault(false)) {
+                    if (runCatchingCancellable { extractorProvider().healBookIfNeeded(b.id) }.getOrDefault(false)) {
                         (translatorProvider() as? RealTranslationEngine)?.let { engine ->
-                            runCatching { engine.translateBookTitleIfNeeded(b.id) }
+                            runCatchingCancellable { engine.translateBookTitleIfNeeded(b.id) }
                         }
                     }
                 }
@@ -69,7 +78,7 @@ class SqlBookshelfRepository(
         db.observe(YiYueDatabase.T_TAGS) { it.listTags() }
 
     override fun observeChapters(bookId: String): Flow<List<ChapterInfo>> =
-        db.observe(YiYueDatabase.T_CHAPTERS, YiYueDatabase.T_BLOCKS, YiYueDatabase.T_BOOKS) {
+        db.observe(YiYueDatabase.T_CHAPTERS, YiYueDatabase.T_BLOCKS, debounceMs = 150L) {
             it.listChapters(bookId)
         }
 
@@ -85,8 +94,7 @@ class SqlBookshelfRepository(
 
         for (book in books) {
             if (!book.sourceUrl.startsWith("http")) continue
-            val oldCount = book.totalChapters
-            val addedIndices = runCatching { extractor.refreshBookChapters(book.id, book.sourceUrl) }
+            val addedIndices = runCatchingCancellable { extractor.refreshBookChapters(book.id, book.sourceUrl) }
                 .getOrDefault(emptyList())
             if (addedIndices.isNotEmpty()) {
                 booksWithUpdates++
@@ -97,7 +105,7 @@ class SqlBookshelfRepository(
                     // 发现新章节后自动把最新几章拉取并提前翻成熟肉
                     for (idx in addedIndices.take(3)) {
                         val meta = db.getChapterFetchMeta(book.id, idx) ?: continue
-                        runCatching {
+                        runCatchingCancellable {
                             if (!meta.fetched) {
                                 extractor.fetchAndSaveChapter(book.id, idx, meta.url)
                             }
@@ -109,17 +117,7 @@ class SqlBookshelfRepository(
                     }
                 }
 
-                db.writableDatabase.update(
-                    YiYueDatabase.T_BOOKS,
-                    ContentValues().apply {
-                        put("total_chapters", oldCount + addedIndices.size)
-                        put("new_chapter_count", book.newChapterCount + addedIndices.size)
-                        put("has_fresh_update", if (hasFreshReady) 1 else 0)
-                    },
-                    "id = ?",
-                    arrayOf(book.id),
-                )
-                db.notifyChanged(YiYueDatabase.T_BOOKS)
+                db.updateBookUpdateBadges(book.id, addedIndices.size, hasFreshReady)
             }
         }
 
@@ -178,8 +176,21 @@ class SqlReaderRepository(
     private val extractorProvider: () -> NovelExtractorService,
 ) : ReaderRepository {
 
+    private companion object {
+        private const val MAX_TRACKED_KEYS = 256
+    }
+
     private val probedTailUrls = ConcurrentHashMap.newKeySet<String>()
     private val healedBookIds = ConcurrentHashMap.newKeySet<String>()
+
+    private fun rememberBounded(set: MutableSet<String>, key: String) {
+        synchronized(set) {
+            if (key !in set && set.size >= MAX_TRACKED_KEYS) {
+                set.clear()
+            }
+            set.add(key)
+        }
+    }
 
     override suspend fun loadChapter(bookId: String, chapterIndex: Int): ChapterContent =
         withContext(Dispatchers.IO) {
@@ -187,18 +198,25 @@ class SqlReaderRepository(
             var targetIdx = chapterIndex
 
             // 对旧版单章入库或污染书名的书籍做一次性自愈与目录对齐
-            if (healedBookIds.add(bookId)) {
+            if (bookId !in healedBookIds) {
                 val book = db.getBook(bookId)
                 val chapters = db.listChapters(bookId)
+                var healFailed = false
                 if (book != null && (chapters.size <= 1 || SiteRules.isAgeGateOrErrorText(book.titleOriginal))) {
                     val curUrl = chapters.firstOrNull { it.index == targetIdx }?.url
-                    runCatching { extractor.healBookIfNeeded(bookId) }
+                    val healResult = runCatchingCancellable { extractor.healBookIfNeeded(bookId) }
+                    if (healResult.isFailure) {
+                        healFailed = true
+                    }
                     if (!curUrl.isNullOrBlank()) {
                         val updatedList = db.listChapters(bookId)
                         updatedList.firstOrNull { SiteRules.cleanUrl(it.url) == SiteRules.cleanUrl(curUrl) }?.let {
                             targetIdx = it.index
                         }
                     }
+                }
+                if (!healFailed) {
+                    rememberBounded(healedBookIds, bookId)
                 }
             }
 
@@ -208,9 +226,9 @@ class SqlReaderRepository(
                 cached.blocks.any { it is ContentBlock.Text && SiteRules.isAgeGateOrErrorText(it.original) }
 
             if (meta != null && meta.url.startsWith("http") && (!meta.fetched || cachedLooksInvalid)) {
-                runCatching {
+                runCatchingCancellable {
                     val fetched = extractor.fetchAndSaveChapter(bookId, targetIdx, meta.url)
-                    probedTailUrls.add("$bookId:${SiteRules.cleanUrl(meta.url)}")
+                    rememberBounded(probedTailUrls, "$bookId:${SiteRules.cleanUrl(meta.url)}")
                     return@withContext fetched
                 }.onFailure { err ->
                     if (cached != null && cached.blocks.isNotEmpty() && !cachedLooksInvalid) {
@@ -253,10 +271,13 @@ class SqlReaderRepository(
             // 如果当前已在末尾章节且尚未探测过下一章，自动后台探测一次目录/nextUrl 以确保「下一章」可点
             if (!content.hasNext && content.url.startsWith("http")) {
                 val probeKey = "$bookId:${SiteRules.cleanUrl(content.url)}"
-                if (probedTailUrls.add(probeKey)) {
+                if (probeKey !in probedTailUrls) {
                     val sourceUrl = db.getBook(bookId)?.sourceUrl ?: content.url
-                    runCatching { extractor.refreshBookChapters(bookId, sourceUrl) }
-                    return@withContext db.loadChapterContent(bookId, targetIdx) ?: content
+                    val probeResult = runCatchingCancellable { extractor.refreshBookChapters(bookId, sourceUrl) }
+                    if (probeResult.isSuccess) {
+                        rememberBounded(probedTailUrls, probeKey)
+                        return@withContext db.loadChapterContent(bookId, targetIdx) ?: content
+                    }
                 }
             }
 
@@ -288,7 +309,9 @@ class SqlReaderRepository(
     override suspend fun resetSiteRule(bookId: String, chapterIndex: Int): ChapterContent =
         withContext(Dispatchers.IO) {
             val meta = db.getChapterFetchMeta(bookId, chapterIndex)
-            val host = meta?.url?.let { runCatching { Uri.parse(it).host.orEmpty().lowercase() }.getOrDefault("") }.orEmpty()
+            val host = meta?.url?.let {
+                runCatchingCancellable { Uri.parse(it).host.orEmpty().lowercase() }.getOrDefault("")
+            }.orEmpty()
             if (host.isNotEmpty()) db.deleteSitePatch(host)
             refetchChapter(bookId, chapterIndex)
         }

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.util.JsonWriter
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
@@ -15,23 +16,34 @@ import com.yiyue.reader.domain.model.Bookmark
 import com.yiyue.reader.domain.model.CacheStats
 import com.yiyue.reader.domain.model.ChapterContent
 import com.yiyue.reader.domain.model.ChapterInfo
+import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ChapterTranslationState
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.Gender
 import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
+import com.yiyue.reader.domain.model.PreReadTermCandidate
+import com.yiyue.reader.domain.model.RenameApplyResult
+import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.UsageStats
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.transform
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -40,6 +52,14 @@ data class SitePatchRecord(
     val ruleJson: String,
     val reason: String,
     val updatedAt: Long,
+    val prevRuleJson: String? = null,
+)
+
+data class WebInlineCacheItem(
+    val original: String,
+    val translation: String,
+    val modelName: String?,
+    val viaBackup: Boolean,
 )
 
 data class ChapterFetchMeta(
@@ -53,6 +73,20 @@ data class BatchJobRecord(
     val job: BatchJob,
     val chapterIndices: List<Int>,
     val skipTranslated: Boolean,
+    val nextPos: Int = 0,
+)
+
+data class BackupBlockRecord(
+    val index: Int,
+    val type: String,
+    val original: String?,
+    val translation: String?,
+    val kind: String = "BODY",
+    val translatedBy: String? = null,
+    val viaBackup: Boolean = false,
+    val manuallyEdited: Boolean = false,
+    val imageUrl: String? = null,
+    val imageCaption: String? = null,
 )
 
 /**
@@ -63,8 +97,10 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "yiyue_reader.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 8
         const val WEB_INLINE_USAGE_ID = "__web_inline__"
+        private const val PRIVATE_BOOK_USAGE_TITLE = "私密书架书籍"
+        private const val META_USAGE_SINCE_MS = "usage_since_ms"
 
         const val T_BOOKS = "books"
         const val T_CHAPTERS = "chapters"
@@ -76,26 +112,117 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         const val T_BATCH = "batch_jobs"
         const val T_USAGE = "usage_ledger"
         const val T_WEB_CACHE = "web_trans_cache"
+        const val T_PREREAD = "pre_read_cache"
+        const val T_META = "app_meta"
     }
+
+    private data class BlockUndoEntry(
+        val chapterIndex: Int,
+        val blockIndex: Int,
+        val oldTranslation: String,
+    )
+
+    private data class ChapterTitleUndoEntry(
+        val chapterIndex: Int,
+        val oldTitleZh: String,
+    )
+
+    private data class WebCacheUndoEntry(
+        val urlKey: String,
+        val origHash: String,
+        val oldTranslation: String,
+    )
+
+    private data class RenameUndoSnapshot(
+        val undoId: String,
+        val bookId: String,
+        val blocks: List<BlockUndoEntry>,
+        val chapterTitles: List<ChapterTitleUndoEntry>,
+        val oldWorldview: String?,
+        val worldviewChanged: Boolean,
+        val webCacheEntries: List<WebCacheUndoEntry>,
+    )
 
     init {
         setWriteAheadLoggingEnabled(true)
     }
 
-    private val invalidations = MutableSharedFlow<Set<String>>(extraBufferCapacity = 64)
+    private val webCacheWriteCounter = AtomicInteger(0)
+    private val bulkTransactionDepth = ThreadLocal.withInitial { 0 }
+    private val pendingBulkTables = ThreadLocal.withInitial { mutableSetOf<String>() }
+    private val renameUndoSnapshots = ConcurrentHashMap<String, RenameUndoSnapshot>()
+    private val renameUndoOrder = ArrayDeque<String>()
+    private val renameUndoLock = Any()
+
+    private val invalidations = MutableSharedFlow<Set<String>>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
     fun notifyChanged(vararg tables: String) {
-        if (tables.isNotEmpty()) {
-            invalidations.tryEmit(tables.toSet())
+        if (tables.isEmpty()) return
+        if ((bulkTransactionDepth.get() ?: 0) > 0) {
+            pendingBulkTables.get()?.addAll(tables)
+            return
+        }
+        invalidations.tryEmit(tables.toSet())
+    }
+
+    /**
+     * 将大批量导入/备份恢复包裹在单一 SQLite 事务中执行，期间抑制逐条变更广播；
+     * 若中途抛出任意异常则自动整库回滚，零半残脏数据。
+     */
+    fun runInBatchTransaction(block: () -> Unit) {
+        val db = writableDatabase
+        val prevDepth = bulkTransactionDepth.get() ?: 0
+        bulkTransactionDepth.set(prevDepth + 1)
+        var committed = false
+        db.beginTransaction()
+        try {
+            block()
+            db.setTransactionSuccessful()
+            committed = true
+        } finally {
+            db.endTransaction()
+            if (prevDepth == 0) {
+                val pending = pendingBulkTables.get()?.toSet().orEmpty()
+                pendingBulkTables.remove()
+                bulkTransactionDepth.remove()
+                if (committed) {
+                    val allTables = pending + setOf(
+                        T_BOOKS,
+                        T_CHAPTERS,
+                        T_BLOCKS,
+                        T_TAGS,
+                        T_GLOSSARY,
+                        T_PATCHES,
+                        T_BOOKMARKS,
+                    )
+                    invalidations.tryEmit(allTables)
+                }
+            } else {
+                bulkTransactionDepth.set(prevDepth)
+            }
         }
     }
 
-    fun <T> observe(vararg tables: String, query: (YiYueDatabase) -> T): Flow<T> {
+    fun <T> observe(
+        vararg tables: String,
+        debounceMs: Long = 0L,
+        query: (YiYueDatabase) -> T,
+    ): Flow<T> {
         val watch = tables.toSet()
         return invalidations
             .filter { changed -> watch.any { it in changed } }
-            .onStart { emit(watch) }
-            .map { query(this) }
+            .conflate()
+            .map { false }
+            .onStart { emit(true) }
+            .transform { isInitial ->
+                emit(query(this@YiYueDatabase))
+                if (!isInitial && debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+            }
             .distinctUntilChanged()
             .flowOn(Dispatchers.IO)
     }
@@ -103,6 +230,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -205,7 +333,8 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 hostname TEXT PRIMARY KEY,
                 rule_json TEXT NOT NULL,
                 reason TEXT NOT NULL DEFAULT '',
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                prev_rule_json TEXT
             )
             """.trimIndent(),
         )
@@ -232,6 +361,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 total_chapters INTEGER NOT NULL,
                 done_chapters INTEGER NOT NULL DEFAULT 0,
                 failed_chapters INTEGER NOT NULL DEFAULT 0,
+                next_pos INTEGER NOT NULL DEFAULT 0,
                 current_chapter_title TEXT,
                 status TEXT NOT NULL,
                 started_at INTEGER NOT NULL
@@ -269,6 +399,22 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         )
         db.execSQL("CREATE INDEX idx_web_cache_ts ON $T_WEB_CACHE(updated_at)")
 
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $T_PREREAD (
+                book_id TEXT NOT NULL,
+                chapter_index INTEGER NOT NULL,
+                terms_json TEXT NOT NULL,
+                worldview_delta TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (book_id, chapter_index),
+                FOREIGN KEY (book_id) REFERENCES $T_BOOKS(id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+
+        ensureV8IndexesAndMeta(db)
+
         // 预设常用分类标签（不预置任何书籍或敏感网站书签）
         val now = System.currentTimeMillis()
         listOf("连载中", "已完结", "英文同人", "日轻").forEachIndexed { idx, tag ->
@@ -281,6 +427,14 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 },
             )
         }
+    }
+
+    private fun ensureV8IndexesAndMeta(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_shelf_read ON $T_BOOKS(in_shelf, is_private, last_read_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_glossary_book_orig ON $T_GLOSSARY(book_id, original COLLATE NOCASE)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_batch_book ON $T_BATCH(book_id, started_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_blocks_book_ch ON $T_BLOCKS(book_id, chapter_index)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS $T_META (meta_key TEXT PRIMARY KEY, meta_val TEXT NOT NULL)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -308,6 +462,57 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         if (oldVersion < 4) {
             runCatching { db.execSQL("ALTER TABLE $T_BOOKS ADD COLUMN worldview_note TEXT") }
+        }
+        if (oldVersion < 5) {
+            var hasNextPos = false
+            db.rawQuery("PRAGMA table_info($T_BATCH)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    val colName = if (nameIdx >= 0) c.getString(nameIdx) else c.getString(1)
+                    if (colName == "next_pos") {
+                        hasNextPos = true
+                        break
+                    }
+                }
+            }
+            if (!hasNextPos) {
+                db.execSQL("ALTER TABLE $T_BATCH ADD COLUMN next_pos INTEGER NOT NULL DEFAULT 0")
+            }
+            db.execSQL("UPDATE $T_BATCH SET next_pos = done_chapters + failed_chapters WHERE next_pos = 0")
+        }
+        if (oldVersion < 6) {
+            var hasPrevRuleJson = false
+            db.rawQuery("PRAGMA table_info($T_PATCHES)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    val colName = if (nameIdx >= 0) c.getString(nameIdx) else c.getString(1)
+                    if (colName == "prev_rule_json") {
+                        hasPrevRuleJson = true
+                        break
+                    }
+                }
+            }
+            if (!hasPrevRuleJson) {
+                db.execSQL("ALTER TABLE $T_PATCHES ADD COLUMN prev_rule_json TEXT")
+            }
+        }
+        if (oldVersion < 7) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS $T_PREREAD (
+                    book_id TEXT NOT NULL,
+                    chapter_index INTEGER NOT NULL,
+                    terms_json TEXT NOT NULL,
+                    worldview_delta TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (book_id, chapter_index),
+                    FOREIGN KEY (book_id) REFERENCES $T_BOOKS(id) ON DELETE CASCADE
+                )
+                """.trimIndent(),
+            )
+        }
+        if (oldVersion < 8) {
+            ensureV8IndexesAndMeta(db)
         }
     }
 
@@ -364,11 +569,30 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     fun upsertBook(book: Book) {
-        writableDatabase.insertWithOnConflict(
-            T_BOOKS,
-            null,
-            ContentValues().apply {
-                put("id", book.id)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var existingId: String? = null
+            db.rawQuery(
+                "SELECT id FROM $T_BOOKS WHERE id = ? LIMIT 1",
+                arrayOf(book.id),
+            ).use { c ->
+                if (c.moveToFirst()) existingId = c.getString(0)
+            }
+            if (existingId == null) {
+                val clean = SiteRules.cleanUrl(book.sourceUrl)
+                val trimmed = clean.trimEnd('/')
+                val withSlash = if (trimmed.isEmpty()) "/" else "$trimmed/"
+                val encodedAt = trimmed.replace("@", "%40")
+                db.rawQuery(
+                    "SELECT id FROM $T_BOOKS WHERE source_url = ? OR source_url = ? OR source_url = ? OR source_url = ? LIMIT 1",
+                    arrayOf(book.sourceUrl, trimmed, withSlash, encodedAt),
+                ).use { c ->
+                    if (c.moveToFirst()) existingId = c.getString(0)
+                }
+            }
+
+            val valuesWithoutId = ContentValues().apply {
                 if (book.titleZh != null) put("title_zh", book.titleZh) else putNull("title_zh")
                 put("title_original", book.titleOriginal)
                 put("author", book.author)
@@ -390,9 +614,20 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 put("has_fresh_update", if (book.hasFreshTranslatedUpdate) 1 else 0)
                 put("new_chapter_count", book.newChapterCount)
                 put("last_read_at", book.lastReadAt)
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
+            }
+
+            if (existingId != null) {
+                db.update(T_BOOKS, valuesWithoutId, "id = ?", arrayOf(existingId))
+            } else {
+                val valuesWithId = ContentValues(valuesWithoutId).apply {
+                    put("id", book.id)
+                }
+                db.insertWithOnConflict(T_BOOKS, null, valuesWithId, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         notifyChanged(T_BOOKS)
     }
 
@@ -401,72 +636,179 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
      * 绝不使用 CONFLICT_REPLACE（否则 SQLite 会先删后插并触发 ON DELETE CASCADE 清空已有章节与译文！）。
      */
     fun mergeBookFromBackup(book: Book): String {
-        val existing = getBook(book.id) ?: findBookBySourceUrl(book.sourceUrl)
-        if (existing != null) {
-            val resolvedId = existing.id
-            val newerRead = book.lastReadAt > existing.lastReadAt
-            writableDatabase.update(
-                T_BOOKS,
-                ContentValues().apply {
-                    val mergedTitleZh = existing.titleZh?.takeIf { it.isNotBlank() } ?: book.titleZh
-                    if (mergedTitleZh != null) put("title_zh", mergedTitleZh)
-                    if (book.titleOriginal.isNotBlank() && existing.titleOriginal.isBlank()) {
+        val db = writableDatabase
+        var resolvedId = book.id
+        db.beginTransaction()
+        try {
+            var existing: Book? = null
+            db.rawQuery(
+                "SELECT * FROM $T_BOOKS WHERE id = ? LIMIT 1",
+                arrayOf(book.id),
+            ).use { c ->
+                if (c.moveToFirst()) existing = c.readBook()
+            }
+            if (existing == null) {
+                val clean = SiteRules.cleanUrl(book.sourceUrl)
+                val trimmed = clean.trimEnd('/')
+                val withSlash = if (trimmed.isEmpty()) "/" else "$trimmed/"
+                val encodedAt = trimmed.replace("@", "%40")
+                db.rawQuery(
+                    "SELECT * FROM $T_BOOKS WHERE source_url = ? OR source_url = ? OR source_url = ? OR source_url = ? LIMIT 1",
+                    arrayOf(book.sourceUrl, trimmed, withSlash, encodedAt),
+                ).use { c ->
+                    if (c.moveToFirst()) existing = c.readBook()
+                }
+            }
+
+            val found = existing
+            if (found != null) {
+                resolvedId = found.id
+                val newerRead = book.lastReadAt > found.lastReadAt
+                db.update(
+                    T_BOOKS,
+                    ContentValues().apply {
+                        val mergedTitleZh = found.titleZh?.takeIf { it.isNotBlank() } ?: book.titleZh
+                        if (mergedTitleZh != null) put("title_zh", mergedTitleZh)
+                        if (book.titleOriginal.isNotBlank() && found.titleOriginal.isBlank()) {
+                            put("title_original", book.titleOriginal)
+                        }
+                        if (book.author.isNotBlank() && found.author.isBlank()) {
+                            put("author", book.author)
+                        }
+                        put("tags_json", (found.tags + book.tags).distinct().toJsonArrayString())
+                        put("is_private", if (found.isPrivate || book.isPrivate) 1 else 0)
+                        put("in_shelf", if (found.inShelf || book.inShelf) 1 else 0)
+                        val mergedWv = found.worldviewNote?.takeIf { it.isNotBlank() } ?: book.worldviewNote
+                        if (!mergedWv.isNullOrBlank()) put("worldview_note", mergedWv)
+                        if (newerRead) {
+                            put("reading_chapter_index", book.readingChapterIndex)
+                            put("reading_paragraph_index", book.readingParagraphIndex)
+                            put("reading_scroll_offset", book.readingScrollOffset)
+                            if (book.readingChapterTitle != null) put("reading_chapter_title", book.readingChapterTitle)
+                            put("last_read_at", book.lastReadAt)
+                        }
+                    },
+                    "id = ?",
+                    arrayOf(resolvedId),
+                )
+            } else {
+                db.insertWithOnConflict(
+                    T_BOOKS,
+                    null,
+                    ContentValues().apply {
+                        put("id", book.id)
+                        if (book.titleZh != null) put("title_zh", book.titleZh) else putNull("title_zh")
                         put("title_original", book.titleOriginal)
-                    }
-                    if (book.author.isNotBlank() && existing.author.isBlank()) {
                         put("author", book.author)
-                    }
-                    put("tags_json", (existing.tags + book.tags).distinct().toJsonArrayString())
-                    put("is_private", if (existing.isPrivate || book.isPrivate) 1 else 0)
-                    put("in_shelf", if (existing.inShelf || book.inShelf) 1 else 0)
-                    val mergedWv = existing.worldviewNote?.takeIf { it.isNotBlank() } ?: book.worldviewNote
-                    if (!mergedWv.isNullOrBlank()) put("worldview_note", mergedWv)
-                    if (newerRead) {
+                        put("source_site", book.sourceSite)
+                        put("source_url", book.sourceUrl)
+                        if (book.coverUrl != null) put("cover_url", book.coverUrl) else putNull("cover_url")
+                        put("language", book.language.name)
+                        put("status", book.status.name)
+                        put("tags_json", book.tags.toJsonArrayString())
+                        put("is_private", if (book.isPrivate) 1 else 0)
+                        put("total_chapters", book.totalChapters)
+                        put("translated_chapters", book.translatedChapters)
                         put("reading_chapter_index", book.readingChapterIndex)
                         put("reading_paragraph_index", book.readingParagraphIndex)
                         put("reading_scroll_offset", book.readingScrollOffset)
-                        if (book.readingChapterTitle != null) put("reading_chapter_title", book.readingChapterTitle)
+                        put("in_shelf", if (book.inShelf) 1 else 0)
+                        if (!book.worldviewNote.isNullOrBlank()) put("worldview_note", book.worldviewNote) else putNull("worldview_note")
+                        if (book.readingChapterTitle != null) put("reading_chapter_title", book.readingChapterTitle) else putNull("reading_chapter_title")
+                        put("has_fresh_update", 0)
+                        put("new_chapter_count", 0)
                         put("last_read_at", book.lastReadAt)
-                    }
-                },
-                "id = ?",
-                arrayOf(resolvedId),
-            )
-            notifyChanged(T_BOOKS)
-            return resolvedId
+                    },
+                    SQLiteDatabase.CONFLICT_IGNORE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-
-        writableDatabase.insertWithOnConflict(
-            T_BOOKS,
-            null,
-            ContentValues().apply {
-                put("id", book.id)
-                if (book.titleZh != null) put("title_zh", book.titleZh) else putNull("title_zh")
-                put("title_original", book.titleOriginal)
-                put("author", book.author)
-                put("source_site", book.sourceSite)
-                put("source_url", book.sourceUrl)
-                if (book.coverUrl != null) put("cover_url", book.coverUrl) else putNull("cover_url")
-                put("language", book.language.name)
-                put("status", book.status.name)
-                put("tags_json", book.tags.toJsonArrayString())
-                put("is_private", if (book.isPrivate) 1 else 0)
-                put("total_chapters", book.totalChapters)
-                put("translated_chapters", book.translatedChapters)
-                put("reading_chapter_index", book.readingChapterIndex)
-                put("reading_paragraph_index", book.readingParagraphIndex)
-                put("reading_scroll_offset", book.readingScrollOffset)
-                put("in_shelf", if (book.inShelf) 1 else 0)
-                if (!book.worldviewNote.isNullOrBlank()) put("worldview_note", book.worldviewNote) else putNull("worldview_note")
-                if (book.readingChapterTitle != null) put("reading_chapter_title", book.readingChapterTitle) else putNull("reading_chapter_title")
-                put("has_fresh_update", 0)
-                put("new_chapter_count", 0)
-                put("last_read_at", book.lastReadAt)
-            },
-            SQLiteDatabase.CONFLICT_IGNORE,
-        )
         notifyChanged(T_BOOKS)
-        return book.id
+        return resolvedId
+    }
+
+    /**
+     * 双游标归并流式导出单本书的全部章节与段落至 JsonWriter：
+     * 仅执行 2 次 SQL 查询（消除 N+1）且不构建巨型 JSONArray，内存占用恒定 O(1)。
+     * 字段格式与 yiyue_backup_v2 100% 兼容，返回导出章节数。
+     */
+    fun streamBookChaptersJson(bookId: String, writer: JsonWriter): Int {
+        val db = readableDatabase
+        var chapterCount = 0
+        db.rawQuery(
+            "SELECT chapter_index, title_original, title_zh, url, choices_json, fetched FROM $T_CHAPTERS WHERE book_id = ? ORDER BY chapter_index ASC",
+            arrayOf(bookId),
+        ).use { chCursor ->
+            db.rawQuery(
+                "SELECT chapter_index, block_index, block_type, original, translation, text_kind, translated_by, via_backup, manually_edited, image_url, image_caption FROM $T_BLOCKS WHERE book_id = ? ORDER BY chapter_index ASC, block_index ASC",
+                arrayOf(bookId),
+            ).use { blkCursor ->
+                var hasBlock = blkCursor.moveToFirst()
+                writer.beginArray()
+                while (chCursor.moveToNext()) {
+                    chapterCount++
+                    val chIdx = chCursor.getInt(0)
+                    val titleOrig = chCursor.getString(1) ?: ""
+                    val titleZh = chCursor.getString(2)
+                    val url = chCursor.getString(3) ?: ""
+                    val choicesJson = chCursor.getString(4)
+                    val fetched = chCursor.getInt(5) == 1
+
+                    while (hasBlock && blkCursor.getInt(0) < chIdx) {
+                        hasBlock = blkCursor.moveToNext()
+                    }
+
+                    writer.beginObject()
+                    writer.name("index").value(chIdx.toLong())
+                    writer.name("titleOriginal").value(titleOrig)
+                    if (!titleZh.isNullOrBlank()) {
+                        writer.name("titleZh").value(titleZh)
+                    }
+                    writer.name("url").value(url)
+                    if (!choicesJson.isNullOrEmpty() && choicesJson != "[]") {
+                        writer.name("choicesJson").value(choicesJson)
+                    }
+                    writer.name("fetched").value(fetched)
+
+                    if (fetched && hasBlock && blkCursor.getInt(0) == chIdx) {
+                        writer.name("blocks")
+                        writer.beginArray()
+                        while (hasBlock && blkCursor.getInt(0) == chIdx) {
+                            writer.beginObject()
+                            writer.name("i").value(blkCursor.getInt(1).toLong())
+                            writer.name("t").value(blkCursor.getString(2) ?: "TEXT")
+                            val orig = blkCursor.getString(3)
+                            if (!orig.isNullOrEmpty()) writer.name("o").value(orig)
+                            val zh = blkCursor.getString(4)
+                            if (!zh.isNullOrEmpty()) writer.name("zh").value(zh)
+                            val kind = blkCursor.getString(5)
+                            if (!kind.isNullOrEmpty() && kind != "BODY") writer.name("k").value(kind)
+                            val by = blkCursor.getString(6)
+                            if (!by.isNullOrEmpty()) writer.name("by").value(by)
+                            if (blkCursor.getInt(7) == 1) writer.name("bk").value(true)
+                            if (blkCursor.getInt(8) == 1) writer.name("ed").value(true)
+                            val iu = blkCursor.getString(9)
+                            if (!iu.isNullOrEmpty()) writer.name("iu").value(iu)
+                            val ic = blkCursor.getString(10)
+                            if (!ic.isNullOrEmpty()) writer.name("ic").value(ic)
+                            writer.endObject()
+                            hasBlock = blkCursor.moveToNext()
+                        }
+                        writer.endArray()
+                    } else {
+                        while (hasBlock && blkCursor.getInt(0) == chIdx) {
+                            hasBlock = blkCursor.moveToNext()
+                        }
+                    }
+                    writer.endObject()
+                }
+                writer.endArray()
+            }
+        }
+        return chapterCount
     }
 
     /** 导出单本书的全部章节目录、互动选项及已抓取/已翻译段落 */
@@ -524,6 +866,191 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         return chaptersArr
     }
 
+    /**
+     * 无损合并单章备份数据（兼容在 runInBatchTransaction 内部调用）。
+     * 合并译文到已存在的本地章节时，严格核对 original 原文一致，若位置偏移再按原文精确匹配同章未译块，
+     * 绝不将错位段落的译文强塞给另一句原文。
+     */
+    fun mergeSingleChapterFromBackup(
+        bookId: String,
+        chapterIndex: Int,
+        titleOrig: String,
+        titleZh: String?,
+        url: String,
+        choicesJson: String,
+        backupFetched: Boolean,
+        blocks: List<BackupBlockRecord>,
+    ) {
+        if (chapterIndex < 0) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var localExists = false
+            var localFetched = false
+            var localTitleZh: String? = null
+            db.rawQuery(
+                "SELECT fetched, title_zh FROM $T_CHAPTERS WHERE book_id = ? AND chapter_index = ? LIMIT 1",
+                arrayOf(bookId, chapterIndex.toString()),
+            ).use { lc ->
+                if (lc.moveToFirst()) {
+                    localExists = true
+                    localFetched = lc.getInt(0) == 1
+                    localTitleZh = lc.getString(1)
+                }
+            }
+
+            if (!localExists) {
+                db.insertWithOnConflict(
+                    T_CHAPTERS,
+                    null,
+                    ContentValues().apply {
+                        put("book_id", bookId)
+                        put("chapter_index", chapterIndex)
+                        put("title_original", titleOrig)
+                        if (!titleZh.isNullOrBlank()) put("title_zh", titleZh) else putNull("title_zh")
+                        put("url", url)
+                        put("choices_json", choicesJson.ifBlank { "[]" })
+                        put("fetched", if (backupFetched && blocks.isNotEmpty()) 1 else 0)
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                insertBackupBlockRecords(db, bookId, chapterIndex, blocks)
+            } else {
+                val chapterCv = ContentValues().apply {
+                    if (localTitleZh.isNullOrBlank() && !titleZh.isNullOrBlank()) put("title_zh", titleZh)
+                    if (choicesJson.isNotBlank() && choicesJson != "[]") put("choices_json", choicesJson)
+                    if (!localFetched && backupFetched && blocks.isNotEmpty()) put("fetched", 1)
+                }
+                if (chapterCv.size() > 0) {
+                    db.update(
+                        T_CHAPTERS,
+                        chapterCv,
+                        "book_id = ? AND chapter_index = ?",
+                        arrayOf(bookId, chapterIndex.toString()),
+                    )
+                }
+                if (!localFetched && blocks.isNotEmpty()) {
+                    db.delete(T_BLOCKS, "book_id = ? AND chapter_index = ?", arrayOf(bookId, chapterIndex.toString()))
+                    insertBackupBlockRecords(db, bookId, chapterIndex, blocks)
+                } else if (localFetched && blocks.isNotEmpty()) {
+                    val untranslatedByIdx = mutableMapOf<Int, String>()
+                    val untranslatedIdxByOrig = mutableMapOf<String, ArrayDeque<Int>>()
+                    db.rawQuery(
+                        "SELECT block_index, original FROM $T_BLOCKS WHERE book_id = ? AND chapter_index = ? AND block_type = 'TEXT' AND (translation IS NULL OR translation = '') ORDER BY block_index ASC",
+                        arrayOf(bookId, chapterIndex.toString()),
+                    ).use { uc ->
+                        while (uc.moveToNext()) {
+                            val idx = uc.getInt(0)
+                            val origTrim = (uc.getString(1) ?: "").trim()
+                            untranslatedByIdx[idx] = origTrim
+                            if (origTrim.isNotEmpty()) {
+                                untranslatedIdxByOrig.getOrPut(origTrim) { ArrayDeque() }.addLast(idx)
+                            }
+                        }
+                    }
+
+                    if (untranslatedByIdx.isNotEmpty()) {
+                        val fallbackByOrig = mutableListOf<BackupBlockRecord>()
+                        // 第一轮：优先校验同 block_index 的原文是否一致（或本地原文为空）
+                        for (b in blocks) {
+                            if (b.type != "TEXT") continue
+                            val zh = b.translation?.takeIf { it.isNotBlank() } ?: continue
+                            val backupOrigTrim = (b.original ?: "").trim()
+                            val localOrigTrim = untranslatedByIdx[b.index]
+                            if (localOrigTrim != null && (localOrigTrim.isEmpty() || localOrigTrim == backupOrigTrim)) {
+                                applyBackupTranslationToBlock(db, bookId, chapterIndex, b.index, zh, b)
+                                untranslatedByIdx.remove(b.index)
+                                if (localOrigTrim.isNotEmpty()) {
+                                    untranslatedIdxByOrig[localOrigTrim]?.remove(b.index)
+                                }
+                            } else if (backupOrigTrim.isNotEmpty()) {
+                                fallbackByOrig.add(b)
+                            }
+                        }
+                        // 第二轮：同位置错位时，按 original 原文精确匹配同章其他未译块
+                        for (b in fallbackByOrig) {
+                            if (untranslatedByIdx.isEmpty()) break
+                            val zh = b.translation?.takeIf { it.isNotBlank() } ?: continue
+                            val backupOrigTrim = (b.original ?: "").trim()
+                            if (backupOrigTrim.isEmpty()) continue
+                            val queue = untranslatedIdxByOrig[backupOrigTrim] ?: continue
+                            var matchedIdx: Int? = null
+                            while (queue.isNotEmpty()) {
+                                val candidate = queue.removeFirst()
+                                if (candidate in untranslatedByIdx) {
+                                    matchedIdx = candidate
+                                    break
+                                }
+                            }
+                            if (matchedIdx != null) {
+                                applyBackupTranslationToBlock(db, bookId, chapterIndex, matchedIdx, zh, b)
+                                untranslatedByIdx.remove(matchedIdx)
+                            }
+                        }
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_CHAPTERS, T_BLOCKS)
+    }
+
+    private fun applyBackupTranslationToBlock(
+        db: SQLiteDatabase,
+        bookId: String,
+        chapterIndex: Int,
+        blockIndex: Int,
+        translation: String,
+        record: BackupBlockRecord,
+    ) {
+        db.update(
+            T_BLOCKS,
+            ContentValues().apply {
+                put("translation", translation)
+                record.translatedBy?.takeIf { it.isNotBlank() }?.let { put("translated_by", it) }
+                put("via_backup", if (record.viaBackup) 1 else 0)
+                put("manually_edited", if (record.manuallyEdited) 1 else 0)
+            },
+            "book_id = ? AND chapter_index = ? AND block_index = ?",
+            arrayOf(bookId, chapterIndex.toString(), blockIndex.toString()),
+        )
+    }
+
+    private fun insertBackupBlockRecords(
+        db: SQLiteDatabase,
+        bookId: String,
+        chapterIndex: Int,
+        blocks: List<BackupBlockRecord>,
+    ) {
+        for (b in blocks) {
+            db.insertWithOnConflict(
+                T_BLOCKS,
+                null,
+                ContentValues().apply {
+                    put("book_id", bookId)
+                    put("chapter_index", chapterIndex)
+                    put("block_index", b.index)
+                    put("block_type", b.type.ifBlank { "TEXT" })
+                    put("original", b.original ?: "")
+                    val zh = b.translation?.takeIf { it.isNotBlank() }
+                    if (zh != null) put("translation", zh) else putNull("translation")
+                    put("text_kind", b.kind.ifBlank { "BODY" })
+                    val by = b.translatedBy?.takeIf { it.isNotBlank() }
+                    if (by != null) put("translated_by", by) else putNull("translated_by")
+                    put("via_backup", if (b.viaBackup) 1 else 0)
+                    put("manually_edited", if (b.manuallyEdited) 1 else 0)
+                    val iu = b.imageUrl?.takeIf { it.isNotBlank() }
+                    if (iu != null) put("image_url", iu) else putNull("image_url")
+                    val ic = b.imageCaption?.takeIf { it.isNotBlank() }
+                    if (ic != null) put("image_caption", ic) else putNull("image_caption")
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+        }
+    }
+
     /** 恢复备份时无损合并章节目录与已翻译段落（保留本地已有译文，补齐缺失章节和译文） */
     fun mergeBookChaptersFromBackup(bookId: String, chaptersArr: JSONArray) {
         if (chaptersArr.length() == 0) return
@@ -540,82 +1067,35 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 val choicesJson = chObj.optString("choicesJson", "[]")
                 val backupFetched = chObj.optBoolean("fetched", false)
                 val blocksArr = chObj.optJSONArray("blocks") ?: JSONArray()
-
-                var localExists = false
-                var localFetched = false
-                var localTitleZh: String? = null
-                db.rawQuery(
-                    "SELECT fetched, title_zh FROM $T_CHAPTERS WHERE book_id = ? AND chapter_index = ? LIMIT 1",
-                    arrayOf(bookId, chapterIndex.toString()),
-                ).use { lc ->
-                    if (lc.moveToFirst()) {
-                        localExists = true
-                        localFetched = lc.getInt(0) == 1
-                        localTitleZh = lc.getString(1)
+                val blocks = buildList(blocksArr.length()) {
+                    for (bIdx in 0 until blocksArr.length()) {
+                        val bObj = blocksArr.optJSONObject(bIdx) ?: continue
+                        add(
+                            BackupBlockRecord(
+                                index = bObj.optInt("i", bIdx),
+                                type = bObj.optString("t", "TEXT"),
+                                original = bObj.optString("o", ""),
+                                translation = bObj.optNullableString("zh"),
+                                kind = bObj.optString("k", "BODY"),
+                                translatedBy = bObj.optNullableString("by"),
+                                viaBackup = bObj.optBoolean("bk", false),
+                                manuallyEdited = bObj.optBoolean("ed", false),
+                                imageUrl = bObj.optNullableString("iu"),
+                                imageCaption = bObj.optNullableString("ic"),
+                            ),
+                        )
                     }
                 }
-
-                if (!localExists) {
-                    db.insertWithOnConflict(
-                        T_CHAPTERS,
-                        null,
-                        ContentValues().apply {
-                            put("book_id", bookId)
-                            put("chapter_index", chapterIndex)
-                            put("title_original", titleOrig)
-                            if (titleZh != null) put("title_zh", titleZh) else putNull("title_zh")
-                            put("url", url)
-                            put("choices_json", choicesJson)
-                            put("fetched", if (backupFetched && blocksArr.length() > 0) 1 else 0)
-                        },
-                        SQLiteDatabase.CONFLICT_REPLACE,
-                    )
-                    insertBackupBlocks(db, bookId, chapterIndex, blocksArr)
-                } else {
-                    db.update(
-                        T_CHAPTERS,
-                        ContentValues().apply {
-                            if (localTitleZh.isNullOrBlank() && !titleZh.isNullOrBlank()) put("title_zh", titleZh)
-                            if (choicesJson != "[]") put("choices_json", choicesJson)
-                            if (!localFetched && backupFetched && blocksArr.length() > 0) put("fetched", 1)
-                        },
-                        "book_id = ? AND chapter_index = ?",
-                        arrayOf(bookId, chapterIndex.toString()),
-                    )
-                    if (!localFetched && blocksArr.length() > 0) {
-                        db.delete(T_BLOCKS, "book_id = ? AND chapter_index = ?", arrayOf(bookId, chapterIndex.toString()))
-                        insertBackupBlocks(db, bookId, chapterIndex, blocksArr)
-                    } else if (localFetched && blocksArr.length() > 0) {
-                        // 本地已抓过正文：仅为本地尚未翻译的段落补入备份中的译文
-                        val untranslatedByIdx = mutableMapOf<Int, String>()
-                        db.rawQuery(
-                            "SELECT block_index, original FROM $T_BLOCKS WHERE book_id = ? AND chapter_index = ? AND block_type = 'TEXT' AND (translation IS NULL OR translation = '')",
-                            arrayOf(bookId, chapterIndex.toString()),
-                        ).use { uc ->
-                            while (uc.moveToNext()) untranslatedByIdx[uc.getInt(0)] = uc.getString(1) ?: ""
-                        }
-                        if (untranslatedByIdx.isNotEmpty()) {
-                            for (bIdx in 0 until blocksArr.length()) {
-                                val bObj = blocksArr.optJSONObject(bIdx) ?: continue
-                                val zh = bObj.optNullableString("zh") ?: continue
-                                val idx = bObj.optInt("i", -1)
-                                if (idx in untranslatedByIdx) {
-                                    db.update(
-                                        T_BLOCKS,
-                                        ContentValues().apply {
-                                            put("translation", zh)
-                                            bObj.optNullableString("by")?.let { put("translated_by", it) }
-                                            put("via_backup", if (bObj.optBoolean("bk", false)) 1 else 0)
-                                            put("manually_edited", if (bObj.optBoolean("ed", false)) 1 else 0)
-                                        },
-                                        "book_id = ? AND chapter_index = ? AND block_index = ?",
-                                        arrayOf(bookId, chapterIndex.toString(), idx.toString()),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                mergeSingleChapterFromBackup(
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    titleOrig = titleOrig,
+                    titleZh = titleZh,
+                    url = url,
+                    choicesJson = choicesJson,
+                    backupFetched = backupFetched,
+                    blocks = blocks,
+                )
             }
             db.setTransactionSuccessful()
         } finally {
@@ -623,37 +1103,6 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         recountTranslatedChapters(bookId)
         notifyChanged(T_BOOKS, T_CHAPTERS, T_BLOCKS)
-    }
-
-    private fun insertBackupBlocks(db: SQLiteDatabase, bookId: String, chapterIndex: Int, blocksArr: JSONArray) {
-        for (bIdx in 0 until blocksArr.length()) {
-            val bObj = blocksArr.optJSONObject(bIdx) ?: continue
-            val blockIndex = bObj.optInt("i", bIdx)
-            val blockType = bObj.optString("t", "TEXT")
-            db.insertWithOnConflict(
-                T_BLOCKS,
-                null,
-                ContentValues().apply {
-                    put("book_id", bookId)
-                    put("chapter_index", chapterIndex)
-                    put("block_index", blockIndex)
-                    put("block_type", blockType)
-                    put("original", bObj.optString("o", ""))
-                    val zh = bObj.optNullableString("zh")
-                    if (zh != null) put("translation", zh) else putNull("translation")
-                    put("text_kind", bObj.optString("k", "BODY"))
-                    val by = bObj.optNullableString("by")
-                    if (by != null) put("translated_by", by) else putNull("translated_by")
-                    put("via_backup", if (bObj.optBoolean("bk", false)) 1 else 0)
-                    put("manually_edited", if (bObj.optBoolean("ed", false)) 1 else 0)
-                    val iu = bObj.optNullableString("iu")
-                    if (iu != null) put("image_url", iu) else putNull("image_url")
-                    val ic = bObj.optNullableString("ic")
-                    if (ic != null) put("image_caption", ic) else putNull("image_caption")
-                },
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
-        }
     }
 
     fun updateBookTitleZh(bookId: String, titleZh: String) {
@@ -695,22 +1144,40 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun renameBookDisplayTitle(bookId: String, newTitle: String) {
         val clean = newTitle.trim()
-        writableDatabase.update(
-            T_BOOKS,
-            ContentValues().apply {
-                if (clean.isEmpty()) putNull("title_zh") else put("title_zh", clean)
-            },
-            "id = ?",
-            arrayOf(bookId),
-        )
-        val displayTitle = getBook(bookId)?.displayTitle
-        if (!displayTitle.isNullOrBlank()) {
-            writableDatabase.update(
-                T_USAGE,
-                ContentValues().apply { put("book_title", displayTitle) },
-                "book_id = ?",
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                T_BOOKS,
+                ContentValues().apply {
+                    if (clean.isEmpty()) putNull("title_zh") else put("title_zh", clean)
+                },
+                "id = ?",
                 arrayOf(bookId),
             )
+            var book: Book? = null
+            db.rawQuery(
+                "SELECT * FROM $T_BOOKS WHERE id = ? LIMIT 1",
+                arrayOf(bookId),
+            ).use { c ->
+                if (c.moveToFirst()) book = c.readBook()
+            }
+            val usageTitle = when {
+                book == null -> null
+                book!!.isPrivate -> PRIVATE_BOOK_USAGE_TITLE
+                else -> book!!.displayTitle
+            }
+            if (!usageTitle.isNullOrBlank()) {
+                db.update(
+                    T_USAGE,
+                    ContentValues().apply { put("book_title", usageTitle) },
+                    "book_id = ?",
+                    arrayOf(bookId),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
         notifyChanged(T_BOOKS, T_USAGE)
     }
@@ -732,7 +1199,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             "id = ?",
             arrayOf(bookId),
         )
-        notifyChanged(T_BOOKS)
+        notifyChanged(T_BOOKS, T_USAGE)
     }
 
     fun setBookTags(bookId: String, tags: List<String>) {
@@ -758,6 +1225,46 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         notifyChanged(T_BOOKS)
     }
 
+    fun updateBookUpdateBadges(bookId: String, addedCount: Int, hasFreshReady: Boolean) {
+        val safeAdded = addedCount.coerceAtLeast(0)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var totalChapters = 0
+            db.rawQuery(
+                "SELECT COUNT(*) FROM $T_CHAPTERS WHERE book_id = ?",
+                arrayOf(bookId),
+            ).use { c ->
+                if (c.moveToFirst()) totalChapters = c.getInt(0)
+            }
+            var currentNewCount = 0
+            var currentHasFresh = false
+            db.rawQuery(
+                "SELECT new_chapter_count, has_fresh_update FROM $T_BOOKS WHERE id = ? LIMIT 1",
+                arrayOf(bookId),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    currentNewCount = c.getInt(0)
+                    currentHasFresh = c.getInt(1) == 1
+                }
+            }
+            db.update(
+                T_BOOKS,
+                ContentValues().apply {
+                    put("total_chapters", totalChapters)
+                    put("new_chapter_count", currentNewCount + safeAdded)
+                    put("has_fresh_update", if (hasFreshReady || currentHasFresh) 1 else 0)
+                },
+                "id = ?",
+                arrayOf(bookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_BOOKS)
+    }
+
     fun updateReadingProgress(bookId: String, chapterIndex: Int, paragraphIndex: Int, scrollOffset: Int = 0) {
         val chTitle = getChapterMetaTitle(bookId, chapterIndex)
         writableDatabase.update(
@@ -776,9 +1283,17 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     fun deleteBook(bookId: String) {
-        writableDatabase.delete(T_BOOKS, "id = ?", arrayOf(bookId))
-        writableDatabase.delete(T_BATCH, "book_id = ?", arrayOf(bookId))
-        notifyChanged(T_BOOKS, T_CHAPTERS, T_BLOCKS, T_GLOSSARY, T_BATCH)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(T_BOOKS, "id = ?", arrayOf(bookId))
+            db.delete(T_BATCH, "book_id = ?", arrayOf(bookId))
+            db.delete(T_USAGE, "book_id = ?", arrayOf(bookId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_BOOKS, T_CHAPTERS, T_BLOCKS, T_GLOSSARY, T_BATCH, T_USAGE)
     }
 
     fun recountTranslatedChapters(bookId: String) {
@@ -922,11 +1437,81 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun findOrAppendChapter(bookId: String, targetUrl: String, fallbackTitle: String): Int {
         val clean = SiteRules.cleanUrl(targetUrl)
-        val existing = listChapters(bookId).firstOrNull { SiteRules.cleanUrl(it.url) == clean }
-        if (existing != null) return existing.index
-        insertChapterPlaceholders(bookId, listOf(clean to fallbackTitle.ifBlank { "新章节" }))
-        return listChapters(bookId).firstOrNull { SiteRules.cleanUrl(it.url) == clean }?.index
-            ?: (listChapters(bookId).size - 1).coerceAtLeast(0)
+        readableDatabase.rawQuery(
+            "SELECT chapter_index, url FROM $T_CHAPTERS WHERE book_id = ? ORDER BY chapter_index ASC",
+            arrayOf(bookId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                if (SiteRules.cleanUrl(c.getString(1) ?: "") == clean) {
+                    return c.getInt(0)
+                }
+            }
+        }
+
+        val db = writableDatabase
+        var resolvedIndex = -1
+        var inserted = false
+        db.beginTransaction()
+        try {
+            var maxIdx = -1
+            db.rawQuery(
+                "SELECT chapter_index, url FROM $T_CHAPTERS WHERE book_id = ? ORDER BY chapter_index ASC",
+                arrayOf(bookId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val idx = c.getInt(0)
+                    if (idx > maxIdx) maxIdx = idx
+                    if (resolvedIndex < 0 && SiteRules.cleanUrl(c.getString(1) ?: "") == clean) {
+                        resolvedIndex = idx
+                    }
+                }
+            }
+            if (resolvedIndex < 0) {
+                val nextIdx = maxIdx + 1
+                val rowId = db.insertWithOnConflict(
+                    T_CHAPTERS,
+                    null,
+                    ContentValues().apply {
+                        put("book_id", bookId)
+                        put("chapter_index", nextIdx)
+                        put("title_original", fallbackTitle.ifBlank { "新章节" })
+                        putNull("title_zh")
+                        put("url", clean)
+                        put("choices_json", "[]")
+                        put("fetched", 0)
+                    },
+                    SQLiteDatabase.CONFLICT_IGNORE,
+                )
+                if (rowId != -1L) {
+                    inserted = true
+                    resolvedIndex = nextIdx
+                    var total = 0
+                    db.rawQuery(
+                        "SELECT COUNT(*) FROM $T_CHAPTERS WHERE book_id = ?",
+                        arrayOf(bookId),
+                    ).use { tc ->
+                        if (tc.moveToFirst()) total = tc.getInt(0)
+                    }
+                    if (total > 0) {
+                        db.update(
+                            T_BOOKS,
+                            ContentValues().apply { put("total_chapters", total) },
+                            "id = ?",
+                            arrayOf(bookId),
+                        )
+                    }
+                } else {
+                    resolvedIndex = maxIdx.coerceAtLeast(0)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (inserted) {
+            notifyChanged(T_BOOKS, T_CHAPTERS)
+        }
+        return resolvedIndex.coerceAtLeast(0)
     }
 
     /**
@@ -1008,39 +1593,40 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         val existingByPosAndOrig = mutableMapOf<String, ContentBlock.Text>()
         val existingByOrig = mutableMapOf<String, ContentBlock.Text>()
         var existingTitleZh: String? = null
-        if (preserveExistingTranslations) {
-            db.rawQuery(
-                "SELECT title_zh FROM $T_CHAPTERS WHERE book_id = ? AND chapter_index = ?",
-                arrayOf(chapter.bookId, chapter.chapterIndex.toString()),
-            ).use { c ->
-                if (c.moveToFirst()) existingTitleZh = c.getString(0)
-            }
-            db.rawQuery(
-                "SELECT block_index, original, translation, translated_by, via_backup, manually_edited FROM $T_BLOCKS WHERE book_id = ? AND chapter_index = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
-                arrayOf(chapter.bookId, chapter.chapterIndex.toString()),
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val blkIdx = c.getInt(0)
-                    val orig = c.getString(1)
-                    val trans = c.getString(2)
-                    if (!trans.isNullOrBlank()) {
-                        val saved = ContentBlock.Text(
-                            index = blkIdx,
-                            original = orig,
-                            translation = trans,
-                            translatedBy = c.getString(3),
-                            viaBackup = c.getInt(4) == 1,
-                            manuallyEdited = c.getInt(5) == 1,
-                        )
-                        existingByPosAndOrig["$blkIdx::$orig"] = saved
-                        existingByOrig.putIfAbsent(orig, saved)
-                    }
-                }
-            }
-        }
 
         db.beginTransaction()
         try {
+            if (preserveExistingTranslations) {
+                db.rawQuery(
+                    "SELECT title_zh FROM $T_CHAPTERS WHERE book_id = ? AND chapter_index = ?",
+                    arrayOf(chapter.bookId, chapter.chapterIndex.toString()),
+                ).use { c ->
+                    if (c.moveToFirst()) existingTitleZh = c.getString(0)
+                }
+                db.rawQuery(
+                    "SELECT block_index, original, translation, translated_by, via_backup, manually_edited FROM $T_BLOCKS WHERE book_id = ? AND chapter_index = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
+                    arrayOf(chapter.bookId, chapter.chapterIndex.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val blkIdx = c.getInt(0)
+                        val orig = c.getString(1)
+                        val trans = c.getString(2)
+                        if (!trans.isNullOrBlank()) {
+                            val saved = ContentBlock.Text(
+                                index = blkIdx,
+                                original = orig,
+                                translation = trans,
+                                translatedBy = c.getString(3),
+                                viaBackup = c.getInt(4) == 1,
+                                manuallyEdited = c.getInt(5) == 1,
+                            )
+                            existingByPosAndOrig["$blkIdx::$orig"] = saved
+                            existingByOrig.putIfAbsent(orig, saved)
+                        }
+                    }
+                }
+            }
+
             db.insertWithOnConflict(
                 T_CHAPTERS,
                 null,
@@ -1265,12 +1851,30 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun deleteTag(name: String) {
         val db = writableDatabase
-        db.delete(T_TAGS, "name = ?", arrayOf(name))
-        val books = listBooks()
-        for (book in books) {
-            if (name in book.tags) {
-                setBookTags(book.id, book.tags.filterNot { it == name })
+        db.beginTransaction()
+        try {
+            db.delete(T_TAGS, "name = ?", arrayOf(name))
+            val toUpdate = mutableListOf<Pair<String, List<String>>>()
+            db.rawQuery("SELECT id, tags_json FROM $T_BOOKS", null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    val tags = c.getString(1).parseStringList()
+                    if (name in tags) {
+                        toUpdate.add(id to tags.filterNot { it == name })
+                    }
+                }
             }
+            for ((id, newTags) in toUpdate) {
+                db.update(
+                    T_BOOKS,
+                    ContentValues().apply { put("tags_json", newTags.distinct().toJsonArrayString()) },
+                    "id = ?",
+                    arrayOf(id),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
         notifyChanged(T_TAGS, T_BOOKS)
     }
@@ -1294,7 +1898,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             """
             SELECT g.*, b.source_url, b.title_original FROM $T_GLOSSARY g
             INNER JOIN $T_BOOKS b ON b.id = g.book_id
-            WHERE b.is_private = 0
+            WHERE b.in_shelf = 1 AND b.is_private = 0
             ORDER BY g.rowid ASC
             """.trimIndent(),
             null,
@@ -1319,23 +1923,36 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     fun upsertGlossary(entry: GlossaryEntry) {
-        val existing = findGlossaryEntry(entry.bookId, entry.original)
-        val idToUse = existing?.id ?: entry.id
-        writableDatabase.insertWithOnConflict(
-            T_GLOSSARY,
-            null,
-            ContentValues().apply {
-                put("id", idToUse)
-                put("book_id", entry.bookId)
-                put("original", entry.original)
-                put("translation", entry.translation)
-                put("category", entry.category.name)
-                if (entry.gender != null) put("gender", entry.gender.name) else putNull("gender")
-                put("note", entry.note)
-                put("auto_added", if (entry.autoAdded) 1 else 0)
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var existingId: String? = null
+            db.rawQuery(
+                "SELECT id FROM $T_GLOSSARY WHERE book_id = ? AND LOWER(original) = LOWER(?) LIMIT 1",
+                arrayOf(entry.bookId, entry.original),
+            ).use { c ->
+                if (c.moveToFirst()) existingId = c.getString(0)
+            }
+            val idToUse = existingId ?: entry.id
+            db.insertWithOnConflict(
+                T_GLOSSARY,
+                null,
+                ContentValues().apply {
+                    put("id", idToUse)
+                    put("book_id", entry.bookId)
+                    put("original", entry.original)
+                    put("translation", entry.translation)
+                    put("category", entry.category.name)
+                    if (entry.gender != null) put("gender", entry.gender.name) else putNull("gender")
+                    put("note", entry.note)
+                    put("auto_added", if (entry.autoAdded) 1 else 0)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         notifyChanged(T_GLOSSARY)
     }
 
@@ -1344,24 +1961,451 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         notifyChanged(T_GLOSSARY)
     }
 
-    fun replaceTranslationTextInBook(bookId: String, oldText: String, newText: String): Int {
-        if (oldText.isBlank() || oldText == newText) return 0
-        val db = writableDatabase
-        val targets = mutableListOf<Triple<Int, Int, String>>()
+    // ==================== 全章预读持久化缓存 ====================
+
+    fun getPreReadCache(bookId: String, chapterIndex: Int): ChapterPreReadResult? {
+        var termsJson: String? = null
+        var worldviewDelta = ""
+        readableDatabase.rawQuery(
+            "SELECT terms_json, worldview_delta FROM $T_PREREAD WHERE book_id = ? AND chapter_index = ? LIMIT 1",
+            arrayOf(bookId, chapterIndex.toString()),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            termsJson = c.getString(0)
+            worldviewDelta = c.getString(1) ?: ""
+        }
+        return runCatching {
+            val arr = JSONArray(termsJson ?: "[]")
+            val terms = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val orig = obj.optString("original", "").trim()
+                    val meaning = obj.optString("contextualMeaning", "").trim()
+                    if (orig.isEmpty() || meaning.isEmpty()) continue
+                    val cat = runCatching {
+                        GlossaryCategory.valueOf(obj.optString("category", "IDIOM").uppercase())
+                    }.getOrDefault(GlossaryCategory.IDIOM)
+                    add(
+                        PreReadTermCandidate(
+                            original = orig,
+                            contextualMeaning = meaning,
+                            literalTrap = obj.optString("literalTrap", ""),
+                            explanation = obj.optString("explanation", ""),
+                            category = cat,
+                            sampleQuote = obj.optString("sampleQuote", ""),
+                        ),
+                    )
+                }
+            }
+            ChapterPreReadResult(terms = terms, worldviewDelta = worldviewDelta)
+        }.getOrNull()
+    }
+
+    fun savePreReadCache(bookId: String, chapterIndex: Int, result: ChapterPreReadResult) {
+        val arr = JSONArray()
+        result.terms.forEach { t ->
+            arr.put(
+                JSONObject().apply {
+                    put("original", t.original)
+                    put("contextualMeaning", t.contextualMeaning)
+                    if (t.literalTrap.isNotEmpty()) put("literalTrap", t.literalTrap)
+                    if (t.explanation.isNotEmpty()) put("explanation", t.explanation)
+                    put("category", t.category.name)
+                    if (t.sampleQuote.isNotEmpty()) put("sampleQuote", t.sampleQuote)
+                },
+            )
+        }
+        writableDatabase.insertWithOnConflict(
+            T_PREREAD,
+            null,
+            ContentValues().apply {
+                put("book_id", bookId)
+                put("chapter_index", chapterIndex)
+                put("terms_json", arr.toString())
+                put("worldview_delta", result.worldviewDelta)
+                put("updated_at", System.currentTimeMillis())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun clearPreReadWorldviewDelta(bookId: String) {
+        writableDatabase.update(
+            T_PREREAD,
+            ContentValues().apply { put("worldview_delta", "") },
+            "book_id = ?",
+            arrayOf(bookId),
+        )
+    }
+
+    // ==================== 安全版全书改译名与快照撤销 ====================
+
+    private fun buildOriginalTermMatcher(term: String): (String) -> Boolean {
+        val cleanTerm = term.trim()
+        if (cleanTerm.isEmpty()) return { false }
+        val isAsciiWord = cleanTerm.all { it.code < 128 } && cleanTerm.any { it.isLetter() }
+        if (isAsciiWord) {
+            val regex = Regex(
+                """(?<![A-Za-z0-9_])${Regex.escape(cleanTerm)}(?:'s|’s|s|es|ed|ing)?(?![A-Za-z0-9_])""",
+                RegexOption.IGNORE_CASE,
+            )
+            return { text -> text.isNotEmpty() && regex.containsMatchIn(text) }
+        }
+        return { text -> text.isNotEmpty() && text.contains(cleanTerm, ignoreCase = true) }
+    }
+
+    fun matchesOriginalTerm(text: String, term: String): Boolean =
+        buildOriginalTermMatcher(term)(text)
+
+    private fun buildRenameSnippet(translation: String, oldText: String, newText: String): String {
+        val pos = translation.indexOf(oldText)
+        if (pos < 0) return ""
+        val start = (pos - 14).coerceAtLeast(0)
+        val end = (pos + oldText.length + 14).coerceAtMost(translation.length)
+        val lead = if (start > 0) "…" else ""
+        val tail = if (end < translation.length) "…" else ""
+        val beforeSeg = translation.substring(start, end).replace('\n', ' ')
+        val afterSeg = beforeSeg.replace(oldText, newText)
+        return "$lead$beforeSeg$tail → $lead$afterSeg$tail"
+    }
+
+    fun previewSafeRenameInBook(
+        bookId: String,
+        original: String,
+        oldText: String,
+        newText: String,
+    ): RenamePreview {
+        val cleanOrig = original.trim()
+        if (cleanOrig.isEmpty() || oldText.isBlank() || newText.isBlank() || oldText == newText) {
+            return RenamePreview(
+                bookId = bookId,
+                original = cleanOrig,
+                oldTranslation = oldText,
+                newTranslation = newText,
+                matchedBlockCount = 0,
+                matchedChapterTitleCount = 0,
+                worldviewMatched = false,
+                skippedNonOriginalCount = 0,
+                sampleSnippets = emptyList(),
+            )
+        }
+        val matcher = buildOriginalTermMatcher(cleanOrig)
+        val db = readableDatabase
+        var matchedBlockCount = 0
+        var skippedNonOriginalCount = 0
+        val samples = mutableListOf<String>()
+
         db.rawQuery(
-            "SELECT chapter_index, block_index, translation FROM $T_BLOCKS WHERE book_id = ? AND block_type = 'TEXT' AND translation LIKE ?",
-            arrayOf(bookId, "%$oldText%"),
+            "SELECT original, translation FROM $T_BLOCKS WHERE book_id = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
+            arrayOf(bookId),
         ).use { c ->
             while (c.moveToNext()) {
-                val trans = c.getString(2) ?: continue
-                if (trans.contains(oldText)) {
-                    targets.add(Triple(c.getInt(0), c.getInt(1), trans.replace(oldText, newText)))
+                val trans = c.getString(1) ?: continue
+                if (!trans.contains(oldText)) continue
+                val orig = c.getString(0) ?: ""
+                if (matcher(orig)) {
+                    matchedBlockCount++
+                    if (samples.size < 3) {
+                        val snippet = buildRenameSnippet(trans, oldText, newText)
+                        if (snippet.isNotEmpty()) samples.add(snippet)
+                    }
+                } else {
+                    skippedNonOriginalCount++
                 }
             }
         }
-        if (targets.isEmpty()) return 0
+
+        var matchedChapterTitleCount = 0
+        db.rawQuery(
+            "SELECT title_original, title_zh FROM $T_CHAPTERS WHERE book_id = ? AND title_zh IS NOT NULL",
+            arrayOf(bookId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val titleZh = c.getString(1) ?: continue
+                if (!titleZh.contains(oldText)) continue
+                val titleOrig = c.getString(0) ?: ""
+                if (matcher(titleOrig)) {
+                    matchedChapterTitleCount++
+                }
+            }
+        }
+
+        var worldviewMatched = false
+        db.rawQuery(
+            "SELECT worldview_note FROM $T_BOOKS WHERE id = ? LIMIT 1",
+            arrayOf(bookId),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                worldviewMatched = c.getString(0)?.contains(oldText) == true
+            }
+        }
+
+        return RenamePreview(
+            bookId = bookId,
+            original = cleanOrig,
+            oldTranslation = oldText,
+            newTranslation = newText,
+            matchedBlockCount = matchedBlockCount,
+            matchedChapterTitleCount = matchedChapterTitleCount,
+            worldviewMatched = worldviewMatched,
+            skippedNonOriginalCount = skippedNonOriginalCount,
+            sampleSnippets = samples,
+        )
+    }
+
+    fun applySafeRenameInBook(
+        bookId: String,
+        original: String,
+        oldText: String,
+        newText: String,
+    ): RenameApplyResult {
+        val cleanOrig = original.trim()
+        if (cleanOrig.isEmpty() || oldText.isBlank() || newText.isBlank() || oldText == newText) {
+            return RenameApplyResult(
+                undoId = null,
+                replacedBlocks = 0,
+                replacedTitles = 0,
+                worldviewUpdated = false,
+                skippedNonOriginalCount = 0,
+            )
+        }
+        val matcher = buildOriginalTermMatcher(cleanOrig)
+        val db = writableDatabase
+        val blockUndos = mutableListOf<BlockUndoEntry>()
+        val titleUndos = mutableListOf<ChapterTitleUndoEntry>()
+        val webCacheUndos = mutableListOf<WebCacheUndoEntry>()
+        var oldWorldview: String? = null
+        var worldviewUpdated = false
+        var skippedNonOriginalCount = 0
+
         db.beginTransaction()
         try {
+            // 1. 扫描并替换正文安全段落
+            val blockUpdates = mutableListOf<Triple<Int, Int, String>>()
+            db.rawQuery(
+                "SELECT chapter_index, block_index, original, translation FROM $T_BLOCKS WHERE book_id = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
+                arrayOf(bookId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val trans = c.getString(3) ?: continue
+                    if (!trans.contains(oldText)) continue
+                    val orig = c.getString(2) ?: ""
+                    if (matcher(orig)) {
+                        val chIdx = c.getInt(0)
+                        val blkIdx = c.getInt(1)
+                        blockUndos.add(BlockUndoEntry(chIdx, blkIdx, trans))
+                        blockUpdates.add(Triple(chIdx, blkIdx, trans.replace(oldText, newText)))
+                    } else {
+                        skippedNonOriginalCount++
+                    }
+                }
+            }
+            for ((chIdx, blkIdx, updated) in blockUpdates) {
+                db.update(
+                    T_BLOCKS,
+                    ContentValues().apply { put("translation", updated) },
+                    "book_id = ? AND chapter_index = ? AND block_index = ?",
+                    arrayOf(bookId, chIdx.toString(), blkIdx.toString()),
+                )
+            }
+
+            // 2. 扫描并替换章节中文标题
+            val titleUpdates = mutableListOf<Pair<Int, String>>()
+            val chapterUrls = mutableSetOf<String>()
+            db.rawQuery(
+                "SELECT chapter_index, title_original, title_zh, url FROM $T_CHAPTERS WHERE book_id = ?",
+                arrayOf(bookId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val rawUrl = c.getString(3)?.takeIf { it.isNotBlank() }
+                    if (rawUrl != null) {
+                        chapterUrls.add(rawUrl)
+                        val cleaned = SiteRules.cleanUrl(rawUrl)
+                        if (cleaned.isNotBlank()) chapterUrls.add(cleaned)
+                    }
+                    val titleZh = c.getString(2) ?: continue
+                    if (!titleZh.contains(oldText)) continue
+                    val titleOrig = c.getString(1) ?: ""
+                    if (matcher(titleOrig)) {
+                        val chIdx = c.getInt(0)
+                        titleUndos.add(ChapterTitleUndoEntry(chIdx, titleZh))
+                        titleUpdates.add(chIdx to titleZh.replace(oldText, newText))
+                    }
+                }
+            }
+            for ((chIdx, updatedTitle) in titleUpdates) {
+                db.update(
+                    T_CHAPTERS,
+                    ContentValues().apply { put("title_zh", updatedTitle) },
+                    "book_id = ? AND chapter_index = ?",
+                    arrayOf(bookId, chIdx.toString()),
+                )
+            }
+
+            // 3. 扫描并替换本书世界观设定集
+            db.rawQuery(
+                "SELECT worldview_note FROM $T_BOOKS WHERE id = ? LIMIT 1",
+                arrayOf(bookId),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val wv = c.getString(0)
+                    if (!wv.isNullOrEmpty() && wv.contains(oldText)) {
+                        oldWorldview = wv
+                        worldviewUpdated = true
+                        db.update(
+                            T_BOOKS,
+                            ContentValues().apply { put("worldview_note", wv.replace(oldText, newText)) },
+                            "id = ?",
+                            arrayOf(bookId),
+                        )
+                    }
+                }
+            }
+
+            // 4. 同步替换该书所属网页直译缓存（核对原文命中）
+            if (chapterUrls.isNotEmpty()) {
+                val webUpdates = mutableListOf<Triple<String, String, String>>()
+                for (chunk in chapterUrls.chunked(400)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    db.rawQuery(
+                        "SELECT url_key, orig_hash, original, translation FROM $T_WEB_CACHE WHERE url_key IN ($placeholders)",
+                        chunk.toTypedArray(),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val trans = c.getString(3) ?: continue
+                            if (!trans.contains(oldText)) continue
+                            val orig = c.getString(2) ?: ""
+                            if (matcher(orig)) {
+                                val urlKey = c.getString(0)
+                                val origHash = c.getString(1)
+                                webCacheUndos.add(WebCacheUndoEntry(urlKey, origHash, trans))
+                                webUpdates.add(Triple(urlKey, origHash, trans.replace(oldText, newText)))
+                            }
+                        }
+                    }
+                }
+                for ((urlKey, origHash, updated) in webUpdates) {
+                    db.update(
+                        T_WEB_CACHE,
+                        ContentValues().apply { put("translation", updated) },
+                        "url_key = ? AND orig_hash = ?",
+                        arrayOf(urlKey, origHash),
+                    )
+                }
+            }
+
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        val hasAnyChange = blockUndos.isNotEmpty() || titleUndos.isNotEmpty() || worldviewUpdated || webCacheUndos.isNotEmpty()
+        val undoId = if (hasAnyChange) {
+            val id = UUID.randomUUID().toString()
+            val snapshot = RenameUndoSnapshot(
+                undoId = id,
+                bookId = bookId,
+                blocks = blockUndos,
+                chapterTitles = titleUndos,
+                oldWorldview = oldWorldview,
+                worldviewChanged = worldviewUpdated,
+                webCacheEntries = webCacheUndos,
+            )
+            synchronized(renameUndoLock) {
+                renameUndoSnapshots[id] = snapshot
+                renameUndoOrder.addLast(id)
+                while (renameUndoOrder.size > 10) {
+                    val oldest = renameUndoOrder.removeFirst()
+                    renameUndoSnapshots.remove(oldest)
+                }
+            }
+            notifyChanged(T_BLOCKS, T_CHAPTERS, T_BOOKS, T_WEB_CACHE)
+            id
+        } else {
+            null
+        }
+
+        return RenameApplyResult(
+            undoId = undoId,
+            replacedBlocks = blockUndos.size,
+            replacedTitles = titleUndos.size,
+            worldviewUpdated = worldviewUpdated,
+            skippedNonOriginalCount = skippedNonOriginalCount,
+        )
+    }
+
+    fun undoSafeRename(undoId: String): Int {
+        if (undoId.isBlank()) return 0
+        val snapshot = synchronized(renameUndoLock) {
+            renameUndoOrder.remove(undoId)
+            renameUndoSnapshots.remove(undoId)
+        } ?: return 0
+
+        val db = writableDatabase
+        var restored = 0
+        db.beginTransaction()
+        try {
+            for (b in snapshot.blocks) {
+                restored += db.update(
+                    T_BLOCKS,
+                    ContentValues().apply { put("translation", b.oldTranslation) },
+                    "book_id = ? AND chapter_index = ? AND block_index = ?",
+                    arrayOf(snapshot.bookId, b.chapterIndex.toString(), b.blockIndex.toString()),
+                )
+            }
+            for (t in snapshot.chapterTitles) {
+                restored += db.update(
+                    T_CHAPTERS,
+                    ContentValues().apply { put("title_zh", t.oldTitleZh) },
+                    "book_id = ? AND chapter_index = ?",
+                    arrayOf(snapshot.bookId, t.chapterIndex.toString()),
+                )
+            }
+            if (snapshot.worldviewChanged) {
+                restored += db.update(
+                    T_BOOKS,
+                    ContentValues().apply {
+                        if (snapshot.oldWorldview != null) put("worldview_note", snapshot.oldWorldview) else putNull("worldview_note")
+                    },
+                    "id = ?",
+                    arrayOf(snapshot.bookId),
+                )
+            }
+            for (w in snapshot.webCacheEntries) {
+                restored += db.update(
+                    T_WEB_CACHE,
+                    ContentValues().apply { put("translation", w.oldTranslation) },
+                    "url_key = ? AND orig_hash = ?",
+                    arrayOf(w.urlKey, w.origHash),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_BLOCKS, T_CHAPTERS, T_BOOKS, T_WEB_CACHE)
+        return restored
+    }
+
+    fun replaceTranslationTextInBook(bookId: String, oldText: String, newText: String): Int {
+        if (oldText.isBlank() || oldText == newText) return 0
+        val db = writableDatabase
+        var updatedBlocks = 0
+        var updatedWebCache = 0
+        db.beginTransaction()
+        try {
+            val targets = mutableListOf<Triple<Int, Int, String>>()
+            db.rawQuery(
+                "SELECT chapter_index, block_index, translation FROM $T_BLOCKS WHERE book_id = ? AND block_type = 'TEXT' AND translation IS NOT NULL",
+                arrayOf(bookId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val trans = c.getString(2) ?: continue
+                    if (trans.contains(oldText)) {
+                        targets.add(Triple(c.getInt(0), c.getInt(1), trans.replace(oldText, newText)))
+                    }
+                }
+            }
             for ((chIdx, blkIdx, updated) in targets) {
                 db.update(
                     T_BLOCKS,
@@ -1370,63 +2414,184 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     arrayOf(bookId, chIdx.toString(), blkIdx.toString()),
                 )
             }
-            // 同步替换该书所属网页直译缓存表中的旧译名，保持直译与精读一致
-            db.execSQL(
-                """
-                UPDATE $T_WEB_CACHE
-                SET translation = REPLACE(translation, ?, ?)
-                WHERE url_key IN (SELECT url FROM $T_CHAPTERS WHERE book_id = ?)
-                  AND translation LIKE ?
-                """.trimIndent(),
-                arrayOf(oldText, newText, bookId, "%$oldText%"),
-            )
+            updatedBlocks = targets.size
+
+            // 同步替换该书所属网页直译缓存表中的旧译名（避免未转义 LIKE 漏洞）
+            val chapterUrls = mutableSetOf<String>()
+            db.rawQuery("SELECT url FROM $T_CHAPTERS WHERE book_id = ?", arrayOf(bookId)).use { c ->
+                while (c.moveToNext()) {
+                    val rawUrl = c.getString(0)?.takeIf { it.isNotBlank() } ?: continue
+                    chapterUrls.add(rawUrl)
+                    val cleaned = SiteRules.cleanUrl(rawUrl)
+                    if (cleaned.isNotBlank()) chapterUrls.add(cleaned)
+                }
+            }
+            if (chapterUrls.isNotEmpty()) {
+                val webTargets = mutableListOf<Triple<String, String, String>>()
+                for (chunk in chapterUrls.chunked(400)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    db.rawQuery(
+                        "SELECT url_key, orig_hash, translation FROM $T_WEB_CACHE WHERE url_key IN ($placeholders)",
+                        chunk.toTypedArray(),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val trans = c.getString(2) ?: continue
+                            if (trans.contains(oldText)) {
+                                webTargets.add(Triple(c.getString(0), c.getString(1), trans.replace(oldText, newText)))
+                            }
+                        }
+                    }
+                }
+                for ((urlKey, origHash, updated) in webTargets) {
+                    db.update(
+                        T_WEB_CACHE,
+                        ContentValues().apply { put("translation", updated) },
+                        "url_key = ? AND orig_hash = ?",
+                        arrayOf(urlKey, origHash),
+                    )
+                }
+                updatedWebCache = webTargets.size
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        notifyChanged(T_BLOCKS)
-        return targets.size
+        if (updatedBlocks > 0 || updatedWebCache > 0) {
+            notifyChanged(T_BLOCKS, T_WEB_CACHE)
+        }
+        return updatedBlocks
     }
 
     // ==================== 站点 AI 修复补丁 ====================
 
     fun getSitePatch(hostname: String): SitePatchRecord? {
+        val key = hostname.lowercase()
         readableDatabase.rawQuery(
-            "SELECT hostname, rule_json, reason, updated_at FROM $T_PATCHES WHERE LOWER(hostname) = LOWER(?) LIMIT 1",
-            arrayOf(hostname),
+            "SELECT hostname, rule_json, reason, updated_at, prev_rule_json FROM $T_PATCHES WHERE hostname = ? LIMIT 1",
+            arrayOf(key),
         ).use { c ->
             if (!c.moveToFirst()) return null
-            return SitePatchRecord(c.getString(0), c.getString(1), c.getString(2), c.getLong(3))
+            return SitePatchRecord(
+                hostname = c.getString(0),
+                ruleJson = c.getString(1),
+                reason = c.getString(2),
+                updatedAt = c.getLong(3),
+                prevRuleJson = c.getString(4),
+            )
         }
     }
 
     fun listSitePatches(): List<SitePatchRecord> {
         val out = mutableListOf<SitePatchRecord>()
-        readableDatabase.rawQuery("SELECT hostname, rule_json, reason, updated_at FROM $T_PATCHES", null).use { c ->
+        readableDatabase.rawQuery(
+            "SELECT hostname, rule_json, reason, updated_at, prev_rule_json FROM $T_PATCHES",
+            null,
+        ).use { c ->
             while (c.moveToNext()) {
-                out.add(SitePatchRecord(c.getString(0), c.getString(1), c.getString(2), c.getLong(3)))
+                out.add(
+                    SitePatchRecord(
+                        hostname = c.getString(0),
+                        ruleJson = c.getString(1),
+                        reason = c.getString(2),
+                        updatedAt = c.getLong(3),
+                        prevRuleJson = c.getString(4),
+                    ),
+                )
             }
         }
         return out
     }
 
     fun upsertSitePatch(patch: SitePatchRecord) {
-        writableDatabase.insertWithOnConflict(
-            T_PATCHES,
-            null,
-            ContentValues().apply {
-                put("hostname", patch.hostname.lowercase())
-                put("rule_json", patch.ruleJson)
-                put("reason", patch.reason)
-                put("updated_at", patch.updatedAt)
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
+        val key = patch.hostname.lowercase()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var existingRuleJson: String? = null
+            var existingPrevRuleJson: String? = null
+            db.rawQuery(
+                "SELECT rule_json, prev_rule_json FROM $T_PATCHES WHERE hostname = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    existingRuleJson = c.getString(0)
+                    existingPrevRuleJson = c.getString(1)
+                }
+            }
+            val resolvedPrev = when {
+                patch.prevRuleJson != null -> patch.prevRuleJson
+                !existingRuleJson.isNullOrBlank() && existingRuleJson != patch.ruleJson -> existingRuleJson
+                else -> existingPrevRuleJson
+            }
+            db.insertWithOnConflict(
+                T_PATCHES,
+                null,
+                ContentValues().apply {
+                    put("hostname", key)
+                    put("rule_json", patch.ruleJson)
+                    put("reason", patch.reason)
+                    put("updated_at", patch.updatedAt)
+                    if (resolvedPrev != null) put("prev_rule_json", resolvedPrev) else putNull("prev_rule_json")
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         notifyChanged(T_PATCHES)
     }
 
+    fun rollbackSitePatch(hostname: String): SitePatchRecord? {
+        val key = hostname.lowercase()
+        val db = writableDatabase
+        var restored: SitePatchRecord? = null
+        db.beginTransaction()
+        try {
+            var prevRuleJson: String? = null
+            db.rawQuery(
+                "SELECT prev_rule_json FROM $T_PATCHES WHERE hostname = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    prevRuleJson = c.getString(0)
+                }
+            }
+            val targetRule = prevRuleJson?.takeIf { it.isNotBlank() }
+            if (targetRule != null) {
+                val now = System.currentTimeMillis()
+                val reason = "已回滚上一版规则"
+                db.update(
+                    T_PATCHES,
+                    ContentValues().apply {
+                        put("rule_json", targetRule)
+                        putNull("prev_rule_json")
+                        put("reason", reason)
+                        put("updated_at", now)
+                    },
+                    "hostname = ?",
+                    arrayOf(key),
+                )
+                restored = SitePatchRecord(
+                    hostname = key,
+                    ruleJson = targetRule,
+                    reason = reason,
+                    updatedAt = now,
+                    prevRuleJson = null,
+                )
+            } else {
+                db.delete(T_PATCHES, "hostname = ?", arrayOf(key))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_PATCHES)
+        return restored
+    }
+
     fun deleteSitePatch(hostname: String) {
-        writableDatabase.delete(T_PATCHES, "LOWER(hostname) = LOWER(?)", arrayOf(hostname))
+        writableDatabase.delete(T_PATCHES, "hostname = ?", arrayOf(hostname.lowercase()))
         notifyChanged(T_PATCHES)
     }
 
@@ -1435,6 +2600,34 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     private fun hashText(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.trim().toByteArray(Charsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun maybePruneWebCache(db: SQLiteDatabase, addedCount: Int) {
+        if (addedCount <= 0) return
+        var shouldPrune = false
+        while (true) {
+            val prev = webCacheWriteCounter.get()
+            val next = prev + addedCount
+            if (next >= 50) {
+                if (webCacheWriteCounter.compareAndSet(prev, next % 50)) {
+                    shouldPrune = true
+                    break
+                }
+            } else {
+                if (webCacheWriteCounter.compareAndSet(prev, next)) {
+                    break
+                }
+            }
+        }
+        if (!shouldPrune) return
+        // 控制直译缓存上限，避免长期浏览无限膨胀
+        db.rawQuery("SELECT COUNT(*) FROM $T_WEB_CACHE", null).use { c ->
+            if (c.moveToFirst() && c.getInt(0) > 25_000) {
+                db.execSQL(
+                    "DELETE FROM $T_WEB_CACHE WHERE rowid IN (SELECT rowid FROM $T_WEB_CACHE ORDER BY updated_at ASC LIMIT 2000)",
+                )
+            }
+        }
     }
 
     fun getWebInlineTranslations(urlKey: String): Map<String, Triple<String, String?, Boolean>> {
@@ -1479,15 +2672,47 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
-        // 控制直译缓存上限，避免长期浏览无限膨胀
-        db.rawQuery("SELECT COUNT(*) FROM $T_WEB_CACHE", null).use { c ->
-            if (c.moveToFirst() && c.getInt(0) > 25_000) {
-                db.execSQL(
-                    "DELETE FROM $T_WEB_CACHE WHERE rowid IN (SELECT rowid FROM $T_WEB_CACHE ORDER BY updated_at ASC LIMIT 2000)",
-                )
-            }
-        }
+        maybePruneWebCache(db, 1)
         notifyChanged(T_WEB_CACHE)
+    }
+
+    fun saveWebInlineTranslationsBatch(urlKey: String, items: List<WebInlineCacheItem>) {
+        if (items.isEmpty()) return
+        val db = writableDatabase
+        var savedCount = 0
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            for (item in items) {
+                val cleanOrig = item.original.trim()
+                val cleanTrans = item.translation.trim()
+                if (cleanOrig.isEmpty() || cleanTrans.isEmpty()) continue
+                db.insertWithOnConflict(
+                    T_WEB_CACHE,
+                    null,
+                    ContentValues().apply {
+                        put("url_key", urlKey)
+                        put("orig_hash", hashText(cleanOrig))
+                        put("original", cleanOrig)
+                        put("translation", cleanTrans)
+                        if (item.modelName != null) put("model_name", item.modelName) else putNull("model_name")
+                        put("via_backup", if (item.viaBackup) 1 else 0)
+                        put("updated_at", now)
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                savedCount++
+            }
+            if (savedCount > 0) {
+                maybePruneWebCache(db, savedCount)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (savedCount > 0) {
+            notifyChanged(T_WEB_CACHE)
+        }
     }
 
     fun readCacheStats(): CacheStats {
@@ -1621,6 +2846,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 put("total_chapters", record.job.totalChapters)
                 put("done_chapters", record.job.doneChapters)
                 put("failed_chapters", record.job.failedChapters)
+                put("next_pos", record.nextPos)
                 if (record.job.currentChapterTitle != null) put("current_chapter_title", record.job.currentChapterTitle) else putNull("current_chapter_title")
                 put("status", record.job.status.name)
                 put("started_at", record.job.startedAt)
@@ -1636,12 +2862,14 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         failedChapters: Int,
         currentTitle: String?,
         status: BatchStatus,
+        nextPos: Int? = null,
     ) {
         writableDatabase.update(
             T_BATCH,
             ContentValues().apply {
                 put("done_chapters", doneChapters)
                 put("failed_chapters", failedChapters)
+                if (nextPos != null) put("next_pos", nextPos)
                 if (currentTitle != null) put("current_chapter_title", currentTitle) else putNull("current_chapter_title")
                 put("status", status.name)
             },
@@ -1651,12 +2879,61 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         notifyChanged(T_BATCH)
     }
 
+    fun updateBatchJobProgressIfRunning(
+        jobId: String,
+        doneChapters: Int,
+        failedChapters: Int,
+        nextPos: Int,
+        currentTitle: String?,
+        status: BatchStatus,
+    ): Boolean {
+        val cv = ContentValues().apply {
+            put("done_chapters", doneChapters)
+            put("failed_chapters", failedChapters)
+            put("next_pos", nextPos)
+            if (currentTitle != null) put("current_chapter_title", currentTitle) else putNull("current_chapter_title")
+            put("status", status.name)
+        }
+        val rows = writableDatabase.update(
+            T_BATCH,
+            cv,
+            "id = ? AND status = ?",
+            arrayOf(jobId, BatchStatus.RUNNING.name),
+        )
+        if (rows > 0) {
+            notifyChanged(T_BATCH)
+            return true
+        }
+        return false
+    }
+
     fun deleteBatchJob(jobId: String) {
         writableDatabase.delete(T_BATCH, "id = ?", arrayOf(jobId))
         notifyChanged(T_BATCH)
     }
 
     // ==================== 字数与费用账单 ====================
+
+    private fun getOrInitUsageSinceMillis(db: SQLiteDatabase, now: Long = System.currentTimeMillis()): Long {
+        db.rawQuery(
+            "SELECT meta_val FROM $T_META WHERE meta_key = ? LIMIT 1",
+            arrayOf(META_USAGE_SINCE_MS),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                c.getString(0)?.toLongOrNull()?.takeIf { it > 0L }?.let { return it }
+            }
+        }
+        db.insertWithOnConflict(
+            T_META,
+            null,
+            ContentValues().apply {
+                put("meta_key", META_USAGE_SINCE_MS)
+                put("meta_val", now.toString())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        return now
+    }
 
     fun recordUsage(
         bookId: String,
@@ -1666,14 +2943,25 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         outputTokens: Long,
         costCny: Double,
     ) {
-        val bookTitle = if (bookId == WEB_INLINE_USAGE_ID) {
-            "逛书网页直译"
-        } else {
-            getBook(bookId)?.displayTitle ?: "未命名书籍"
-        }
         val db = writableDatabase
         db.beginTransaction()
         try {
+            getOrInitUsageSinceMillis(db)
+            val bookTitle = if (bookId == WEB_INLINE_USAGE_ID) {
+                "逛书网页直译"
+            } else {
+                var title: String? = null
+                db.rawQuery(
+                    "SELECT * FROM $T_BOOKS WHERE id = ? LIMIT 1",
+                    arrayOf(bookId),
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        val book = c.readBook()
+                        title = if (book.isPrivate) PRIVATE_BOOK_USAGE_TITLE else book.displayTitle
+                    }
+                }
+                title ?: "未命名书籍"
+            }
             var oldSrc = 0L
             var oldDst = 0L
             var oldIn = 0L
@@ -1719,22 +3007,52 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         var outTok = 0L
         var cost = 0.0
         val perBook = mutableListOf<BookUsage>()
-        readableDatabase.rawQuery(
-            "SELECT book_id, book_title, source_chars, translated_chars, input_tokens, output_tokens, cost_cny FROM $T_USAGE ORDER BY translated_chars DESC",
+        var persistedSinceMs: Long? = null
+        val rdb = readableDatabase
+        rdb.rawQuery(
+            "SELECT meta_val FROM $T_META WHERE meta_key = ? LIMIT 1",
+            arrayOf(META_USAGE_SINCE_MS),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                persistedSinceMs = c.getString(0)?.toLongOrNull()?.takeIf { it > 0L }
+            }
+        }
+        rdb.rawQuery(
+            """
+            SELECT u.book_id, u.book_title, u.source_chars, u.translated_chars, u.input_tokens, u.output_tokens, u.cost_cny, COALESCE(b.is_private, 0)
+            FROM $T_USAGE u
+            LEFT JOIN $T_BOOKS b ON b.id = u.book_id
+            ORDER BY u.translated_chars DESC
+            """.trimIndent(),
             null,
         ).use { c ->
             while (c.moveToNext()) {
+                val bId = c.getString(0)
+                val rawTitle = c.getString(1)
                 val bSrc = c.getLong(2)
                 val bDst = c.getLong(3)
                 val bIn = c.getLong(4)
                 val bOut = c.getLong(5)
                 val bCost = c.getDouble(6)
+                val isPrivate = c.getInt(7) == 1
+                val displayTitle = if (isPrivate) PRIVATE_BOOK_USAGE_TITLE else rawTitle
                 src += bSrc
                 dst += bDst
                 inTok += bIn
                 outTok += bOut
                 cost += bCost
-                perBook.add(BookUsage(c.getString(0), c.getString(1), bDst, bCost))
+                perBook.add(BookUsage(bId, displayTitle, bDst, bCost))
+            }
+        }
+        val sinceMillis = persistedSinceMs ?: run {
+            val wdb = writableDatabase
+            wdb.beginTransaction()
+            try {
+                val initialized = getOrInitUsageSinceMillis(wdb)
+                wdb.setTransactionSuccessful()
+                initialized
+            } finally {
+                wdb.endTransaction()
             }
         }
         return UsageStats(
@@ -1744,12 +3062,29 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             outputTokens = outTok,
             estimatedCostCny = cost,
             perBook = perBook,
-            sinceMillis = System.currentTimeMillis(),
+            sinceMillis = sinceMillis,
         )
     }
 
     fun resetUsageStats() {
-        writableDatabase.delete(T_USAGE, null, null)
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            db.delete(T_USAGE, null, null)
+            db.insertWithOnConflict(
+                T_META,
+                null,
+                ContentValues().apply {
+                    put("meta_key", META_USAGE_SINCE_MS)
+                    put("meta_val", now.toString())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         notifyChanged(T_USAGE)
     }
 
@@ -1803,10 +3138,13 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             status = runCatching { BatchStatus.valueOf(getString(getColumnIndexOrThrow("status"))) }.getOrDefault(BatchStatus.QUEUED),
             startedAt = getLong(getColumnIndexOrThrow("started_at")),
         )
+        val nextPosIdx = getColumnIndex("next_pos")
+        val nextPos = if (nextPosIdx >= 0) getInt(nextPosIdx) else (job.doneChapters + job.failedChapters)
         return BatchJobRecord(
             job = job,
             chapterIndices = getString(getColumnIndexOrThrow("indices_json")).parseIntList(),
             skipTranslated = getInt(getColumnIndexOrThrow("skip_translated")) == 1,
+            nextPos = nextPos,
         )
     }
 }

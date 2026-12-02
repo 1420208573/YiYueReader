@@ -2,6 +2,7 @@ package com.yiyue.reader.backend.extractor
 
 import android.content.Context
 import android.net.Uri
+import com.yiyue.reader.backend.db.WebInlineCacheItem
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.db.optNullableString
 import com.yiyue.reader.backend.translator.RealTranslationEngine
@@ -14,20 +15,32 @@ import com.yiyue.reader.domain.model.PageAnalysis
 import com.yiyue.reader.domain.model.ReaderTarget
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 
 /**
  * 真实内置浏览器桥接：
- * 1. 屏蔽常见国外小说站横幅广告与跳转弹窗；
- * 2. 注入夜间柔光护眼 CSS；
- * 3. 向 WebView 按需注入 assets/js/yiyue_bridge.js，复用站点规则与启发式提取正文；
- * 4. 【精读】/【收书架】落库；【直译】调用真实 AI 引擎并将中文直接插回原网页。
+ * 1. O(1) 域名后缀拦截常见国外小说站横幅广告、弹窗与追踪域名；
+ * 2. 注入夜间柔光护眼 CSS（保护直译译文条并防止吸顶导航/弹窗透底）；
+ * 3. 向 WebView 按需注入 assets/js/yiyue_bridge.js 并下发单一内置规则源；
+ * 4. 【精读】秒开 + 同章多页拼接；【直译 2.0】视口优先、120ms 批量 rAF 写回、批量落库与无限滚动增量补译；
+ * 5. AI 站点自愈规则沙盒试跑对比门禁与一键版本回滚。
  */
 class RealWebPageBridge(
     private val context: Context,
@@ -36,68 +49,145 @@ class RealWebPageBridge(
     private val translator: RealTranslationEngine,
 ) : WebPageBridge {
 
-    private val bridgeScript: String by lazy {
-        context.assets.open("js/yiyue_bridge.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+    private data class PendingDomUpdate(
+        val idx: Int,
+        val text: String,
+        val isPreview: Boolean,
+        val viaBackup: Boolean,
+    )
+
+    private val inlineSessionSeq = AtomicLong(1L)
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var cachedBridgeScript: String? = null
+
+    private suspend fun loadBridgeScript(): String {
+        cachedBridgeScript?.let { return it }
+        return withContext(Dispatchers.IO) {
+            cachedBridgeScript ?: context.assets
+                .open("js/yiyue_bridge.js")
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+                .also { cachedBridgeScript = it }
+        }
     }
 
-    private val adHosts = listOf(
+    private val adDomainSet: HashSet<String> = hashSetOf(
         "doubleclick.net",
         "googlesyndication.com",
         "googleadservices.com",
-        "adservice.google.",
-        "exoclick.com",
-        "juicyads.com",
-        "popads.net",
-        "popcash.net",
+        "adservice.google.com",
+        "pagead2.googlesyndication.com",
         "adnxs.com",
-        "taboola.com",
-        "outbrain.com",
-        "mgid.com",
-        "propellerads.com",
-        "trafficjunky.com",
-        "amazon-adsystem.com",
         "pubmatic.com",
         "rubiconproject.com",
         "criteo.com",
+        "criteo.net",
+        "taboola.com",
+        "outbrain.com",
+        "mgid.com",
+        "popads.net",
+        "popcash.net",
+        "propellerads.com",
+        "exoclick.com",
+        "exosrv.com",
+        "juicyads.com",
+        "trafficjunky.com",
+        "trafficjunky.net",
+        "trafficstars.com",
+        "adsterra.com",
+        "highperformanceformat.com",
+        "hilltopads.net",
+        "monetag.com",
+        "clickadu.com",
+        "revcontent.com",
+        "amazon-adsystem.com",
+        "adsafeprotected.com",
+        "moatads.com",
+        "quantserve.com",
+        "scorecardresearch.com",
+        "hotjar.com",
         "openx.net",
+        "casalemedia.com",
+        "bidswitch.net",
+        "sharethrough.com",
+        "indexww.com",
+        "lijit.com",
+        "yieldmo.com",
+        "mediavine.com",
+        "adthrive.com",
+        "ezoic.net",
+        "freestar.com",
+        "nitropay.com",
+        "snigelweb.com",
+        "adrecover.com",
+        "pushwoosh.com",
+        "onesignal.com",
+        "2mdn.net",
+        "adsrvr.org",
+        "smartadserver.com",
+        "teads.tv",
+        "spotxchange.com",
     )
 
     override fun shouldBlockRequest(url: String): Boolean {
-        val lower = url.lowercase()
-        return adHosts.any { lower.contains(it) }
+        val host = runCatching { Uri.parse(url).host?.lowercase()?.trimEnd('.') }.getOrNull()
+            ?: return false
+        if (host.isEmpty()) return false
+        var cur = host
+        while (true) {
+            if (cur in adDomainSet) return true
+            if (cur.startsWith("adservice.google.")) return true
+            val dot = cur.indexOf('.')
+            if (dot < 0 || dot == cur.length - 1) return false
+            cur = cur.substring(dot + 1)
+        }
     }
 
     override fun nightModeCss(): String = """
         html, body { background: #14161a !important; color: #cfd5df !important; }
         a { color: #7aa7ff !important; }
-        div, section, article, main, header, footer, nav, li, p, span, pre {
+        div:not(.yiyue-inline-trans), section, article, main, footer, li, p, span, pre {
             background-color: transparent !important;
             color: inherit !important;
             border-color: rgba(255,255,255,0.12) !important;
         }
+        nav, header, [role="navigation"], [role="dialog"], [class*="modal"], [class*="dropdown"] {
+            background-color: #1b1e24 !important;
+            color: #cfd5df !important;
+            border-color: rgba(255,255,255,0.14) !important;
+        }
+        .yiyue-inline-trans {
+            color: #dce2ec !important;
+        }
         img, video { filter: brightness(0.84) !important; }
     """.trimIndent()
 
-    private suspend fun ensureInjected(url: String, js: JsEvaluator) {
-        val ready = unquoteJs(js.evaluate("typeof window.__YiYue === 'object' && window.__YiYue.__version === '1.3'"))
+    private suspend fun ensureInjected(url: String, js: JsEvaluator): Boolean {
+        val ready = unquoteJs(js.evaluate("typeof window.__YiYue === 'object' && window.__YiYue.__version === '1.4'"))
         if (ready != "true") {
-            js.evaluate(bridgeScript)
+            js.evaluate(loadBridgeScript())
+            js.evaluate("window.__YiYue && window.__YiYue.setBuiltinRules(${JSONObject.quote(SiteRules.builtinRulesJson())});")
         }
         val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
-        val patch = if (host.isNotEmpty()) db.getSitePatch(host) else null
+        val patch = if (host.isNotEmpty()) {
+            withContext(Dispatchers.IO) { db.getSitePatch(host) }
+        } else {
+            null
+        }
         if (patch != null) {
             js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${JSONObject.quote(patch.ruleJson)});")
         } else {
             js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(null);")
         }
+        return patch != null
     }
 
     override suspend fun analyzePage(url: String, js: JsEvaluator): PageAnalysis {
         if (!url.startsWith("http")) return PageAnalysis(isNovelChapter = false)
         return runCatching {
-            ensureInjected(url, js)
-            val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
-            val hasPatch = host.isNotEmpty() && db.getSitePatch(host) != null
+            val hasPatch = ensureInjected(url, js)
             val raw = unquoteJs(js.evaluate("window.__YiYue.analyze()"))
             val obj = JSONObject(raw)
             PageAnalysis(
@@ -126,21 +216,29 @@ class RealWebPageBridge(
     private suspend fun saveLivePageToLibrary(url: String, js: JsEvaluator, addToShelf: Boolean): Pair<Book, Int> {
         ensureInjected(url, js)
         val raw = unquoteJs(js.evaluate("window.__YiYue.extract()"))
-        val payload = parseJsExtraction(raw, url)
+        val rawPayload = parseJsExtraction(raw, url)
         return withContext(Dispatchers.IO) {
+            val payload = if (rawPayload.intraNextUrl != null) {
+                runCatching { extractor.stitchIntraPages(url, rawPayload) }.getOrDefault(rawPayload)
+            } else {
+                rawPayload
+            }
             val result = extractor.discoverAndSaveBook(url, payload, inShelf = addToShelf)
             val book = result.first
-            if (book.totalChapters <= 3) {
-                runCatching { extractor.refreshBookChapters(book.id, url) }
-            }
-            if (book.titleZh.isNullOrBlank()) {
-                runCatching { translator.translateBookTitleIfNeeded(book.id) }
-            }
-            val latestBook = db.getBook(book.id) ?: book
             val cleanUrl = SiteRules.cleanUrl(url)
             val updatedIdx = db.listChapters(book.id).indexOfFirst { SiteRules.cleanUrl(it.url) == cleanUrl }
                 .takeIf { it >= 0 } ?: result.second
-            latestBook to updatedIdx
+
+            // 后台静默补全章节目录与中文书名，避免阻塞点击「精读」秒开阅读器
+            backgroundScope.launch {
+                if (book.totalChapters <= 3) {
+                    runCatching { extractor.refreshBookChapters(book.id, url) }
+                }
+                if (book.titleZh.isNullOrBlank()) {
+                    runCatching { translator.translateBookTitleIfNeeded(book.id) }
+                }
+            }
+            book to updatedIdx
         }
     }
 
@@ -148,21 +246,61 @@ class RealWebPageBridge(
         if (!url.startsWith("http")) throw IllegalArgumentException("请先打开具体的网页再使用 AI 修复")
         ensureInjected(url, js)
         val analysis = analyzePage(url, js)
+        var fetchedDoc: Document? = null
         val hintsJson = if (analysis.isAgeGate) {
             withContext(Dispatchers.IO) {
                 val html = extractor.fetchHtml(url)
-                val doc = org.jsoup.Jsoup.parse(html, url)
+                val doc = Jsoup.parse(html, url)
+                fetchedDoc = doc
                 val rule = SiteRules.match(url, db)
                 extractor.collectDomHintsFromDoc(doc, url, rule)
             }
         } else {
             unquoteJs(js.evaluate("window.__YiYue.collectDomHints()"))
         }
-        val patch = extractor.repairSiteWithAi(url, hintsJson)
+
+        val patch = extractor.proposeSitePatchWithAi(url, hintsJson)
+
+        // 落库前沙盒试跑对比门禁，拦截无效或退化规则
+        val oldParagraphs: Int
+        val oldEffChars: Double
+        val newParagraphs: Int
+        val newEffChars: Double
+
+        if (analysis.isAgeGate && fetchedDoc != null) {
+            val doc = fetchedDoc!!
+            val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+            val (oldScore, newScore) = withContext(Dispatchers.IO) {
+                val curPatchJson = if (host.isNotEmpty()) db.getSitePatch(host)?.ruleJson else null
+                extractor.scoreRuleOnDocument(doc, url, curPatchJson) to
+                    extractor.scoreRuleOnDocument(doc, url, patch.ruleJson)
+            }
+            oldParagraphs = oldScore.first
+            oldEffChars = oldScore.second
+            newParagraphs = newScore.first
+            newEffChars = newScore.second
+        } else {
+            val sandboxRaw = unquoteJs(
+                js.evaluate("window.__YiYue ? window.__YiYue.sandboxTestRule(${JSONObject.quote(patch.ruleJson)}) : '{}'"),
+            )
+            val sb = runCatching { JSONObject(sandboxRaw) }.getOrNull() ?: JSONObject()
+            oldParagraphs = sb.optInt("oldParagraphs", 0)
+            oldEffChars = sb.optDouble("oldEffChars", 0.0)
+            newParagraphs = sb.optInt("newParagraphs", 0)
+            newEffChars = sb.optDouble("newEffChars", 0.0)
+        }
+
+        if (newParagraphs <= 0 || (oldParagraphs >= 3 && newParagraphs < oldParagraphs && newEffChars < oldEffChars * 0.75)) {
+            throw IllegalStateException(
+                "AI 新规则试跑效果不如原规则（旧 ${oldParagraphs} 段 → 新 ${newParagraphs} 段），已拦截未覆盖，原规则完好无损",
+            )
+        }
+
+        withContext(Dispatchers.IO) { db.upsertSitePatch(patch) }
         js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${JSONObject.quote(patch.ruleJson)});")
         val updated = analyzePage(url, js)
         return if (updated.paragraphCount > 0) {
-            "AI 优化已生效（${patch.reason}）：识别到 ${updated.paragraphCount} 段正文"
+            "AI 优化已通过沙盒验证并生效（${patch.reason}）：识别到 ${updated.paragraphCount} 段正文"
         } else {
             "已保存站点规则（${patch.reason}）：可点「精读」或刷新网页查看效果"
         }
@@ -170,18 +308,40 @@ class RealWebPageBridge(
 
     override suspend fun resetSiteRule(url: String, js: JsEvaluator): String {
         val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
-        if (host.isNotEmpty()) {
-            withContext(Dispatchers.IO) { db.deleteSitePatch(host) }
+        if (host.isEmpty()) {
+            runCatching { js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(null);") }
+            return "已恢复默认提取规则"
         }
-        runCatching { js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(null);") }
-        return "已恢复 $host 的默认提取规则"
+        val rolledBack = withContext(Dispatchers.IO) { db.rollbackSitePatch(host) }
+        return if (rolledBack != null) {
+            runCatching {
+                js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${JSONObject.quote(rolledBack.ruleJson)});")
+            }
+            "已回滚 $host 至上一版可用规则"
+        } else {
+            runCatching { js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(null);") }
+            "已恢复 $host 的默认提取规则"
+        }
     }
 
     override fun startInlineTranslation(url: String, js: JsEvaluator): Flow<TranslationEvent> = channelFlow {
         try {
+            val sessionId = inlineSessionSeq.incrementAndGet()
             ensureInjected(url, js)
-            val raw = unquoteJs(js.evaluate("window.__YiYue.prepareInline()"))
-            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+            val raw = unquoteJs(js.evaluate("window.__YiYue.prepareInline($sessionId)")).trim()
+            var firstVisibleIndex = 0
+            val arr: JSONArray = when {
+                raw.startsWith("{") -> {
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    firstVisibleIndex = obj?.optInt("firstVisibleIndex", 0) ?: 0
+                    obj?.optJSONArray("items") ?: JSONArray()
+                }
+                raw.startsWith("[") -> {
+                    runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+
             if (arr.length() == 0) {
                 val isGate = analyzePage(url, js).isAgeGate
                 send(
@@ -204,6 +364,7 @@ class RealWebPageBridge(
 
             val cleanUrl = SiteRules.cleanUrl(url)
             val existingMatch = withContext(Dispatchers.IO) { db.findBookByChapterUrl(cleanUrl) }
+            val bookId = existingMatch?.first?.id
             val cachedMap = withContext(Dispatchers.IO) {
                 val webMap = db.getWebInlineTranslations(cleanUrl).toMutableMap()
                 existingMatch?.let { (book, chIdx) ->
@@ -218,60 +379,251 @@ class RealWebPageBridge(
                 webMap
             }
 
-            // 先把已缓存的译文秒渲染回原网页，避免重复扣费
+            // 单次批量写回已缓存译文，秒级渲染且零重复扣费
+            val cachedBatch = JSONArray()
             val uncachedItems = mutableListOf<Pair<Int, String>>()
             for ((idx, txt) in allItems) {
                 val hit = cachedMap[txt]
                 if (hit != null) {
-                    js.evaluate(
-                        "window.__YiYue && window.__YiYue.setInline($idx, ${JSONObject.quote(hit.first)}, false, ${hit.third});",
+                    cachedBatch.put(
+                        JSONObject()
+                            .put("idx", idx)
+                            .put("text", hit.first)
+                            .put("isPreview", false)
+                            .put("viaBackup", hit.third),
                     )
                 } else {
                     uncachedItems.add(idx to txt)
                 }
             }
+            if (cachedBatch.length() > 0) {
+                js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${JSONObject.quote(cachedBatch.toString())});")
+            }
+
             if (uncachedItems.isEmpty()) {
                 send(TranslationEvent.Progress(allItems.size, allItems.size))
                 send(TranslationEvent.Finished)
-                return@channelFlow
+            } else {
+                val cachedCount = allItems.size - uncachedItems.size
+                val failed = streamInlineBatchToPage(
+                    sessionId = sessionId,
+                    cleanUrl = cleanUrl,
+                    bookId = bookId,
+                    items = uncachedItems,
+                    startIndex = firstVisibleIndex,
+                    js = js,
+                    onProgress = { done -> send(TranslationEvent.Progress(cachedCount + done, allItems.size)) },
+                    onFailed = { ev -> send(ev) },
+                    onParagraphDone = { ev -> send(ev) },
+                )
+                if (failed) return@channelFlow
+                send(TranslationEvent.Finished)
             }
 
-            val textByIdx = uncachedItems.toMap()
-            val cachedCount = allItems.size - uncachedItems.size
-            translator.translateInlineParagraphs(
-                items = uncachedItems,
-                bookId = existingMatch?.first?.id,
-            ).collect { ev ->
-                when (ev) {
-                    is TranslationEvent.Preview -> {
+            // 初始段落全部翻完且已发出 Finished 结束顶部进度条后，轻量监测无限滚动动态追加的新段落
+            var polls = 0
+            while (isActive && polls < 40) {
+                delay(2_500L)
+                polls++
+                val scanRaw = runCatching {
+                    unquoteJs(
                         js.evaluate(
-                            "window.__YiYue && window.__YiYue.setInline(${ev.paragraphIndex}, ${JSONObject.quote(ev.text)}, true, false);",
-                        )
+                            "window.__YiYue && window.__YiYue._inlineSessionId === $sessionId ? window.__YiYue.scanNewInlineItems($sessionId) : '__STOP__'",
+                        ),
+                    )
+                }.getOrDefault("__STOP__")
+                if (scanRaw == "__STOP__") break
+                val newArr = runCatching { JSONArray(scanRaw) }.getOrNull() ?: continue
+                if (newArr.length() == 0) continue
+
+                val newItems = buildList {
+                    for (i in 0 until newArr.length()) {
+                        val obj = newArr.optJSONObject(i) ?: continue
+                        val idx = obj.optInt("index", -1)
+                        val txt = obj.optString("text", "").trim()
+                        if (idx >= 0 && txt.isNotEmpty()) add(idx to txt)
                     }
-                    is TranslationEvent.ParagraphDone -> {
-                        js.evaluate(
-                            "window.__YiYue && window.__YiYue.setInline(${ev.paragraphIndex}, ${JSONObject.quote(ev.text)}, false, ${ev.viaBackup});",
-                        )
-                        val orig = textByIdx[ev.paragraphIndex]
-                        if (!orig.isNullOrBlank()) {
-                            withContext(Dispatchers.IO) {
-                                db.saveWebInlineTranslation(cleanUrl, orig, ev.text, ev.modelName, ev.viaBackup)
-                            }
-                        }
-                    }
-                    is TranslationEvent.Progress -> {
-                        trySend(TranslationEvent.Progress(cachedCount + ev.done, allItems.size))
-                        return@collect
-                    }
-                    else -> Unit
                 }
-                trySend(ev)
+                if (newItems.isEmpty()) continue
+
+                val latestCache = withContext(Dispatchers.IO) { db.getWebInlineTranslations(cleanUrl) }
+                val hitBatch = JSONArray()
+                val toTranslate = mutableListOf<Pair<Int, String>>()
+                for ((idx, txt) in newItems) {
+                    val hit = latestCache[txt]
+                    if (hit != null) {
+                        hitBatch.put(
+                            JSONObject()
+                                .put("idx", idx)
+                                .put("text", hit.first)
+                                .put("isPreview", false)
+                                .put("viaBackup", hit.third),
+                        )
+                    } else {
+                        toTranslate.add(idx to txt)
+                    }
+                }
+                if (hitBatch.length() > 0) {
+                    js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${JSONObject.quote(hitBatch.toString())});")
+                }
+                if (toTranslate.isNotEmpty()) {
+                    streamInlineBatchToPage(
+                        sessionId = sessionId,
+                        cleanUrl = cleanUrl,
+                        bookId = bookId,
+                        items = toTranslate,
+                        startIndex = toTranslate.first().first,
+                        js = js,
+                        onProgress = null,
+                        onFailed = null,
+                        onParagraphDone = null,
+                    )
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
             trySend(TranslationEvent.Failed(e.message ?: "原网页直译异常，请刷新页面后重试"))
         }
+    }
+
+    /**
+     * 聚合一批待翻段落：120ms 定时批量 rAF 写回 WebView + 6 段/600ms 批量事务写库。
+     * 返回 true 表示翻译流发生致命失败。
+     */
+    private suspend fun streamInlineBatchToPage(
+        sessionId: Long,
+        cleanUrl: String,
+        bookId: String?,
+        items: List<Pair<Int, String>>,
+        startIndex: Int,
+        js: JsEvaluator,
+        onProgress: (suspend (Int) -> Unit)?,
+        onFailed: (suspend (TranslationEvent.Failed) -> Unit)?,
+        onParagraphDone: (suspend (TranslationEvent.ParagraphDone) -> Unit)?,
+    ): Boolean = coroutineScope {
+        val textByIdx = items.toMap()
+        val domLock = Any()
+        val pendingDom = LinkedHashMap<Int, PendingDomUpdate>()
+        val dbLock = Any()
+        val pendingDb = mutableListOf<WebInlineCacheItem>()
+
+        suspend fun flushDom() {
+            val snapshot = synchronized(domLock) {
+                if (pendingDom.isEmpty()) return@synchronized emptyList<PendingDomUpdate>()
+                val list = pendingDom.values.toList()
+                pendingDom.clear()
+                list
+            }
+            if (snapshot.isEmpty()) return
+            val batchArr = JSONArray()
+            for (u in snapshot) {
+                batchArr.put(
+                    JSONObject()
+                        .put("idx", u.idx)
+                        .put("text", u.text)
+                        .put("isPreview", u.isPreview)
+                        .put("viaBackup", u.viaBackup),
+                )
+            }
+            js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${JSONObject.quote(batchArr.toString())});")
+        }
+
+        suspend fun flushDb() {
+            val snapshot = synchronized(dbLock) {
+                if (pendingDb.isEmpty()) return@synchronized emptyList<WebInlineCacheItem>()
+                val list = pendingDb.toList()
+                pendingDb.clear()
+                list
+            }
+            if (snapshot.isEmpty()) return
+            withContext(Dispatchers.IO) {
+                db.saveWebInlineTranslationsBatch(cleanUrl, snapshot)
+            }
+        }
+
+        var tickCount = 0
+        val flusherJob = launch {
+            while (isActive) {
+                delay(120L)
+                runCatching { flushDom() }
+                tickCount++
+                if (tickCount >= 5) { // 5 * 120ms = 600ms
+                    tickCount = 0
+                    runCatching { flushDb() }
+                }
+            }
+        }
+
+        var failed = false
+        try {
+            translator.translateInlineParagraphs(
+                items = items,
+                bookId = bookId,
+                startIndex = startIndex,
+            ).collect { ev ->
+                when (ev) {
+                    is TranslationEvent.Preview -> {
+                        synchronized(domLock) {
+                            val existing = pendingDom[ev.paragraphIndex]
+                            if (existing == null || existing.isPreview) {
+                                pendingDom[ev.paragraphIndex] = PendingDomUpdate(
+                                    idx = ev.paragraphIndex,
+                                    text = ev.text,
+                                    isPreview = true,
+                                    viaBackup = false,
+                                )
+                            }
+                        }
+                    }
+                    is TranslationEvent.ParagraphDone -> {
+                        synchronized(domLock) {
+                            pendingDom[ev.paragraphIndex] = PendingDomUpdate(
+                                idx = ev.paragraphIndex,
+                                text = ev.text,
+                                isPreview = false,
+                                viaBackup = ev.viaBackup,
+                            )
+                        }
+                        val orig = textByIdx[ev.paragraphIndex]
+                        if (!orig.isNullOrBlank()) {
+                            val shouldFlushDb = synchronized(dbLock) {
+                                pendingDb.add(
+                                    WebInlineCacheItem(
+                                        original = orig,
+                                        translation = ev.text,
+                                        modelName = ev.modelName,
+                                        viaBackup = ev.viaBackup,
+                                    ),
+                                )
+                                pendingDb.size >= 6
+                            }
+                            if (shouldFlushDb) {
+                                flushDb()
+                            }
+                        }
+                        onParagraphDone?.invoke(ev)
+                    }
+                    is TranslationEvent.Progress -> {
+                        onProgress?.invoke(ev.done)
+                    }
+                    is TranslationEvent.Failed -> {
+                        failed = true
+                        onFailed?.invoke(ev)
+                    }
+                    else -> Unit
+                }
+            }
+        } finally {
+            flusherJob.cancelAndJoin()
+            if (isActive) {
+                runCatching { flushDom() }
+            }
+            withContext(NonCancellable) {
+                runCatching { flushDb() }
+            }
+        }
+        failed
     }
 
     override suspend fun stopInlineTranslation(js: JsEvaluator) {
@@ -332,7 +684,7 @@ class RealWebPageBridge(
             choices = choices,
             prevUrl = obj.optNullableString("prevUrl"),
             nextUrl = obj.optNullableString("nextUrl"),
-            intraNextUrl = null,
+            intraNextUrl = obj.optNullableString("intraNextUrl"),
             chapterList = chapterList,
         )
     }

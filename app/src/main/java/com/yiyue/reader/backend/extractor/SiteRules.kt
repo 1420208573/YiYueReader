@@ -1,9 +1,11 @@
 package com.yiyue.reader.backend.extractor
 
+import android.content.Context
 import android.net.Uri
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.db.optNullableString
 import com.yiyue.reader.domain.model.BookLanguage
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class SiteRule(
@@ -33,7 +35,10 @@ data class SiteRule(
  */
 object SiteRules {
 
-    val builtinRules: List<SiteRule> = listOf(
+    @Volatile
+    var runtimeWebViewUa: String? = null
+
+    private val fallbackRules: List<SiteRule> = listOf(
         SiteRule(
             id = "mcstories",
             hostRegex = Regex("""(^|\.)mcstories\.com$""", RegexOption.IGNORE_CASE),
@@ -158,6 +163,97 @@ object SiteRules {
         ),
     )
 
+    @Volatile
+    var builtinRules: List<SiteRule> = fallbackRules
+
+    @Volatile
+    private var cachedRulesJson: String? = null
+
+    fun init(context: Context) {
+        runCatching {
+            val rawJson = context.applicationContext.assets
+                .open("rules/builtin_sites.json")
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            val parsed = parseRulesJson(rawJson)
+            if (parsed.isNotEmpty()) {
+                builtinRules = parsed
+                cachedRulesJson = rawJson
+            }
+        }
+    }
+
+    fun builtinRulesJson(): String {
+        cachedRulesJson?.let { return it }
+        return serializeRulesToJson(builtinRules)
+    }
+
+    private fun parseRulesJson(rawJson: String): List<SiteRule> {
+        val arr = JSONArray(rawJson)
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optNullableString("id") ?: continue
+                val hostPattern = obj.optNullableString("hostPattern") ?: continue
+                val hostRegex = runCatching { Regex(hostPattern, RegexOption.IGNORE_CASE) }.getOrNull() ?: continue
+                val lang = obj.optNullableString("defaultLanguage")
+                    ?.let { runCatching { BookLanguage.valueOf(it) }.getOrNull() }
+                    ?: BookLanguage.ENGLISH
+                add(
+                    SiteRule(
+                        id = id,
+                        hostRegex = hostRegex,
+                        bookTitleSelector = obj.optNullableString("bookTitleSelector"),
+                        titleSelector = obj.optNullableString("titleSelector"),
+                        authorSelector = obj.optNullableString("authorSelector"),
+                        contentSelector = obj.optNullableString("contentSelector"),
+                        nextPageSelector = obj.optNullableString("nextPageSelector"),
+                        nextChapterSelector = obj.optNullableString("nextChapterSelector"),
+                        prevChapterSelector = obj.optNullableString("prevChapterSelector"),
+                        choiceSelector = obj.optNullableString("choiceSelector"),
+                        bodyParagraphs = obj.optBoolean("bodyParagraphs", false),
+                        metaFilter = obj.optBoolean("metaFilter", false),
+                        strictVisibility = obj.optBoolean("strictVisibility", false),
+                        multiPageChapter = obj.optBoolean("multiPageChapter", false),
+                        unwrapPre = obj.optBoolean("unwrapPre", false),
+                        metaContent = obj.optBoolean("metaContent", false),
+                        guessNextChapter = obj.optBoolean("guessNextChapter", false),
+                        defaultLanguage = lang,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun serializeRulesToJson(rules: List<SiteRule>): String {
+        val arr = JSONArray()
+        for (rule in rules) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", rule.id)
+                    put("hostPattern", rule.hostRegex.pattern)
+                    put("bookTitleSelector", rule.bookTitleSelector ?: JSONObject.NULL)
+                    put("titleSelector", rule.titleSelector ?: JSONObject.NULL)
+                    put("authorSelector", rule.authorSelector ?: JSONObject.NULL)
+                    put("contentSelector", rule.contentSelector ?: JSONObject.NULL)
+                    put("nextPageSelector", rule.nextPageSelector ?: JSONObject.NULL)
+                    put("nextChapterSelector", rule.nextChapterSelector ?: JSONObject.NULL)
+                    put("prevChapterSelector", rule.prevChapterSelector ?: JSONObject.NULL)
+                    put("choiceSelector", rule.choiceSelector ?: JSONObject.NULL)
+                    put("bodyParagraphs", rule.bodyParagraphs)
+                    put("metaFilter", rule.metaFilter)
+                    put("strictVisibility", rule.strictVisibility)
+                    put("multiPageChapter", rule.multiPageChapter)
+                    put("unwrapPre", rule.unwrapPre)
+                    put("metaContent", rule.metaContent)
+                    put("guessNextChapter", rule.guessNextChapter)
+                    put("defaultLanguage", rule.defaultLanguage.name)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
     val contentSelectorHints = listOf(
         "article", "[role=\"article\"]", "main", "[role=\"main\"]",
         "#chapter-content", ".chapter-content", ".chapter-inner", "#chp_raw",
@@ -169,7 +265,7 @@ object SiteRules {
 
     val sceneBreakRegex = Regex("""^(?:[*＊✦✧★☆◆◇•·~～=\-_—─]{2,}|(?:\s*[*＊✦✧◆◇•·~～\-]\s*){3,}|#{3,})$""")
     val noiseRegex = Regex(
-        """\b(?:ad|ads|advert|advertisement|sponsor|sponsored|banner|promo|related|recommend|comments?|disqus|respond|reply|share|social|follow|subscribe|newsletter|sidebar|widget|footer|copyright|breadcrumb|pagination|pager|nav-links|post-navigation|cookie|consent|popup|modal|login-prompt|donate|patreon|author-bio)\b""",
+        """\b(?:ad|ads|advert|advertisement|sponsor|sponsored|banner|promo|related|recommend|comments?|disqus|respond|reply|share|social|follow|subscribe|newsletter|sidebar|widget|footer|copyright|breadcrumb|pagination|pager|nav-links|post-navigation|cookie|consent|popup|modal|login-prompt|donate|patreon|author-bio|age-verification|age-gate|adult-gate|nsfw-gate|gdpr|paywall)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val nonChapterPathRegex = Regex(
@@ -220,7 +316,7 @@ object SiteRules {
                 else -> rawEncodedPath
             }
             val builder = uri.buildUpon().encodedPath(normPath).fragment(null).clearQuery()
-            for (name in uri.queryParameterNames) {
+            for (name in uri.queryParameterNames.sorted()) {
                 if (!Regex("""^(?:utm_\w+|aa_ht|fbclid|gclid|igshid|spm|from|ref|source|_t|confirm_adult|view_adult)$""", RegexOption.IGNORE_CASE).matches(name)) {
                     uri.getQueryParameters(name).forEach { builder.appendQueryParameter(name, it) }
                 }
@@ -274,7 +370,7 @@ object SiteRules {
             return origin + it.groupValues[1]
         }
         Regex("""^/(?:read|series)/(\d+)""", RegexOption.IGNORE_CASE).find(path)?.let {
-            return "$origin/sh/${it.groupValues[1]}"
+            return "$origin/series/${it.groupValues[1]}"
         }
         Regex("""^(/works/\d+)(?:/episodes/\d+)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
             return origin + it.groupValues[1]
@@ -388,5 +484,77 @@ object SiteRules {
             }
         }
         return false
+    }
+
+    private val plainHiraganaRubyRegex = Regex("""^[\u3040-\u309Fー・\s]+$""")
+    private val nonStandardCssPseudoRegex = Regex(
+        """:(?:contains\w*|matches\w*)\b|:(?:gt|lt|eq)\s*\(""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val overbroadContentSelectors = setOf(
+        "body", "html", "div", "*", "section", "main", "p",
+        "article > div", "body > div", "html > body",
+    )
+    private val pureGenericTagChainRegex = Regex(
+        """^(?:div|span|p|body|html)(?:\s*[>+~]?\s*(?:div|span|p|body|html))*$""",
+    )
+
+    fun effectiveTextLength(text: String): Double {
+        var score = 0.0
+        for (ch in text) {
+            val code = ch.code
+            score += when {
+                code in 0x3040..0x30FF ||
+                    code in 0x3400..0x9FFF ||
+                    code in 0xAC00..0xD7AF ||
+                    code in 0xF900..0xFAFF -> 2.5
+                ch.isWhitespace() -> 0.5
+                else -> 1.0
+            }
+        }
+        return score
+    }
+
+    fun isRubyGloss(base: String, rt: String): Boolean {
+        val cleanBase = normalizeParagraph(base)
+        val cleanRt = normalizeParagraph(rt)
+        if (cleanBase.isEmpty() || cleanRt.isEmpty() || cleanRt == cleanBase) return false
+        if (plainHiraganaRubyRegex.matches(cleanRt)) return false
+        return cleanRt.any { ch ->
+            val code = ch.code
+            code in 0x30A1..0x30FA ||
+                code in 0xFF66..0xFF9F ||
+                ch in 'A'..'Z' ||
+                ch in 'a'..'z' ||
+                code in 0xFF21..0xFF3A ||
+                code in 0xFF41..0xFF5A ||
+                code in 0x3400..0x9FFF ||
+                code in 0xF900..0xFAFF
+        }
+    }
+
+    fun isStandardBrowserCssSelector(selector: String): Boolean {
+        val clean = selector.trim()
+        if (clean.isEmpty() || clean.length > 400) return false
+        if (clean.any { it == ';' || it == '{' || it == '}' }) return false
+        if (nonStandardCssPseudoRegex.containsMatchIn(clean)) return false
+        val parts = clean.split(',').map { it.trim() }
+        if (parts.isEmpty() || parts.any { it.isEmpty() }) return false
+        return true
+    }
+
+    fun isOverbroadContentSelector(selector: String): Boolean {
+        val parts = selector.split(',')
+            .map { part ->
+                part.trim()
+                    .lowercase()
+                    .replace(Regex("""\s*>\s*"""), " > ")
+                    .replace(Regex("""\s+"""), " ")
+            }
+            .filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return true
+        return parts.all { part ->
+            part in overbroadContentSelectors || pureGenericTagChainRegex.matches(part)
+        }
     }
 }

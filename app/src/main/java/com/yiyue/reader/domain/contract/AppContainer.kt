@@ -9,6 +9,7 @@ import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.exporter.RealExportService
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.RealWebPageBridge
+import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.glossary.RealGlossaryRepository
 import com.yiyue.reader.backend.settings.RealSettingsRepository
 import com.yiyue.reader.backend.translator.LlmHttpClient
@@ -54,6 +55,7 @@ object AppContainer {
         synchronized(this) {
             if (initialized) return
             val appCtx = context.applicationContext
+            SiteRules.init(appCtx)
             val db = YiYueDatabase(appCtx)
             dbInstance = db
             val vault = KeystoreVault(appCtx)

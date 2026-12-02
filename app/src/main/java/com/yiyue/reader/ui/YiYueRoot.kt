@@ -19,13 +19,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -39,7 +38,6 @@ import com.yiyue.reader.domain.model.BatchStatus
 import com.yiyue.reader.ui.bookdetail.BookDetailScreen
 import com.yiyue.reader.ui.bookshelf.BookshelfScreen
 import com.yiyue.reader.ui.browser.BrowserScreen
-import com.yiyue.reader.ui.browser.BrowserSessionState
 import com.yiyue.reader.ui.glossary.GlossaryScreen
 import com.yiyue.reader.ui.privacy.PrivacyShieldContainer
 import com.yiyue.reader.ui.reader.LocalVolumeKeyDispatcher
@@ -68,14 +66,9 @@ fun YiYueRoot(
     onConsumeSharedUrl: () -> Unit,
     volumeKeyDispatcher: VolumeKeyDispatcher,
 ) {
+    val rootVm: RootViewModel = viewModel()
+    val browserSession = rootVm.browserSession
     val settings by AppContainer.settings.settings.collectAsState(initial = AppSettings())
-    val jobs by AppContainer.batch.observeJobs().collectAsState(initial = emptyList())
-    val activeJobCount = jobs.count { it.status == BatchStatus.RUNNING || it.status == BatchStatus.QUEUED }
-    val browserSession = remember { BrowserSessionState() }
-
-    DisposableEffect(Unit) {
-        onDispose { browserSession.destroyAll() }
-    }
 
     YiYueTheme(readingPrefs = settings.reading) {
         val palette = LocalYiYuePalette.current
@@ -158,15 +151,7 @@ fun YiYueRoot(
                                             restoreState = true
                                         }
                                     },
-                                    icon = {
-                                        if (activeJobCount > 0) {
-                                            BadgedBox(badge = { Badge { Text("$activeJobCount") } }) {
-                                                Icon(Icons.Rounded.Tune, "任务与设置")
-                                            }
-                                        } else {
-                                            Icon(Icons.Rounded.Tune, "任务与设置")
-                                        }
-                                    },
+                                    icon = { SettingsNavIcon() },
                                     label = { Text("任务与设置") },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = palette.accent,
@@ -215,7 +200,7 @@ fun YiYueRoot(
                                     navArgument("chapterIndex") { type = NavType.IntType },
                                 ),
                             ) { entry ->
-                                val bookId = Uri.decode(entry.arguments?.getString("bookId").orEmpty())
+                                val bookId = entry.arguments?.getString("bookId").orEmpty()
                                 val chapterIndex = entry.arguments?.getInt("chapterIndex") ?: 0
                                 ReaderScreen(
                                     bookId = bookId,
@@ -242,7 +227,7 @@ fun YiYueRoot(
                                 route = Routes.DETAIL,
                                 arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
                             ) { entry ->
-                                val bookId = Uri.decode(entry.arguments?.getString("bookId").orEmpty())
+                                val bookId = entry.arguments?.getString("bookId").orEmpty()
                                 BookDetailScreen(
                                     bookId = bookId,
                                     onBack = { navController.popBackStack() },
@@ -267,7 +252,7 @@ fun YiYueRoot(
                                 route = Routes.GLOSSARY,
                                 arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
                             ) { entry ->
-                                val bookId = Uri.decode(entry.arguments?.getString("bookId").orEmpty())
+                                val bookId = entry.arguments?.getString("bookId").orEmpty()
                                 GlossaryScreen(
                                     bookId = bookId,
                                     onBack = { navController.popBackStack() },
@@ -278,5 +263,18 @@ fun YiYueRoot(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsNavIcon() {
+    val jobs by AppContainer.batch.observeJobs().collectAsState(initial = emptyList())
+    val activeJobCount = jobs.count { it.status == BatchStatus.RUNNING || it.status == BatchStatus.QUEUED }
+    if (activeJobCount > 0) {
+        BadgedBox(badge = { Badge { Text("$activeJobCount") } }) {
+            Icon(Icons.Rounded.Tune, "任务与设置")
+        }
+    } else {
+        Icon(Icons.Rounded.Tune, "任务与设置")
     }
 }

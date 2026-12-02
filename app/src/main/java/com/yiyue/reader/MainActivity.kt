@@ -16,6 +16,7 @@ class MainActivity : FragmentActivity() {
 
     private var sharedUrl by mutableStateOf<String?>(null)
     private val volumeKeyDispatcher = VolumeKeyDispatcher()
+    private var volumeKeyConsumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,28 +39,44 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            val handled = when (event.keyCode) {
-                KeyEvent.KEYCODE_VOLUME_UP -> volumeKeyDispatcher.handler?.invoke(-1) == true
-                KeyEvent.KEYCODE_VOLUME_DOWN -> volumeKeyDispatcher.handler?.invoke(1) == true
-                else -> false
+        val isVolumeKey = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        if (isVolumeKey) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val handled = when (event.keyCode) {
+                    KeyEvent.KEYCODE_VOLUME_UP -> volumeKeyDispatcher.handler?.invoke(-1) == true
+                    KeyEvent.KEYCODE_VOLUME_DOWN -> volumeKeyDispatcher.handler?.invoke(1) == true
+                    else -> false
+                }
+                if (handled) {
+                    volumeKeyConsumed = true
+                    return true
+                }
+            } else if (event.action == KeyEvent.ACTION_UP && volumeKeyConsumed) {
+                volumeKeyConsumed = false
+                return true
             }
-            if (handled) return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun isHttpOrHttpsUrl(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
     }
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
         val extracted = when (intent.action) {
-            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_VIEW -> intent.dataString?.trim()
             Intent.ACTION_SEND -> {
                 val raw = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-                Regex("""https?://\S+""").find(raw)?.value
+                Regex("""https?://\S+""", RegexOption.IGNORE_CASE).find(raw)?.value?.trim()
             }
             else -> null
         }
-        if (!extracted.isNullOrBlank()) {
+        if (isHttpOrHttpsUrl(extracted)) {
             sharedUrl = extracted
         }
     }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 兼容局域网本地大模型（如 Ollama http://192.168.x.x:11434）及历史 HTTP 小说源，同时声明仅信任系统证书锚点 -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

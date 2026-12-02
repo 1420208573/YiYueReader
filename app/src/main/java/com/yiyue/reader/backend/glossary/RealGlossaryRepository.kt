@@ -14,11 +14,16 @@ import com.yiyue.reader.domain.model.GlossaryCandidate
 import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PreReadTermCandidate
+import com.yiyue.reader.domain.model.RenameApplyResult
+import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TextKind
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -31,7 +36,14 @@ class RealGlossaryRepository(
     private val extractorProvider: () -> NovelExtractorService,
 ) : GlossaryRepository {
 
+    companion object {
+        /** 世界观设定集硬上限（AI 建议控制在 400~620 字，保存/合并/系统提示词注入统一使用此红线） */
+        const val MAX_WORLDVIEW_CHARS = 800
+        private const val MAX_PREREAD_MEM_CACHE_SIZE = 64
+    }
+
     private val preReadCache = ConcurrentHashMap<String, ChapterPreReadResult>()
+    private val inFlightPreReads = ConcurrentHashMap<String, CompletableDeferred<ChapterPreReadResult>>()
 
     override fun observeEntries(bookId: String): Flow<List<GlossaryEntry>> =
         db.observe(YiYueDatabase.T_GLOSSARY) { it.listGlossary(bookId) }
@@ -247,11 +259,6 @@ class RealGlossaryRepository(
         chapterIndex: Int,
         forceRefresh: Boolean,
     ): ChapterPreReadResult = withContext(Dispatchers.IO) {
-        val prefs = settingsRepo.settings.value.translation
-        if (!prefs.primary.hasKey && !(prefs.backupEnabled && prefs.backup.hasKey)) {
-            throw IllegalStateException("请先在「任务与设置」填写主力接口 API Key")
-        }
-
         val book = db.getBook(bookId)
         val currentWorldview = book?.worldviewNote?.trim().orEmpty()
         val cacheKey = "$bookId:$chapterIndex"
@@ -260,65 +267,143 @@ class RealGlossaryRepository(
 
         if (!forceRefresh) {
             preReadCache[cacheKey]?.let { cached ->
-                val filteredTerms = cached.terms.filter { it.original.lowercase() !in existingOriginals }
-                val delta = if (currentWorldview.isNotEmpty() && cached.worldviewDelta.length > 260) {
-                    // 若缓存时本书尚无世界观（生成了初始长摘要），而现在本书已有世界观，则不再重复弹出整段初始世界观
-                    ""
-                } else {
-                    cached.worldviewDelta
-                }
-                return@withContext ChapterPreReadResult(terms = filteredTerms, worldviewDelta = delta)
+                return@withContext filterPreReadForCurrentState(cached, existingOriginals, currentWorldview)
+            }
+            db.getPreReadCache(bookId, chapterIndex)?.let { persisted ->
+                putPreReadMemCache(cacheKey, persisted)
+                return@withContext filterPreReadForCurrentState(persisted, existingOriginals, currentWorldview)
             }
         }
 
-        val meta = db.getChapterFetchMeta(bookId, chapterIndex)
-        if (meta != null && !meta.fetched && meta.url.startsWith("http")) {
-            runCatching { extractorProvider().fetchAndSaveChapter(bookId, chapterIndex, meta.url) }
+        val prefs = settingsRepo.settings.value.translation
+        if (!prefs.primary.hasKey && !(prefs.backupEnabled && prefs.backup.hasKey)) {
+            throw IllegalStateException("请先在「任务与设置」填写主力接口 API Key")
         }
-        val ch = db.loadChapterContent(bookId, chapterIndex)
-            ?: throw IllegalStateException("未读取到当前章节内容")
 
-        val paras = ch.blocks
-            .filterIsInstance<ContentBlock.Text>()
-            .filter { it.kind != TextKind.DIVIDER && it.original.isNotBlank() }
-            .map { it.original }
-        if (paras.isEmpty()) return@withContext ChapterPreReadResult()
-
-        val fullText = paras.joinToString("\n\n")
-        val chapterSample = if (fullText.length <= 15000) {
-            fullText
+        val ownedDeferred: CompletableDeferred<ChapterPreReadResult> = if (!forceRefresh) {
+            val candidate = CompletableDeferred<ChapterPreReadResult>()
+            val existing = inFlightPreReads.putIfAbsent(cacheKey, candidate)
+            if (existing != null) {
+                val shared = try {
+                    existing.await()
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                if (shared != null) {
+                    return@withContext filterPreReadForCurrentState(shared, existingOriginals, currentWorldview)
+                }
+                val retry = CompletableDeferred<ChapterPreReadResult>()
+                val race = inFlightPreReads.putIfAbsent(cacheKey, retry)
+                if (race != null) {
+                    val sharedRetry = race.await()
+                    return@withContext filterPreReadForCurrentState(sharedRetry, existingOriginals, currentWorldview)
+                }
+                retry
+            } else {
+                candidate
+            }
         } else {
-            val head = fullText.take(7500)
-            val midStart = (fullText.length / 2 - 2000).coerceAtLeast(head.length)
-            val mid = fullText.substring(midStart, (midStart + 4000).coerceAtMost(fullText.length))
-            val tail = fullText.takeLast(3500)
-            "$head\n\n[...中段节选...]\n$mid\n\n[...章末节选...]\n$tail"
+            val fresh = CompletableDeferred<ChapterPreReadResult>()
+            inFlightPreReads[cacheKey] = fresh
+            fresh
         }
 
-        val sysPrompt = "你是一名屡获殊荣的小说上下文译审与世界观设定专家。只输出合法的 JSON 对象，不要输出任何 Markdown 代码块标记或多余解释。"
-        val userPrompt = buildPreReadPrompt(existingOriginals, currentWorldview, chapterSample)
+        try {
+            if (!forceRefresh) {
+                preReadCache[cacheKey]?.let { cached ->
+                    ownedDeferred.complete(cached)
+                    return@withContext filterPreReadForCurrentState(cached, existingOriginals, currentWorldview)
+                }
+            }
 
-        val raw = try {
-            llmClient.completeJsonWithFailover(
-                prefs = prefs,
-                systemPrompt = sysPrompt,
-                userPrompt = userPrompt,
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (refusal: LlmRefusalException) {
-            val fallbackDigest = buildSanitizedIdiomDigest(paras, existingOriginals)
-            if (fallbackDigest.isBlank()) return@withContext ChapterPreReadResult()
-            llmClient.completeJsonWithFailover(
-                prefs = prefs,
-                systemPrompt = sysPrompt,
-                userPrompt = buildPreReadPrompt(existingOriginals, currentWorldview, fallbackDigest),
-            )
+            val meta = db.getChapterFetchMeta(bookId, chapterIndex)
+            if (meta != null && !meta.fetched && meta.url.startsWith("http")) {
+                runCatching { extractorProvider().fetchAndSaveChapter(bookId, chapterIndex, meta.url) }
+            }
+            val ch = db.loadChapterContent(bookId, chapterIndex)
+                ?: throw IllegalStateException("未读取到当前章节内容")
+
+            val paras = ch.blocks
+                .filterIsInstance<ContentBlock.Text>()
+                .filter { it.kind != TextKind.DIVIDER && it.original.isNotBlank() }
+                .map { it.original }
+            if (paras.isEmpty()) {
+                val empty = ChapterPreReadResult()
+                ownedDeferred.complete(empty)
+                return@withContext empty
+            }
+
+            val fullText = paras.joinToString("\n\n")
+            val chapterSample = if (fullText.length <= 15000) {
+                fullText
+            } else {
+                val head = fullText.take(7500)
+                val midStart = (fullText.length / 2 - 2000).coerceAtLeast(head.length)
+                val mid = fullText.substring(midStart, (midStart + 4000).coerceAtMost(fullText.length))
+                val tail = fullText.takeLast(3500)
+                "$head\n\n[...中段节选...]\n$mid\n\n[...章末节选...]\n$tail"
+            }
+
+            val sysPrompt = "你是一名屡获殊荣的小说上下文译审与世界观设定专家。只输出合法的 JSON 对象，不要输出任何 Markdown 代码块标记或多余解释。"
+            val userPrompt = buildPreReadPrompt(existingOriginals, currentWorldview, chapterSample)
+
+            val raw = try {
+                llmClient.completeJsonWithFailover(
+                    prefs = prefs,
+                    systemPrompt = sysPrompt,
+                    userPrompt = userPrompt,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (refusal: LlmRefusalException) {
+                val fallbackDigest = buildSanitizedIdiomDigest(paras, existingOriginals)
+                if (fallbackDigest.isBlank()) {
+                    val empty = ChapterPreReadResult()
+                    ownedDeferred.complete(empty)
+                    return@withContext empty
+                }
+                llmClient.completeJsonWithFailover(
+                    prefs = prefs,
+                    systemPrompt = sysPrompt,
+                    userPrompt = buildPreReadPrompt(existingOriginals, currentWorldview, fallbackDigest),
+                )
+            }
+
+            val parsed = parsePreReadResult(raw, existingOriginals)
+            putPreReadMemCache(cacheKey, parsed)
+            db.savePreReadCache(bookId, chapterIndex, parsed)
+            ownedDeferred.complete(parsed)
+            parsed
+        } catch (t: Throwable) {
+            ownedDeferred.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightPreReads.remove(cacheKey, ownedDeferred)
         }
+    }
 
-        val parsed = parsePreReadResult(raw, existingOriginals)
-        preReadCache[cacheKey] = parsed
-        parsed
+    private fun filterPreReadForCurrentState(
+        cached: ChapterPreReadResult,
+        existingOriginals: Set<String>,
+        currentWorldview: String,
+    ): ChapterPreReadResult {
+        val filteredTerms = cached.terms.filter { it.original.lowercase() !in existingOriginals }
+        val delta = if (currentWorldview.isNotEmpty() && cached.worldviewDelta.length > 260) {
+            // 若缓存时本书尚无世界观（生成了初始长摘要），而现在本书已有世界观，则不再重复弹出整段初始世界观
+            ""
+        } else {
+            cached.worldviewDelta
+        }
+        return ChapterPreReadResult(terms = filteredTerms, worldviewDelta = delta)
+    }
+
+    private fun putPreReadMemCache(cacheKey: String, result: ChapterPreReadResult) {
+        if (!preReadCache.containsKey(cacheKey) && preReadCache.size >= MAX_PREREAD_MEM_CACHE_SIZE) {
+            val excess = preReadCache.size - MAX_PREREAD_MEM_CACHE_SIZE + 1
+            preReadCache.keys.take(excess).forEach { preReadCache.remove(it) }
+        }
+        preReadCache[cacheKey] = result
     }
 
     private fun buildPreReadPrompt(
@@ -355,7 +440,7 @@ class RealGlossaryRepository(
             【任务 B：提取本章非字面含义的俚语、双关语或特定世界观黑话（填入 terms 数组）】
             1. 只提取“如果按字面直译会翻错、费解或产生明显机翻感”的词或短语（例如小说中用 "too blue" 表示“精神枯竭/筋疲力竭”，而非字面的“太蓝/忧郁”；用 "deck" 指“神经接入舱”而非“甲板”）。
             2. 普通日常单词、直白对话不要提取；精选本章最关键的 0~8 项即可。若本章语言直白无特殊黑话/双关，terms 直接填 []。
-            3. 已在词典中的词请勿重复：${existingOriginals.take(70).joinToString(", ").ifBlank { "无" }}
+            3. 已在词典中的词请勿重复：${existingOriginals.take(160).joinToString(", ").ifBlank { "无" }}
 
             严格只输出如下格式的 JSON 对象（不要 ```json 代码块）：
             {
@@ -556,7 +641,7 @@ class RealGlossaryRepository(
                 )
             }
 
-            val cleaned = stripCodeFence(raw).take(750).trim()
+            val cleaned = stripCodeFence(raw).take(MAX_WORLDVIEW_CHARS).trim()
             if (cleaned.isBlank()) throw IllegalStateException("AI 未返回有效的世界观设定")
             db.updateBookWorldview(bookId, cleaned)
             invalidatePreReadWorldviewCache(bookId)
@@ -571,7 +656,7 @@ class RealGlossaryRepository(
 
             // 若本书原先还没有世界观，直接采用本次预读生成的初始世界观
             if (existing.isEmpty()) {
-                val initial = cleanDelta.take(700)
+                val initial = cleanDelta.take(MAX_WORLDVIEW_CHARS).trim()
                 db.updateBookWorldview(bookId, initial)
                 invalidatePreReadWorldviewCache(bookId)
                 return@withContext initial
@@ -583,7 +668,7 @@ class RealGlossaryRepository(
                 val userPrompt = """
                     请将【本章新发现的设定/角色口吻增量】自然合并进【原有世界观与人物口吻设定集】中：
                     1. 保留核心世界观、主要角色性格口吻与整体行文基调，补充新登场重要角色或新规则。
-                    2. **严格控制合并后的总长度在 650 个中文字以内**！如果合并后超长，请自动精简次要修饰词，防止提示词膨胀喧宾夺主。
+                    2. **严格控制合并后的总长度在 620 个中文字以内（上限 $MAX_WORLDVIEW_CHARS 字）**！如果合并后超长，请自动精简次要修饰词，防止提示词膨胀喧宾夺主。
                     3. 保持“1. 世界观背景 / 2. 人物口吻 / 3. 行文基调”的清晰三段结构。
 
                     【原有世界观与人物口吻设定集】：
@@ -598,23 +683,95 @@ class RealGlossaryRepository(
                         systemPrompt = sysPrompt,
                         userPrompt = userPrompt,
                     ),
-                ).take(750).trim()
+                ).take(MAX_WORLDVIEW_CHARS).trim()
             }.getOrElse { err ->
                 if (err is CancellationException) throw err
-                // 离线或接口波动时本地安全拼接并控长，绝不阻塞翻译
-                val combined = "$existing\n补充：$cleanDelta"
-                if (combined.length <= 720) combined else combined.takeLast(700)
+                // 离线或接口波动时本地安全拼接并控长，保留开头核心设定，绝不砍头
+                mergeWorldviewOfflineSafe(existing, cleanDelta)
             }.ifBlank {
-                "$existing\n补充：$cleanDelta".take(720)
-            }
+                mergeWorldviewOfflineSafe(existing, cleanDelta)
+            }.take(MAX_WORLDVIEW_CHARS).trim()
 
             db.updateBookWorldview(bookId, merged)
             invalidatePreReadWorldviewCache(bookId)
             merged
         }
 
+    /**
+     * 离线兜底合并设定集：严格保留开头核心世界观和主要人物段，把 delta 追加在末尾；
+     * 超出 MAX_WORLDVIEW_CHARS 时优先精简旧的重复/早期“补充：”行，仍超长时仅裁剪增量尾部，绝不使用 takeLast 砍掉开头核心设定。
+     */
+    private fun mergeWorldviewOfflineSafe(existing: String, delta: String): String {
+        val cleanExisting = existing.trim()
+        val cleanDelta = delta.trim()
+        if (cleanExisting.isEmpty()) return cleanDelta.take(MAX_WORLDVIEW_CHARS).trim()
+        if (cleanDelta.isEmpty() || cleanExisting.contains(cleanDelta)) {
+            return cleanExisting.take(MAX_WORLDVIEW_CHARS).trim()
+        }
+
+        val deltaLine = if (cleanDelta.startsWith("补充：") || cleanDelta.startsWith("补充:")) {
+            cleanDelta
+        } else {
+            "补充：$cleanDelta"
+        }
+
+        val direct = "$cleanExisting\n$deltaLine"
+        if (direct.length <= MAX_WORLDVIEW_CHARS) return direct
+
+        val allLines = cleanExisting.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
+        val coreLines = mutableListOf<String>()
+        val supplementLines = LinkedHashSet<String>()
+        for (line in allLines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("补充：") || trimmed.startsWith("补充:")) {
+                if (trimmed != deltaLine) supplementLines.add(trimmed)
+            } else {
+                coreLines.add(line)
+            }
+        }
+        // 极端情况：原文本全是“补充：”行时，保留第一行作为头部锚点
+        if (coreLines.isEmpty() && supplementLines.isNotEmpty()) {
+            val first = supplementLines.first()
+            supplementLines.remove(first)
+            coreLines.add(first)
+        }
+
+        val coreText = coreLines.joinToString("\n").trim()
+        val remainingSupplements = supplementLines.toMutableList()
+
+        fun compose(core: String, sups: List<String>, tail: String): String =
+            buildList {
+                if (core.isNotEmpty()) add(core)
+                addAll(sups)
+                if (tail.isNotEmpty()) add(tail)
+            }.joinToString("\n")
+
+        // 先依次淘汰最早的旧“补充：”行
+        while (remainingSupplements.isNotEmpty() &&
+            compose(coreText, remainingSupplements, deltaLine).length > MAX_WORLDVIEW_CHARS
+        ) {
+            remainingSupplements.removeAt(0)
+        }
+
+        val afterTrimSupplements = compose(coreText, remainingSupplements, deltaLine)
+        if (afterTrimSupplements.length <= MAX_WORLDVIEW_CHARS) {
+            return afterTrimSupplements
+        }
+
+        // 即使去掉所有旧“补充：”行仍超长：完整保留核心头部，仅裁剪本次增量尾部
+        if (coreText.length >= MAX_WORLDVIEW_CHARS) {
+            return coreText.take(MAX_WORLDVIEW_CHARS).trimEnd()
+        }
+        val remainingBudget = MAX_WORLDVIEW_CHARS - coreText.length - 1
+        return if (remainingBudget >= 12) {
+            "$coreText\n${deltaLine.take(remainingBudget).trimEnd()}"
+        } else {
+            coreText.take(MAX_WORLDVIEW_CHARS).trimEnd()
+        }
+    }
+
     override suspend fun saveWorldview(bookId: String, worldview: String) = withContext(Dispatchers.IO) {
-        db.updateBookWorldview(bookId, worldview.trim().take(1200))
+        db.updateBookWorldview(bookId, worldview.trim().take(MAX_WORLDVIEW_CHARS))
         invalidatePreReadWorldviewCache(bookId)
     }
 
@@ -625,6 +782,7 @@ class RealGlossaryRepository(
                 preReadCache[k] = v.copy(worldviewDelta = "")
             }
         }
+        db.clearPreReadWorldviewDelta(bookId)
     }
 
     private fun stripCodeFence(raw: String): String =
@@ -721,24 +879,92 @@ class RealGlossaryRepository(
         (header + body).trim()
     }
 
-    override suspend fun renameAcrossBook(bookId: String, original: String, newTranslation: String): Int =
-        withContext(Dispatchers.IO) {
-            val cleanNew = newTranslation.trim()
-            val cleanOrig = original.trim()
-            if (cleanNew.isEmpty() || cleanOrig.isEmpty()) return@withContext 0
-
-            val existing = db.findGlossaryEntry(bookId, cleanOrig)
-            val oldTranslation = existing?.translation
-            db.upsertGlossary(
-                existing?.copy(translation = cleanNew) ?: GlossaryEntry(
-                    id = UUID.randomUUID().toString(),
-                    bookId = bookId,
-                    original = cleanOrig,
-                    translation = cleanNew,
-                    category = GlossaryCategory.CHARACTER,
-                ),
+    override suspend fun previewRenameAcrossBook(
+        bookId: String,
+        original: String,
+        oldTranslation: String?,
+        newTranslation: String,
+    ): RenamePreview = withContext(Dispatchers.IO) {
+        val cleanOrig = original.trim()
+        val cleanNew = newTranslation.trim()
+        val existing = if (cleanOrig.isNotEmpty()) db.findGlossaryEntry(bookId, cleanOrig) else null
+        val resolvedOld = oldTranslation?.trim()?.takeIf { it.isNotEmpty() }
+            ?: existing?.translation?.trim().orEmpty()
+        if (cleanOrig.isEmpty() || cleanNew.isEmpty() || resolvedOld.isEmpty() || resolvedOld == cleanNew) {
+            return@withContext RenamePreview(
+                bookId = bookId,
+                original = cleanOrig,
+                oldTranslation = resolvedOld,
+                newTranslation = cleanNew,
+                matchedBlockCount = 0,
+                matchedChapterTitleCount = 0,
+                worldviewMatched = false,
+                skippedNonOriginalCount = 0,
+                sampleSnippets = emptyList(),
             )
-            if (oldTranslation.isNullOrBlank() || oldTranslation == cleanNew) return@withContext 0
-            db.replaceTranslationTextInBook(bookId, oldTranslation, cleanNew)
         }
+        db.previewSafeRenameInBook(bookId, cleanOrig, resolvedOld, cleanNew)
+    }
+
+    override suspend fun applySafeRenameAcrossBook(
+        bookId: String,
+        original: String,
+        oldTranslation: String?,
+        newTranslation: String,
+    ): RenameApplyResult = withContext(Dispatchers.IO) {
+        val cleanOrig = original.trim()
+        val cleanNew = newTranslation.trim()
+        if (cleanOrig.isEmpty() || cleanNew.isEmpty()) {
+            return@withContext RenameApplyResult(
+                undoId = null,
+                replacedBlocks = 0,
+                replacedTitles = 0,
+                worldviewUpdated = false,
+                skippedNonOriginalCount = 0,
+            )
+        }
+
+        val existing = db.findGlossaryEntry(bookId, cleanOrig)
+        val resolvedOld = oldTranslation?.trim()?.takeIf { it.isNotEmpty() }
+            ?: existing?.translation?.trim()
+
+        db.upsertGlossary(
+            existing?.copy(translation = cleanNew) ?: GlossaryEntry(
+                id = UUID.randomUUID().toString(),
+                bookId = bookId,
+                original = cleanOrig,
+                translation = cleanNew,
+                category = GlossaryCategory.CHARACTER,
+            ),
+        )
+
+        if (resolvedOld.isNullOrBlank() || resolvedOld == cleanNew) {
+            return@withContext RenameApplyResult(
+                undoId = null,
+                replacedBlocks = 0,
+                replacedTitles = 0,
+                worldviewUpdated = false,
+                skippedNonOriginalCount = 0,
+            )
+        }
+
+        val result = db.applySafeRenameInBook(bookId, cleanOrig, resolvedOld, cleanNew)
+        if (result.worldviewUpdated) {
+            invalidatePreReadWorldviewCache(bookId)
+        }
+        result
+    }
+
+    override suspend fun undoRenameAcrossBook(undoId: String): Int = withContext(Dispatchers.IO) {
+        if (undoId.isBlank()) return@withContext 0
+        db.undoSafeRename(undoId)
+    }
+
+    override suspend fun renameAcrossBook(bookId: String, original: String, newTranslation: String): Int =
+        applySafeRenameAcrossBook(
+            bookId = bookId,
+            original = original,
+            oldTranslation = null,
+            newTranslation = newTranslation,
+        ).totalReplaced
 }

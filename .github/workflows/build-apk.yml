@@ -62,15 +62,32 @@ jobs:
           gradle-version: "8.14.3"
 
       - name: Prepare Release Signing Keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          if [ -n "${{ secrets.SIGNING_KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.SIGNING_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.jks"
-            echo "SIGNING_STORE_FILE=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
-            echo "SIGNING_STORE_PASSWORD=${{ secrets.SIGNING_STORE_PASSWORD }}" >> "$GITHUB_ENV"
-            echo "SIGNING_KEY_ALIAS=${{ secrets.SIGNING_KEY_ALIAS }}" >> "$GITHUB_ENV"
-            echo "SIGNING_KEY_PASSWORD=${{ secrets.SIGNING_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          if [ -n "${SIGNING_KEYSTORE_BASE64}" ]; then
+            if [ -z "${SIGNING_STORE_PASSWORD}" ] || [ -z "${SIGNING_KEY_ALIAS}" ] || [ -z "${SIGNING_KEY_PASSWORD}" ]; then
+              echo "::error::[发版签名门禁拦截] 正式签名 Secret 不完整，请同时配置 SIGNING_STORE_PASSWORD / SIGNING_KEY_ALIAS / SIGNING_KEY_PASSWORD。"
+              echo "::error::[Release Signing Gate] Incomplete signing secrets: SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, and SIGNING_KEY_PASSWORD are all required when SIGNING_KEYSTORE_BASE64 is set."
+              exit 1
+            fi
+            printf '%s' "${SIGNING_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > "${{ runner.temp }}/release.jks"
+            {
+              echo "SIGNING_STORE_FILE=${{ runner.temp }}/release.jks"
+              echo "SIGNING_STORE_PASSWORD=${SIGNING_STORE_PASSWORD}"
+              echo "SIGNING_KEY_ALIAS=${SIGNING_KEY_ALIAS}"
+              echo "SIGNING_KEY_PASSWORD=${SIGNING_KEY_PASSWORD}"
+            } >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::error::[发版签名门禁拦截] 当前为正式 Tag 发版（${GITHUB_REF}），但未配置 SIGNING_KEYSTORE_BASE64 正式签名密钥！严禁使用临时随机证书发布正式 Release（否则用户无法覆盖安装升级）。请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中配置正式签名 Secrets 后重新触发。"
+            echo "::error::[Release Signing Gate] Tagged release build (${GITHUB_REF}) requires SIGNING_KEYSTORE_BASE64 secret. Refusing to generate an ephemeral keystore for an official tag release to avoid APK signature mismatch on upgrade."
+            exit 1
           else
-            # Fallback ephemeral signing key so forks can build installable APKs out-of-the-box
+            echo "::warning::未检测到 SIGNING_KEYSTORE_BASE64，当前为非 Tag 测试构建（${GITHUB_REF}），将使用临时随机证书兜底打包。 / Ephemeral keystore fallback for non-tag build."
+            # Fallback ephemeral signing key so forks/PRs can build installable APKs out-of-the-box
             keytool -genkeypair -v \
               -keystore "${{ runner.temp }}/ci-ephemeral.jks" \
               -storepass "android-ci-temp" \
@@ -85,6 +102,9 @@ jobs:
             echo "SIGNING_KEY_ALIAS=ci-key" >> "$GITHUB_ENV"
             echo "SIGNING_KEY_PASSWORD=android-ci-temp" >> "$GITHUB_ENV"
           fi
+
+      - name: Run Unit Tests
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Release APK
         run: gradle assembleRelease --no-daemon --stacktrace
@@ -105,6 +125,14 @@ jobs:
           name: YiYue-Android15-APK
           path: YiYue-Android15.apk
           retention-days: 30
+
+      - name: Upload R8 Mapping Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YiYue-R8-Mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          retention-days: 30
+          if-no-files-found: ignore
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')

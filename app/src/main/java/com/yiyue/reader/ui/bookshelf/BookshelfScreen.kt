@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -58,6 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -82,11 +84,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.ui.privacy.authenticatePrivateShelf
 import com.yiyue.reader.ui.privacy.findFragmentActivity
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -98,9 +104,11 @@ fun BookshelfScreen(
     val palette = LocalYiYuePalette.current
     val context = LocalContext.current
     val activity = remember(context) { context.findFragmentActivity() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val listState = rememberLazyListState()
 
     val allBooks by AppContainer.bookshelf.observeBooks().collectAsState(initial = emptyList())
     val allTags by AppContainer.bookshelf.observeTags().collectAsState(initial = emptyList())
@@ -150,6 +158,36 @@ fun BookshelfScreen(
 
     var pullOffsetPx by remember { mutableFloatStateOf(0f) }
     var crossedStage2 by remember { mutableStateOf(false) }
+
+    // 切后台或退出至桌面时立即隔离二楼私密书架，并重置下拉偏移
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                if (isSecondFloorOpen) {
+                    showSearchBar = false
+                    searchQuery = ""
+                }
+                isSecondFloorOpen = false
+                pullOffsetPx = 0f
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(isSecondFloorOpen) {
+        pullOffsetPx = 0f
+    }
+
+    // 修复下拉手势在非 fling 取消态（如系统打断、多指取消等）下 pullOffsetPx 不回弹的问题
+    LaunchedEffect(listState.isScrollInProgress, pullOffsetPx > 0f) {
+        if (!listState.isScrollInProgress && pullOffsetPx > 0f) {
+            delay(80)
+            if (!listState.isScrollInProgress && pullOffsetPx > 0f) {
+                pullOffsetPx = 0f
+            }
+        }
+    }
 
     LaunchedEffect(pullOffsetPx >= stage2Px) {
         val nowCrossed = pullOffsetPx >= stage2Px
@@ -217,6 +255,13 @@ fun BookshelfScreen(
                     )
                 } else if (pulled >= stage1Px) {
                     triggerUpdateCheck()
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (pullOffsetPx > 0f) {
+                    pullOffsetPx = 0f
                 }
                 return Velocity.Zero
             }
@@ -428,6 +473,7 @@ fun BookshelfScreen(
 
             // 书籍信息卡片列表
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .nestedScroll(nestedScrollConnection),

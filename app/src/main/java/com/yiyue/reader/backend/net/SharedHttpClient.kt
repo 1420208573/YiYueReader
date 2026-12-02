@@ -1,0 +1,241 @@
+package com.yiyue.reader.backend.net
+
+import android.content.Context
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.net.URI
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+
+/**
+ * 全局共享的 OkHttp 连接池与调度器，供图片加载、大模型接口、网页抓取等模块派生复用，
+ * 避免各模块各自新建线程池与连接池造成资源浪费。
+ */
+object SharedHttpClient {
+
+    val baseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .build()
+    }
+
+    fun derived(configure: OkHttpClient.Builder.() -> Unit): OkHttpClient =
+        baseClient.newBuilder().apply(configure).build()
+
+    private val SECOND_LEVEL_PUBLIC_SUFFIXES = setOf(
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp", "lg.jp",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+        "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
+        "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk",
+        "com.au", "net.au", "org.au",
+        "com.sg", "com.my", "com.br", "co.kr", "co.nz", "co.in",
+    )
+
+    /**
+     * 精准判定两个 URL 是否属于同一主域（eTLD+1）。
+     * 纯 JVM 实现（不依赖 Android Uri），支持忽略大小写、IPv4/IPv6 精确匹配及常见二级公共后缀。
+     */
+    fun isSameRootDomain(urlA: String, urlB: String): Boolean {
+        val hostA = extractHost(urlA) ?: return false
+        val hostB = extractHost(urlB) ?: return false
+        return extractRootDomain(hostA) == extractRootDomain(hostB)
+    }
+
+    private fun extractHost(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+
+        val uriHost = runCatching { URI(trimmed).host }.getOrNull()
+        if (!uriHost.isNullOrBlank()) {
+            return normalizeHost(uriHost)
+        }
+
+        // 回退纯字符串解析：兼容含未编码字符或下划线等 URI 严格解析失败的场景
+        val schemeIdx = trimmed.indexOf("://")
+        if (schemeIdx <= 0) return null
+        val scheme = trimmed.substring(0, schemeIdx)
+        if (!scheme.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' }) return null
+
+        val afterScheme = trimmed.substring(schemeIdx + 3)
+        val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let {
+            if (it == -1) afterScheme.length else it
+        }
+        var authority = afterScheme.substring(0, authorityEnd)
+        val atIdx = authority.lastIndexOf('@')
+        if (atIdx >= 0) authority = authority.substring(atIdx + 1)
+        if (authority.isEmpty()) return null
+
+        val host = if (authority.startsWith("[")) {
+            val closeIdx = authority.indexOf(']')
+            if (closeIdx <= 1) return null
+            authority.substring(0, closeIdx + 1)
+        } else {
+            val colonIdx = authority.indexOf(':')
+            if (colonIdx >= 0) authority.substring(0, colonIdx) else authority
+        }
+        return normalizeHost(host)
+    }
+
+    private fun normalizeHost(rawHost: String): String? {
+        var host = rawHost.trim().lowercase(Locale.ROOT)
+        if (host.startsWith("[") && host.endsWith("]") && host.length > 2) {
+            host = host.substring(1, host.length - 1)
+        }
+        host = host.trimEnd('.')
+        if (host.isEmpty() || host.any { it.isWhitespace() }) return null
+        if (':' !in host && host.split('.').any { it.isEmpty() }) return null
+        return host
+    }
+
+    private fun extractRootDomain(host: String): String {
+        if (isIpAddress(host)) return host
+        val labels = host.split('.')
+        if (labels.size <= 2) return host
+        val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
+        return if (lastTwo in SECOND_LEVEL_PUBLIC_SUFFIXES) {
+            "${labels[labels.size - 3]}.$lastTwo"
+        } else {
+            lastTwo
+        }
+    }
+
+    private fun isIpAddress(host: String): Boolean {
+        if (':' in host) return true
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it in '0'..'9' } && part.toInt() in 0..255
+        }
+    }
+}
+
+/**
+ * 脱敏本地崩溃日志记录器：
+ * 链式捕获未处理异常并落盘到应用私有目录，保留最近 1 份当前日志 + 最多 2 份历史快照，单文件上限 64KB。
+ */
+object YiYueCrashLogger {
+
+    private const val CRASH_DIR_NAME = "crash_logs"
+    private const val LAST_CRASH_FILE_NAME = "last_crash.txt"
+    private const val HISTORY_1_FILE_NAME = "crash_history_1.txt"
+    private const val HISTORY_2_FILE_NAME = "crash_history_2.txt"
+    private const val MAX_LOG_BYTES = 64 * 1024
+    private const val REDACTED = "[REDACTED]"
+
+    private val installed = AtomicBoolean(false)
+
+    private val BEARER_REGEX = Regex("""\bBearer\s+[^\s"',;}\]]+""", RegexOption.IGNORE_CASE)
+    private val SK_TOKEN_REGEX = Regex("""sk-[A-Za-z0-9_-]{8,}""")
+    private val API_KEY_REGEX = Regex("""api[_-]?key["']?\s*[:=]\s*["']?[^\s"',}]+""", RegexOption.IGNORE_CASE)
+    private val COOKIE_REGEX = Regex("""Cookie:\s*[^\r\n]+""", RegexOption.IGNORE_CASE)
+
+    fun install(context: Context) {
+        if (!installed.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext ?: context
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                runCatching { writeCrashLog(appCtx, thread, throwable) }
+            } finally {
+                previousHandler?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    fun sanitize(raw: String): String {
+        return raw
+            .replace(BEARER_REGEX, REDACTED)
+            .replace(SK_TOKEN_REGEX, REDACTED)
+            .replace(API_KEY_REGEX, REDACTED)
+            .replace(COOKIE_REGEX, REDACTED)
+    }
+
+    fun readLastCrashLog(context: Context): String? {
+        val appCtx = context.applicationContext ?: context
+        val file = File(File(appCtx.filesDir, CRASH_DIR_NAME), LAST_CRASH_FILE_NAME)
+        if (!file.exists() || !file.isFile) return null
+        return runCatching {
+            file.readText(Charsets.UTF_8).takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    fun clearCrashLogs(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val dir = File(appCtx.filesDir, CRASH_DIR_NAME)
+        if (!dir.exists() || !dir.isDirectory) return
+        runCatching {
+            dir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    private fun writeCrashLog(context: Context, thread: Thread, throwable: Throwable) {
+        val dir = File(context.filesDir, CRASH_DIR_NAME)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+
+        val lastFile = File(dir, LAST_CRASH_FILE_NAME)
+        val history1 = File(dir, HISTORY_1_FILE_NAME)
+        val history2 = File(dir, HISTORY_2_FILE_NAME)
+
+        rotateSnapshots(lastFile, history1, history2)
+
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())
+        val stackTrace = StringWriter().use { sw ->
+            PrintWriter(sw).use { pw ->
+                throwable.printStackTrace(pw)
+                pw.flush()
+            }
+            sw.toString()
+        }
+        val content = buildString {
+            appendLine("Time: $timestamp")
+            appendLine("Thread: ${thread.name} (id=${thread.id})")
+            appendLine("Exception: ${throwable::class.java.name}")
+            appendLine()
+            append(stackTrace)
+        }
+        val sanitized = sanitize(content)
+        lastFile.writeBytes(truncateUtf8(sanitized, MAX_LOG_BYTES))
+    }
+
+    private fun rotateSnapshots(lastFile: File, history1: File, history2: File) {
+        if (!lastFile.exists() || !lastFile.isFile) return
+        if (history2.exists()) {
+            history2.delete()
+        }
+        if (history1.exists()) {
+            moveFile(history1, history2)
+        }
+        moveFile(lastFile, history1)
+    }
+
+    private fun moveFile(src: File, dst: File) {
+        if (dst.exists()) dst.delete()
+        if (!src.renameTo(dst)) {
+            runCatching {
+                src.copyTo(dst, overwrite = true)
+                src.delete()
+            }
+        }
+    }
+
+    private fun truncateUtf8(text: String, maxBytes: Int): ByteArray {
+        val rawBytes = text.toByteArray(Charsets.UTF_8)
+        if (rawBytes.size <= maxBytes) return rawBytes
+        val suffix = "\n...[TRUNCATED]".toByteArray(Charsets.UTF_8)
+        val limit = (maxBytes - suffix.size).coerceAtLeast(0)
+        var end = limit
+        while (end > 0 && (rawBytes[end].toInt() and 0xC0) == 0x80) {
+            end--
+        }
+        return rawBytes.copyOf(end) + suffix
+    }
+}

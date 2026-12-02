@@ -1,6 +1,7 @@
 package com.yiyue.reader.ui.theme
 
 import android.graphics.Typeface as AndroidTypeface
+import android.util.LruCache
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -9,6 +10,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
@@ -21,6 +23,8 @@ import com.yiyue.reader.domain.model.ReaderFont
 import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Immutable
 data class YiYuePalette(
@@ -109,25 +113,40 @@ fun resolvePalette(mode: ReaderThemeMode, systemDark: Boolean): YiYuePalette = w
     ReaderThemeMode.OLED -> OledPalette
 }
 
+private val customFontCache = LruCache<String, FontFamily>(4)
+
 @Composable
 fun rememberReaderFontFamily(font: ReaderFont, customFontPath: String?): FontFamily {
-    return remember(font, customFontPath) {
-        when (font) {
-            ReaderFont.SANS -> FontFamily.SansSerif
-            ReaderFont.SERIF -> FontFamily.Serif
-            ReaderFont.CUSTOM -> {
-                val path = customFontPath?.takeIf { it.isNotBlank() }
-                if (path != null && File(path).exists()) {
-                    runCatching {
-                        val tf = AndroidTypeface.createFromFile(File(path))
-                        FontFamily(ComposeTypeface(tf))
-                    }.getOrDefault(FontFamily.Serif)
-                } else {
-                    FontFamily.Serif
-                }
+    if (font == ReaderFont.SANS) return FontFamily.SansSerif
+    if (font == ReaderFont.SERIF) return FontFamily.Serif
+
+    val path = customFontPath?.takeIf { it.isNotBlank() } ?: return FontFamily.Serif
+    customFontCache.get(path)?.let { return it }
+
+    val loaded = produceState<FontFamily>(
+        initialValue = FontFamily.Serif,
+        key1 = font,
+        key2 = customFontPath,
+    ) {
+        val resolved = withContext(Dispatchers.IO) {
+            val file = File(path)
+            if (!file.exists() || !file.isFile) {
+                null
+            } else {
+                runCatching {
+                    val tf = AndroidTypeface.createFromFile(file)
+                    FontFamily(ComposeTypeface(tf))
+                }.getOrNull()
             }
         }
+        if (resolved != null) {
+            customFontCache.put(path, resolved)
+            value = resolved
+        } else {
+            value = FontFamily.Serif
+        }
     }
+    return loaded.value
 }
 
 private val YiYueTypography = Typography(

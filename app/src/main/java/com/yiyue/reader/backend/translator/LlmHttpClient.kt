@@ -1,5 +1,6 @@
 package com.yiyue.reader.backend.translator
 
+import com.yiyue.reader.backend.net.SharedHttpClient
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ConnectionTestResult
 import com.yiyue.reader.domain.model.TranslationPrefs
@@ -43,16 +44,16 @@ data class LlmCompletionResult(
  */
 class LlmHttpClient {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(95, TimeUnit.SECONDS)
-        .build()
+    private val client = SharedHttpClient.derived {
+        connectTimeout(20, TimeUnit.SECONDS)
+        writeTimeout(30, TimeUnit.SECONDS)
+        readTimeout(95, TimeUnit.SECONDS)
+    }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val refusalMsgRegex = Regex(
-        """content|policy|safety|moderation|sensitive|filter|prohibit|inappropriate|blocked|violat|nsfw|sexual|harm|违规|敏感|安全策略|无法翻译|不能提供""",
+        """content[_\s-]?filter|content[_\s-]?policy|safety|moderation|sensitive|prohibit|inappropriate|blocked|violat|nsfw|sexual|harm|违规|敏感|安全策略|无法翻译|不能提供""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -60,6 +61,16 @@ class LlmHttpClient {
         """^(?:I(?:'m| am)?\s+(?:sorry|unable)|As an AI|I cannot|I can't|抱歉[，,]?\s*我(?:无法|不能)|对不起[，,]?\s*我(?:无法|不能)|该内容(?:涉及|包含|违反))""",
         RegexOption.IGNORE_CASE,
     )
+
+    private val leadingMarkerRegex = Regex("""^\s*(?:\[\[P\d+\]\]\s*)+""", RegexOption.IGNORE_CASE)
+    private val closedThinkRegex = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+    private val openThinkRegex = Regex("""<think>[\s\S]*$""", RegexOption.IGNORE_CASE)
+
+    internal fun isRefusalReply(userPrompt: String, text: String): Boolean {
+        if (userPrompt.length <= 80 || text.length >= 260) return false
+        val stripped = text.replace(leadingMarkerRegex, "").trim()
+        return stripped.isNotEmpty() && refusalReplyRegex.containsMatchIn(stripped)
+    }
 
     fun chatEndpoint(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')
@@ -263,7 +274,7 @@ class LlmHttpClient {
                 }
                 throw LlmRefusalException("接口返回空内容，可能是该模型触发内容过滤或临时繁忙")
             }
-            if (userPrompt.length > 80 && text.length < 220 && refusalReplyRegex.containsMatchIn(text)) {
+            if (isRefusalReply(userPrompt, text)) {
                 throw LlmRefusalException("模型拒绝翻译：$text")
             }
 
@@ -330,17 +341,33 @@ class LlmHttpClient {
                     // 个别中转站即便 stream=true 也直接返回 JSON
                     val raw = withContext(Dispatchers.IO) { body.string() }
                     val data = runCatching { JSONObject(raw) }.getOrNull() ?: throw FallbackToNonStreamException()
+                    if (data.has("error") && !data.isNull("error")) {
+                        val errObj = data.optJSONObject("error")
+                        val errMsg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
+                            ?: data.optString("error").takeIf { it.isNotBlank() }
+                            ?: "接口返回错误"
+                        val errCode = errObj?.optInt("code", 0)?.takeIf { it >= 400 }
+                            ?: if (resp.code in 200..299) 400 else resp.code
+                        throw classifyHttpError(errCode, errMsg)
+                    }
                     val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: throw FallbackToNonStreamException()
-                    val text = stripThinkingTags(
-                        extractMessageText(choice.optJSONObject("message")?.opt("content")),
-                        isPreview = false,
-                    )
+                    val contentText = extractMessageText(choice.optJSONObject("message")?.opt("content")).trim()
+                    val rawText = contentText.ifBlank { choice.optString("text", "").trim() }
+                    val text = stripThinkingTags(rawText, isPreview = false)
                     val reason = choice.optString("finish_reason", "")
-                    if (reason in setOf("content_filter", "safety")) throw LlmRefusalException("内容过滤")
+                    if (reason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
+                        throw LlmRefusalException("触发内容审查过滤 ($reason)")
+                    }
                     if (text.isBlank()) throw LlmRefusalException("空回复")
+                    if (isRefusalReply(userPrompt, text)) {
+                        throw LlmRefusalException("模型拒绝翻译：$text")
+                    }
                     onPreview(text)
-                    val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
-                    val outTok = (text.length / 2L + 10L)
+                    val usage = data.optJSONObject("usage")
+                    val inTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0 }
+                        ?: ((systemPrompt.length + userPrompt.length) / 3L + 12L)
+                    val outTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0 }
+                        ?: (text.length / 2L + 10L)
                     return@use LlmCompletionResult(
                         text = text,
                         cutOff = reason.isNotEmpty() && reason != "stop",
@@ -355,6 +382,8 @@ class LlmHttpClient {
                 var sawDone = false
                 var sawEvent = false
                 var lastEmitAt = 0L
+                var streamPromptTokens = 0L
+                var streamCompletionTokens = 0L
 
                 withContext(Dispatchers.IO) {
                     val source = body.source()
@@ -379,6 +408,12 @@ class LlmHttpClient {
                             val msg = ev.optJSONObject("error")?.optString("message") ?: "流式接口错误"
                             throw classifyHttpError(400, msg)
                         }
+                        ev.optJSONObject("usage")?.let { u ->
+                            val pt = u.optLong("prompt_tokens", 0L)
+                            val ct = u.optLong("completion_tokens", 0L)
+                            if (pt > 0L) streamPromptTokens = pt
+                            if (ct > 0L) streamCompletionTokens = ct
+                        }
                         val choice = ev.optJSONArray("choices")?.optJSONObject(0) ?: continue
                         val delta = choice.optJSONObject("delta")
                         val piece = extractMessageText(delta?.opt("content"))
@@ -402,17 +437,17 @@ class LlmHttpClient {
 
                 val resultText = stripThinkingTags(sb.toString(), isPreview = false)
                 if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
-                    if (resultText.isEmpty()) throw LlmRefusalException("触发内容审查过滤")
+                    throw LlmRefusalException("触发内容审查过滤 ($finishReason)")
                 }
                 if (resultText.isEmpty()) throw LlmRefusalException("流式返回空译文")
-                if (userPrompt.length > 80 && resultText.length < 220 && refusalReplyRegex.containsMatchIn(resultText)) {
+                if (isRefusalReply(userPrompt, resultText)) {
                     throw LlmRefusalException("模型拒绝翻译：$resultText")
                 }
 
                 onPreview(resultText)
                 val cutOff = if (finishReason.isNotEmpty()) finishReason != "stop" else !sawDone
-                val inTok = ((systemPrompt.length + userPrompt.length) / 3L + 12L)
-                val outTok = (resultText.length / 2L + 10L)
+                val inTok = streamPromptTokens.takeIf { it > 0L } ?: ((systemPrompt.length + userPrompt.length) / 3L + 12L)
+                val outTok = streamCompletionTokens.takeIf { it > 0L } ?: (resultText.length / 2L + 10L)
                 LlmCompletionResult(
                     text = resultText,
                     cutOff = cutOff,
@@ -445,10 +480,10 @@ class LlmHttpClient {
     }
 
     /** 自动剥离 DeepSeek-R1 / Qwen3 / 推理模型可能内嵌在 content 中的 <think>...</think> 思考独白 */
-    private fun stripThinkingTags(raw: String, isPreview: Boolean): String {
-        var s = raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "")
-        if (isPreview && s.contains("<think>", ignoreCase = true) && !s.contains("</think>", ignoreCase = true)) {
-            s = s.substringBefore("<think>").substringBefore("<THINK>")
+    internal fun stripThinkingTags(raw: String, @Suppress("UNUSED_PARAMETER") isPreview: Boolean): String {
+        var s = raw.replace(closedThinkRegex, "")
+        if (s.contains("<think>", ignoreCase = true)) {
+            s = s.replace(openThinkRegex, "")
         }
         return s.trim()
     }
@@ -469,7 +504,7 @@ class LlmHttpClient {
         return parsed?.takeIf { it.isNotBlank() } ?: "HTTP $code"
     }
 
-    private fun classifyHttpError(code: Int, message: String): Exception {
+    internal fun classifyHttpError(code: Int, message: String): Exception {
         if (code in setOf(400, 422, 451) && refusalMsgRegex.containsMatchIn(message)) {
             return LlmRefusalException("接口内容拦截：$message")
         }

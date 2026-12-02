@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
@@ -14,8 +15,8 @@ android {
         applicationId = "com.yiyue.reader"
         minSdk = 26
         targetSdk = 35 // Android 15
-        versionCode = 7
-        versionName = "1.3.0"
+        versionCode = 11
+        versionName = "1.6.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -33,11 +34,16 @@ android {
             }
             localPropsFile.exists() -> {
                 val props = Properties().apply { localPropsFile.inputStream().use { load(it) } }
-                create("releaseSign") {
-                    storeFile = rootProject.file(props.getProperty("storeFile", ""))
-                    storePassword = props.getProperty("storePassword", "")
-                    keyAlias = props.getProperty("keyAlias", "")
-                    keyPassword = props.getProperty("keyPassword", "")
+                val localStoreFile = props.getProperty("storeFile", "")
+                    .takeIf { it.isNotBlank() }
+                    ?.let { rootProject.file(it) }
+                if (localStoreFile != null && localStoreFile.exists()) {
+                    create("releaseSign") {
+                        storeFile = localStoreFile
+                        storePassword = props.getProperty("storePassword", "")
+                        keyAlias = props.getProperty("keyAlias", "")
+                        keyPassword = props.getProperty("keyPassword", "")
+                    }
                 }
             }
         }
@@ -45,7 +51,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.findByName("releaseSign") ?: signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -55,14 +62,20 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
     buildFeatures {
         compose = true
     }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
@@ -87,4 +100,6 @@ dependencies {
     implementation(libs.jsoup)
     implementation(libs.androidx.work.runtime.ktx)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

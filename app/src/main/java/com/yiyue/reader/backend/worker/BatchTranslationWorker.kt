@@ -24,9 +24,8 @@ import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.BatchTranslationScheduler
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
-import com.yiyue.reader.domain.model.ContentBlock
+import com.yiyue.reader.domain.model.ChapterTranslationState
 import com.yiyue.reader.domain.model.GlossaryEntry
-import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +61,9 @@ class BatchTranslationWorker(
         ensureChannels()
         val db = AppContainer.internalDatabase() ?: return@withContext Result.failure()
         val record = db.getBatchJobRecord(jobId) ?: return@withContext Result.success()
+        if (record.job.status == BatchStatus.PAUSED || record.job.status == BatchStatus.CANCELLED) {
+            return@withContext Result.success()
+        }
 
         val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "YiYue:BatchTranslate")?.apply {
@@ -70,29 +72,65 @@ class BatchTranslationWorker(
         runCatching { wakeLock?.acquire(15 * 60 * 1000L) }
 
         try {
+            val isPrivateBook = db.getBook(record.job.bookId)?.isPrivate == true
+            val notifBookTitle = if (isPrivateBook) "私密书架书籍" else record.job.bookTitle
             val total = record.chapterIndices.size.coerceAtLeast(1)
+            val startPos = record.nextPos.coerceIn(0, record.chapterIndices.size)
             var done = record.job.doneChapters.coerceIn(0, total)
-            var failed = record.job.failedChapters
+            var failed = record.job.failedChapters.coerceAtLeast(0)
 
             runCatching {
-                setForeground(buildForegroundInfo(record.job.bookTitle, "准备开始…", done, total))
+                setForeground(
+                    buildForegroundInfo(
+                        bookTitle = notifBookTitle,
+                        chapterTitle = if (isPrivateBook) "正在后台翻译…" else "准备开始…",
+                        done = done,
+                        total = total,
+                        isPrivateBook = isPrivateBook,
+                    ),
+                )
             }
 
-            for (pos in done until record.chapterIndices.size) {
-                if (isStopped) return@withContext Result.retry()
+            for (pos in startPos until record.chapterIndices.size) {
+                if (isStopped) {
+                    val curStatus = db.getBatchJobRecord(jobId)?.job?.status
+                    return@withContext if (curStatus == null || curStatus == BatchStatus.PAUSED || curStatus == BatchStatus.CANCELLED) {
+                        Result.success()
+                    } else {
+                        Result.retry()
+                    }
+                }
                 // 每翻译一章自动续期 15 分钟防休眠锁，支持数百章超长篇挂机不断流
                 runCatching { wakeLock?.acquire(15 * 60 * 1000L) }
 
-                val latest = db.getBatchJobRecord(jobId) ?: break
+                val latest = db.getBatchJobRecord(jobId) ?: return@withContext Result.success()
                 if (latest.job.status == BatchStatus.PAUSED || latest.job.status == BatchStatus.CANCELLED) {
                     return@withContext Result.success()
                 }
                 val chIdx = record.chapterIndices[pos]
-                val chTitle = db.getChapterMetaTitle(record.job.bookId, chIdx) ?: "第 ${chIdx + 1} 章"
+                val rawChTitle = db.getChapterMetaTitle(record.job.bookId, chIdx) ?: "第 ${chIdx + 1} 章"
+                val displayChTitle = if (isPrivateBook) "正在后台翻译…" else rawChTitle
 
-                db.updateBatchJobProgress(jobId, done, failed, chTitle, BatchStatus.RUNNING)
+                val stillRunningStart = db.updateBatchJobProgressIfRunning(
+                    jobId = jobId,
+                    doneChapters = done,
+                    failedChapters = failed,
+                    nextPos = pos,
+                    currentTitle = displayChTitle,
+                    status = BatchStatus.RUNNING,
+                )
+                if (!stillRunningStart) return@withContext Result.success()
+
                 runCatching {
-                    setForeground(buildForegroundInfo(record.job.bookTitle, chTitle, done, total))
+                    setForeground(
+                        buildForegroundInfo(
+                            bookTitle = notifBookTitle,
+                            chapterTitle = displayChTitle,
+                            done = done,
+                            total = total,
+                            isPrivateBook = isPrivateBook,
+                        ),
+                    )
                 }
 
                 // 若开启了开翻前预读，后台锁屏队列静默提取本章语境俚语作为本章临时参考（若本书尚无世界观则自动初始化），不阻塞无人值守任务
@@ -131,14 +169,29 @@ class BatchTranslationWorker(
                 }
 
                 if (chapterFailed) failed++ else done++
-                db.updateBatchJobProgress(jobId, done, failed, chTitle, BatchStatus.RUNNING)
+                val nextPos = pos + 1
+                val stillRunning = db.updateBatchJobProgressIfRunning(
+                    jobId = jobId,
+                    doneChapters = done,
+                    failedChapters = failed,
+                    nextPos = nextPos,
+                    currentTitle = displayChTitle,
+                    status = BatchStatus.RUNNING,
+                )
+                if (!stillRunning) return@withContext Result.success()
             }
 
-            val latest = db.getBatchJobRecord(jobId)
-            if (latest != null && latest.job.status == BatchStatus.RUNNING) {
-                val finalStatus = if (failed > 0 && done == 0) BatchStatus.FAILED else BatchStatus.DONE
-                db.updateBatchJobProgress(jobId, done, failed, null, finalStatus)
-                postCompletionNotification(record.job.bookTitle, done, failed)
+            val finalStatus = if (failed > 0 && done == 0) BatchStatus.FAILED else BatchStatus.DONE
+            val finalized = db.updateBatchJobProgressIfRunning(
+                jobId = jobId,
+                doneChapters = done,
+                failedChapters = failed,
+                nextPos = record.chapterIndices.size,
+                currentTitle = null,
+                status = finalStatus,
+            )
+            if (finalized) {
+                postCompletionNotification(notifBookTitle, done, failed)
             }
             Result.success()
         } finally {
@@ -169,11 +222,14 @@ class BatchTranslationWorker(
         chapterTitle: String,
         done: Int,
         total: Int,
+        isPrivateBook: Boolean = false,
     ): ForegroundInfo {
+        val contentTitle = if (isPrivateBook) "私密书架书籍" else "正在翻译《$bookTitle》"
+        val contentText = if (isPrivateBook) "正在后台翻译…（$done/$total 章）" else "$chapterTitle（$done/$total 章）"
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_PROGRESS)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("正在翻译《$bookTitle》")
-            .setContentText("$chapterTitle（$done/$total 章）")
+            .setContentTitle(contentTitle)
+            .setContentText(contentText)
             .setProgress(total, done, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -253,23 +309,52 @@ class RealBatchScheduler(
         skipTranslated: Boolean,
     ): String = withContext(Dispatchers.IO) {
         val book = db.getBook(bookId)
+        val isPrivateBook = book?.isPrivate == true
+        val safeBookTitle = if (isPrivateBook) "私密书架书籍" else (book?.displayTitle ?: "未命名书籍")
         val filtered = if (skipTranslated) {
+            val chapterByIndex = db.listChapters(bookId).associateBy { it.index }
             chapterIndices.filter { idx ->
-                val ch = db.loadChapterContent(bookId, idx)
-                if (ch == null) true
-                else ch.blocks.filterIsInstance<ContentBlock.Text>()
-                    .any { it.kind != TextKind.DIVIDER && it.translation.isNullOrBlank() }
-            }.ifEmpty { chapterIndices }
+                val info = chapterByIndex[idx]
+                info == null || info.state != ChapterTranslationState.DONE
+            }
         } else {
             chapterIndices
         }
 
         val jobId = "batch-" + UUID.randomUUID().toString().take(8)
-        val firstTitle = db.getChapterMetaTitle(bookId, filtered.firstOrNull() ?: 0)
+        if (filtered.isEmpty()) {
+            val totalCount = chapterIndices.size
+            val doneJob = BatchJob(
+                id = jobId,
+                bookId = bookId,
+                bookTitle = safeBookTitle,
+                totalChapters = totalCount,
+                doneChapters = totalCount,
+                failedChapters = 0,
+                currentChapterTitle = "所选章节均已翻译，已跳过",
+                status = BatchStatus.DONE,
+                startedAt = System.currentTimeMillis(),
+            )
+            db.upsertBatchJob(
+                BatchJobRecord(
+                    job = doneJob,
+                    chapterIndices = emptyList(),
+                    skipTranslated = skipTranslated,
+                    nextPos = 0,
+                ),
+            )
+            return@withContext jobId
+        }
+
+        val firstTitle = if (isPrivateBook) {
+            "正在后台翻译…"
+        } else {
+            db.getChapterMetaTitle(bookId, filtered.first())
+        }
         val job = BatchJob(
             id = jobId,
             bookId = bookId,
-            bookTitle = book?.displayTitle ?: "未命名书籍",
+            bookTitle = safeBookTitle,
             totalChapters = filtered.size,
             doneChapters = 0,
             failedChapters = 0,
@@ -277,7 +362,14 @@ class RealBatchScheduler(
             status = BatchStatus.RUNNING,
             startedAt = System.currentTimeMillis(),
         )
-        db.upsertBatchJob(BatchJobRecord(job, filtered, skipTranslated))
+        db.upsertBatchJob(
+            BatchJobRecord(
+                job = job,
+                chapterIndices = filtered,
+                skipTranslated = skipTranslated,
+                nextPos = 0,
+            ),
+        )
         enqueueWorker(jobId)
         jobId
     }

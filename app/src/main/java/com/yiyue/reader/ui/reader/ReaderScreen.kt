@@ -3,6 +3,7 @@ package com.yiyue.reader.ui.reader
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface as AndroidTypeface
 import android.net.Uri
 import android.os.BatteryManager
 import android.provider.OpenableColumns
@@ -84,8 +85,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -99,6 +102,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -113,15 +117,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -144,6 +155,7 @@ import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.ReaderFont
 import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
+import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.ui.theme.ChineseTypesetter
 import com.yiyue.reader.ui.theme.LocalReaderFontFamily
@@ -152,8 +164,11 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 供 MainActivity 把物理音量键事件转发给当前正在阅读的页面 */
 class VolumeKeyDispatcher {
@@ -195,7 +210,6 @@ fun ReaderScreen(
 
     val listState = rememberLazyListState()
     val chapter = uiState.chapter
-    val config = LocalConfiguration.current
 
     // 当从目录页切换到同一本书的另一章节时，自动跳转至对应新章节
     var handledInitialChapter by remember(bookId) { mutableStateOf(initialChapterIndex) }
@@ -208,51 +222,7 @@ fun ReaderScreen(
         }
     }
 
-    // 根据屏幕宽高、字号、行距与双语模式动态估算每页容量（避免大字溢出或小字留白）
-    val dynamicMaxChars = remember(
-        config.screenWidthDp,
-        config.screenHeightDp,
-        readingPrefs.fontSizeSp,
-        readingPrefs.lineHeight,
-        readingPrefs.paragraphSpacingDp,
-    ) {
-        val usableWidth = (config.screenWidthDp - 44).coerceAtLeast(240)
-        val usableHeight = (config.screenHeightDp - 88).coerceAtLeast(380)
-        val charsPerLine = (usableWidth / readingPrefs.fontSizeSp).toInt().coerceAtLeast(12)
-        val lineHeightDp = (readingPrefs.fontSizeSp * readingPrefs.lineHeight).coerceAtLeast(18f)
-        val linesPerScreen = (usableHeight / lineHeightDp).toInt().coerceAtLeast(9)
-        (charsPerLine * linesPerScreen * 0.76f).toInt().coerceIn(220, 1400)
-    }
-
-    // 构建左右翻页模式的分页数据（最后一页为章末导航 / 互动剧情选项）
-    val pages = remember(chapter, dynamicMaxChars, readingPrefs.displayMode) {
-        if (chapter == null) emptyList() else paginateChapter(chapter, dynamicMaxChars, readingPrefs.displayMode)
-    }
-    val pagerState = rememberPagerState(pageCount = { (pages.size + 1).coerceAtLeast(1) })
-    var restoredToken by remember { mutableStateOf(0L) }
-
-    // 精准恢复上次阅读位置（按当前翻页模式只滚动已挂载的容器，避免 pagerState 挂起阻断还原）
-    LaunchedEffect(uiState.restoreToken, readingPrefs.pageMode) {
-        val token = uiState.restoreToken
-        val ch = uiState.chapter
-        if (token == 0L || ch == null || uiState.isLoading) return@LaunchedEffect
-
-        if (readingPrefs.pageMode == PageMode.PAGED) {
-            if (pagerState.pageCount > 0) {
-                val targetPage = pages.indexOfFirst { page ->
-                    page.any { it.index >= uiState.initialParagraphIndex }
-                }.coerceAtLeast(0).coerceIn(0, pagerState.pageCount - 1)
-                pagerState.scrollToPage(targetPage)
-            }
-        } else {
-            val targetIdx = ch.blocks.indexOfFirst { it.index >= uiState.initialParagraphIndex }.coerceAtLeast(0)
-            val safeOffset = uiState.initialScrollOffset.coerceAtLeast(0)
-            listState.scrollToItem(targetIdx, safeOffset)
-        }
-        restoredToken = token
-    }
-
-    // 导入手机本地字体文件（.ttf / .otf）
+    // 导入手机本地字体文件（.ttf / .otf / .ttc，异步 IO 拷贝并校验合法性）
     val fontPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -271,7 +241,7 @@ fun ReaderScreen(
                     }
                     snackbarHostState.showSnackbar("已导入字体：${imported.second}")
                 } else {
-                    snackbarHostState.showSnackbar("字体导入失败，请选择有效的 TTF/OTF 字体文件")
+                    snackbarHostState.showSnackbar("字体导入失败，请选择有效的 TTF/OTF/TTC 字体文件（≤60MB）")
                 }
             }
         }
@@ -302,33 +272,6 @@ fun ReaderScreen(
         }
     }
 
-    // 物理音量键上下翻页
-    DisposableEffect(readingPrefs.volumeKeyPaging, readingPrefs.pageMode, chapter?.chapterIndex, pages.size) {
-        volumeDispatcher.handler = { direction ->
-            if (!readingPrefs.volumeKeyPaging || showControls) {
-                false
-            } else {
-                scope.launch {
-                    if (readingPrefs.pageMode == PageMode.PAGED) {
-                        val nextPage = pagerState.currentPage + direction
-                        if (nextPage in 0 until pagerState.pageCount) {
-                            pagerState.animateScrollToPage(nextPage)
-                        } else if (direction > 0 && chapter?.hasNext == true) {
-                            vm.openChapter(chapter.chapterIndex + 1)
-                        } else if (direction < 0 && chapter?.hasPrev == true) {
-                            vm.openChapter(chapter.chapterIndex - 1)
-                        }
-                    } else {
-                        val h = listState.layoutInfo.viewportSize.height.toFloat().coerceAtLeast(480f)
-                        listState.animateScrollBy(direction * h * 0.85f)
-                    }
-                }
-                true
-            }
-        }
-        onDispose { volumeDispatcher.handler = null }
-    }
-
     BackHandler {
         if (showControls) showControls = false else onBack()
     }
@@ -337,43 +280,6 @@ fun ReaderScreen(
         val msg = uiState.statusHint ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         vm.clearStatusHint()
-    }
-
-    // 当前可读进度（段落索引, 像素偏移, 百分比）—— 仅在位置恢复完成后上报，防止初帧覆写 0
-    val currentProgress by remember(chapter, readingPrefs.pageMode, pages.size) {
-        derivedStateOf {
-            if (chapter == null || chapter.blocks.isEmpty()) {
-                Triple(0, 0, 0f)
-            } else if (readingPrefs.pageMode == PageMode.PAGED) {
-                val p = pagerState.currentPage
-                val total = pagerState.pageCount.coerceAtLeast(1)
-                val firstPara = pages.getOrNull(p)?.firstOrNull()?.index ?: chapter.blocks.last().index
-                Triple(firstPara, 0, ((p + 1).toFloat() / total).coerceIn(0f, 1f))
-            } else {
-                val firstIdx = listState.firstVisibleItemIndex.coerceIn(0, chapter.blocks.lastIndex)
-                val offset = listState.firstVisibleItemScrollOffset.coerceAtLeast(0)
-                val blockIdx = chapter.blocks.getOrNull(firstIdx)?.index ?: 0
-                val total = chapter.blocks.size.coerceAtLeast(1)
-                Triple(blockIdx, offset, ((firstIdx + 1).toFloat() / total).coerceIn(0f, 1f))
-            }
-        }
-    }
-
-    LaunchedEffect(currentProgress, restoredToken, uiState.restoreToken, uiState.isLoading) {
-        if (!uiState.isLoading && uiState.restoreToken != 0L && restoredToken == uiState.restoreToken) {
-            vm.reportScrollProgress(currentProgress.first, currentProgress.second, currentProgress.third)
-        }
-    }
-
-    val latestProgress by rememberUpdatedState(currentProgress)
-    val latestRestored by rememberUpdatedState(!uiState.isLoading && uiState.restoreToken != 0L && restoredToken == uiState.restoreToken)
-    DisposableEffect(chapter?.chapterIndex) {
-        val chIdx = chapter?.chapterIndex
-        onDispose {
-            if (chIdx != null && latestRestored) {
-                vm.flushProgress(chIdx, latestProgress.first, latestProgress.second)
-            }
-        }
     }
 
     // 底部极细微状态字所需时间与电量
@@ -387,18 +293,262 @@ fun ReaderScreen(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.background),
     ) {
+        val density = LocalDensity.current
+        val fontFamily = LocalReaderFontFamily.current
+        val textMeasurer = rememberTextMeasurer(cacheSize = 128)
+        val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val contentWidthPx = with(density) { (maxWidth - 44.dp).coerceAtLeast(160.dp).toPx().toInt() }
+        val contentHeightPx = with(density) {
+            // 扣除顶部 28.dp、底部 (44.dp + navBottomPad) 与底部微状态栏安全余量 6.dp
+            (maxHeight - 28.dp - 44.dp - navBottomPad - 6.dp).coerceAtLeast(240.dp).toPx().toInt()
+        }
+
+        // 基于 TextMeasurer 的真实高度分页（仅在左右翻页模式计算；最后一页为章末导航 / 互动剧情选项）
+        val pages = remember(
+            chapter,
+            readingPrefs.pageMode,
+            readingPrefs.fontSizeSp,
+            readingPrefs.lineHeight,
+            readingPrefs.paragraphSpacingDp,
+            readingPrefs.indentFirstLine,
+            readingPrefs.smartPunctuation,
+            readingPrefs.displayMode,
+            contentWidthPx,
+            contentHeightPx,
+            density,
+            fontFamily,
+        ) {
+            if (chapter == null || readingPrefs.pageMode != PageMode.PAGED) {
+                emptyList()
+            } else {
+                paginateChapterMeasured(
+                    chapter = chapter,
+                    textMeasurer = textMeasurer,
+                    contentWidthPx = contentWidthPx,
+                    availableHeightPx = contentHeightPx,
+                    density = density,
+                    fontFamily = fontFamily,
+                    readingPrefs = readingPrefs,
+                )
+            }
+        }
+        val pagerState = rememberPagerState(pageCount = { (pages.size + 1).coerceAtLeast(1) })
+        var restoredToken by remember { mutableStateOf(0L) }
+
+        // 实时阅读段落锚点（切翻页模式与流式翻译重分页时保位不跳页）
+        var anchorBlockIndex by remember(chapter?.chapterIndex) {
+            mutableIntStateOf(uiState.initialParagraphIndex)
+        }
+        var anchorScrollOffset by remember(chapter?.chapterIndex) {
+            mutableIntStateOf(uiState.initialScrollOffset)
+        }
+        var isOnFooterPage by remember(chapter?.chapterIndex) { mutableStateOf(false) }
+        var syncedPageMode by remember(chapter?.chapterIndex) { mutableStateOf(readingPrefs.pageMode) }
+        var syncedPagesRef by remember(chapter?.chapterIndex) { mutableStateOf<List<MeasuredPage>?>(null) }
+
+        // 1) 开章初次精准恢复上次阅读位置
+        LaunchedEffect(uiState.restoreToken, uiState.isLoading) {
+            val token = uiState.restoreToken
+            val ch = uiState.chapter
+            if (token == 0L || ch == null || uiState.isLoading) return@LaunchedEffect
+            if (restoredToken == token) return@LaunchedEffect
+
+            anchorBlockIndex = uiState.initialParagraphIndex
+            anchorScrollOffset = uiState.initialScrollOffset
+            isOnFooterPage = false
+
+            if (readingPrefs.pageMode == PageMode.PAGED) {
+                if (pagerState.pageCount > 0) {
+                    val targetPage = findPageForBlockIndex(pages, anchorBlockIndex, pagerState.pageCount)
+                    pagerState.scrollToPage(targetPage)
+                }
+                syncedPagesRef = pages
+            } else {
+                val targetIdx = ch.blocks.indexOfFirst { it.index >= anchorBlockIndex }.let { idx ->
+                    if (idx >= 0) idx else ch.blocks.lastIndex.coerceAtLeast(0)
+                }
+                val safeOffset = anchorScrollOffset.coerceAtLeast(0)
+                listState.scrollToItem(targetIdx, safeOffset)
+                syncedPagesRef = null
+            }
+            syncedPageMode = readingPrefs.pageMode
+            restoredToken = token
+        }
+
+        // 2) 切换滚动 / 翻页模式时按当前实时 anchorBlockIndex 平滑定位，不回跳到进章旧位置
+        LaunchedEffect(readingPrefs.pageMode, chapter?.chapterIndex) {
+            val ch = chapter ?: return@LaunchedEffect
+            if (uiState.isLoading || uiState.restoreToken == 0L || restoredToken != uiState.restoreToken) return@LaunchedEffect
+            if (syncedPageMode == readingPrefs.pageMode) return@LaunchedEffect
+
+            val targetBlock = anchorBlockIndex
+            if (readingPrefs.pageMode == PageMode.PAGED) {
+                if (pagerState.pageCount > 0) {
+                    val targetPage = if (isOnFooterPage) {
+                        pages.size.coerceIn(0, pagerState.pageCount - 1)
+                    } else {
+                        findPageForBlockIndex(pages, targetBlock, pagerState.pageCount)
+                    }
+                    pagerState.scrollToPage(targetPage)
+                }
+                syncedPagesRef = pages
+            } else {
+                val targetIdx = ch.blocks.indexOfFirst { it.index >= targetBlock }.let { idx ->
+                    if (idx >= 0) idx else ch.blocks.lastIndex.coerceAtLeast(0)
+                }
+                listState.scrollToItem(targetIdx, 0)
+                syncedPagesRef = null
+            }
+            syncedPageMode = readingPrefs.pageMode
+        }
+
+        // 3) 流式翻译 / 字号排版引起 pages 重算时静默锚定当前段落，拖动翻页中不打断
+        LaunchedEffect(pages) {
+            if (readingPrefs.pageMode != PageMode.PAGED) return@LaunchedEffect
+            if (uiState.isLoading || uiState.restoreToken == 0L || restoredToken != uiState.restoreToken) return@LaunchedEffect
+            if (syncedPageMode != PageMode.PAGED) return@LaunchedEffect
+            if (syncedPagesRef === pages) return@LaunchedEffect
+
+            if (!pagerState.isScrollInProgress && pagerState.pageCount > 0) {
+                val targetPage = if (isOnFooterPage) {
+                    pages.size.coerceIn(0, pagerState.pageCount - 1)
+                } else {
+                    findPageForBlockIndex(pages, anchorBlockIndex, pagerState.pageCount)
+                }
+                if (pagerState.currentPage != targetPage) {
+                    pagerState.scrollToPage(targetPage)
+                }
+            }
+            syncedPagesRef = pages
+        }
+
+        // 物理音量键上下翻页
+        DisposableEffect(readingPrefs.volumeKeyPaging, readingPrefs.pageMode, chapter?.chapterIndex, pages.size) {
+            volumeDispatcher.handler = { direction ->
+                if (!readingPrefs.volumeKeyPaging || showControls) {
+                    false
+                } else {
+                    scope.launch {
+                        if (readingPrefs.pageMode == PageMode.PAGED) {
+                            val nextPage = pagerState.currentPage + direction
+                            if (nextPage in 0 until pagerState.pageCount) {
+                                pagerState.animateScrollToPage(nextPage)
+                            } else if (direction > 0 && chapter?.hasNext == true) {
+                                vm.openChapter(chapter.chapterIndex + 1)
+                            } else if (direction < 0 && chapter?.hasPrev == true) {
+                                vm.openChapter(chapter.chapterIndex - 1)
+                            }
+                        } else {
+                            val h = listState.layoutInfo.viewportSize.height.toFloat().coerceAtLeast(480f)
+                            listState.animateScrollBy(direction * h * 0.85f)
+                        }
+                    }
+                    true
+                }
+            }
+            onDispose { volumeDispatcher.handler = null }
+        }
+
+        // 当前可读进度（段落索引, 像素偏移, 百分比）—— 仅在位置恢复与重分页锚定完成后上报，防止初帧覆写
+        val currentProgress by remember(chapter, readingPrefs.pageMode, pages) {
+            derivedStateOf {
+                if (chapter == null || chapter.blocks.isEmpty()) {
+                    Triple(0, 0, 0f)
+                } else if (readingPrefs.pageMode == PageMode.PAGED) {
+                    val p = pagerState.currentPage
+                    val total = pagerState.pageCount.coerceAtLeast(1)
+                    val firstPara = pages.getOrNull(p)?.blocks?.firstOrNull()?.index
+                        ?: chapter.blocks.last().index
+                    Triple(firstPara, 0, ((p + 1).toFloat() / total).coerceIn(0f, 1f))
+                } else {
+                    val firstIdx = listState.firstVisibleItemIndex.coerceIn(0, chapter.blocks.lastIndex)
+                    val offset = listState.firstVisibleItemScrollOffset.coerceAtLeast(0)
+                    val blockIdx = chapter.blocks.getOrNull(firstIdx)?.index ?: 0
+                    val total = chapter.blocks.size.coerceAtLeast(1)
+                    Triple(blockIdx, offset, ((firstIdx + 1).toFloat() / total).coerceIn(0f, 1f))
+                }
+            }
+        }
+
+        val isPositionSynced = !uiState.isLoading &&
+            uiState.restoreToken != 0L &&
+            restoredToken == uiState.restoreToken &&
+            syncedPageMode == readingPrefs.pageMode &&
+            (readingPrefs.pageMode != PageMode.PAGED || syncedPagesRef === pages)
+
+        LaunchedEffect(currentProgress, isPositionSynced) {
+            if (isPositionSynced) {
+                anchorBlockIndex = currentProgress.first
+                anchorScrollOffset = currentProgress.second
+                isOnFooterPage = readingPrefs.pageMode == PageMode.PAGED && pagerState.currentPage >= pages.size
+                vm.reportScrollProgress(currentProgress.first, currentProgress.second, currentProgress.third)
+            }
+        }
+
+        val latestAnchorBlock by rememberUpdatedState(anchorBlockIndex)
+        val latestAnchorOffset by rememberUpdatedState(anchorScrollOffset)
+        val latestRestored by rememberUpdatedState(!uiState.isLoading && uiState.restoreToken != 0L && restoredToken == uiState.restoreToken)
+        DisposableEffect(chapter?.chapterIndex) {
+            val chIdx = chapter?.chapterIndex
+            onDispose {
+                if (chIdx != null && latestRestored) {
+                    vm.flushProgress(chIdx, latestAnchorBlock, latestAnchorOffset)
+                }
+            }
+        }
+
+        // 左右翻页模式统一点击区域分发：左 28% 上一页/章 · 右 28% 下一页/章 · 中 44% 展开原文/缩放图/呼出控制板
+        val latestHandlePagedTap by rememberUpdatedState(
+            newValue = { globalX: Float, tappedText: ContentBlock.Text?, tappedImage: ContentBlock.Image? ->
+                val ch = chapter
+                if (ch != null) {
+                    when {
+                        globalX < containerWidthPx * 0.28f -> {
+                            scope.launch {
+                                if (pagerState.currentPage > 0) {
+                                    pagerState.animateScrollToPage(pagerState.currentPage - 1)
+                                } else if (ch.hasPrev) {
+                                    vm.openChapter(ch.chapterIndex - 1)
+                                }
+                            }
+                        }
+                        globalX > containerWidthPx * 0.72f -> {
+                            scope.launch {
+                                if (pagerState.currentPage < pagerState.pageCount - 1) {
+                                    pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                                } else if (ch.hasNext) {
+                                    vm.openChapter(ch.chapterIndex + 1)
+                                }
+                            }
+                        }
+                        else -> {
+                            when {
+                                tappedImage != null -> zoomedImage = tappedImage
+                                tappedText != null &&
+                                    readingPrefs.displayMode == DisplayMode.TRANSLATED &&
+                                    !tappedText.translation.isNullOrBlank() &&
+                                    tappedText.kind == TextKind.BODY -> {
+                                    vm.toggleOriginalExpanded(tappedText.index)
+                                }
+                                else -> showControls = !showControls
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
         if (uiState.isLoading || chapter == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = palette.accent)
             }
         } else {
-            val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-
             // 正文阅读区
             if (readingPrefs.pageMode == PageMode.SCROLL) {
                 LazyColumn(
@@ -418,6 +568,7 @@ fun ReaderScreen(
                             readingPrefs = readingPrefs,
                             previewText = uiState.previewMap[block.index],
                             isOriginalExpanded = block.index in uiState.expandedOriginalIndices,
+                            isPagedMode = false,
                             onTapText = { textBlock ->
                                 if (readingPrefs.displayMode == DisplayMode.TRANSLATED &&
                                     !textBlock.translation.isNullOrBlank() &&
@@ -444,88 +595,83 @@ fun ReaderScreen(
                     }
                 }
             } else {
-                // 左右点击或滑动翻页模式
-                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                    val widthPx = with(LocalDensity.current) { maxWidth.toPx() }
-                    HorizontalPager(
-                        state = pagerState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(pages.size, chapter.chapterIndex) {
-                                detectTapGestures { offset ->
-                                    when {
-                                        offset.x < widthPx * 0.28f -> {
-                                            scope.launch {
-                                                if (pagerState.currentPage > 0) {
-                                                    pagerState.animateScrollToPage(pagerState.currentPage - 1)
-                                                } else if (chapter.hasPrev) {
-                                                    vm.openChapter(chapter.chapterIndex - 1)
-                                                }
-                                            }
-                                        }
-                                        offset.x > widthPx * 0.72f -> {
-                                            scope.launch {
-                                                if (pagerState.currentPage < pagerState.pageCount - 1) {
-                                                    pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                                                } else if (chapter.hasNext) {
-                                                    vm.openChapter(chapter.chapterIndex + 1)
-                                                }
-                                            }
-                                        }
-                                        else -> showControls = !showControls
-                                    }
-                                }
-                            },
-                    ) { pageIdx ->
-                        if (pageIdx < pages.size) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(
-                                        start = 22.dp,
-                                        end = 22.dp,
-                                        top = 28.dp,
-                                        bottom = 44.dp + navBottomPad,
-                                    ),
-                                verticalArrangement = Arrangement.spacedBy(readingPrefs.paragraphSpacingDp.dp),
-                            ) {
-                                pages[pageIdx].forEach { block ->
-                                    ReaderBlockItem(
-                                        block = block,
-                                        readingPrefs = readingPrefs,
-                                        previewText = uiState.previewMap[block.index],
-                                        isOriginalExpanded = block.index in uiState.expandedOriginalIndices,
-                                        onTapText = { textBlock ->
-                                            if (readingPrefs.displayMode == DisplayMode.TRANSLATED &&
-                                                !textBlock.translation.isNullOrBlank() &&
-                                                textBlock.kind == TextKind.BODY
-                                            ) {
-                                                vm.toggleOriginalExpanded(textBlock.index)
-                                            } else {
-                                                showControls = !showControls
-                                            }
-                                        },
-                                        onLongPressText = { actionTargetBlock = it },
-                                        onTapImage = { zoomedImage = it },
-                                    )
-                                }
+                // 左右点击或滑动翻页模式（全屏空白区 + 段落内容区均走统一左28%/中44%/右28%分发，零冲突）
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                latestHandlePagedTap(offset.x, null, null)
                             }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(24.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                ChapterFooterSection(
-                                    chapter = chapter,
-                                    onChoiceClick = { choice -> vm.openChoice(choice) },
-                                    onPrev = { if (chapter.hasPrev) vm.openChapter(chapter.chapterIndex - 1) },
-                                    onCatalog = { onOpenDetail(bookId) },
-                                    onNext = { if (chapter.hasNext) vm.openChapter(chapter.chapterIndex + 1) },
+                        },
+                ) { pageIdx ->
+                    if (pageIdx < pages.size) {
+                        val page = pages[pageIdx]
+                        val hasExpandedOriginal = page.blocks.any { it.index in uiState.expandedOriginalIndices }
+                        val pageColumnModifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (page.needsVerticalScroll || hasExpandedOriginal) {
+                                    Modifier.verticalScroll(rememberScrollState())
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(
+                                start = 22.dp,
+                                end = 22.dp,
+                                top = 28.dp,
+                                bottom = 44.dp + navBottomPad,
+                            )
+
+                        Column(
+                            modifier = pageColumnModifier,
+                            verticalArrangement = Arrangement.spacedBy(readingPrefs.paragraphSpacingDp.dp),
+                        ) {
+                            page.blocks.forEach { block ->
+                                ReaderBlockItem(
+                                    block = block,
+                                    readingPrefs = readingPrefs,
+                                    previewText = uiState.previewMap[block.index],
+                                    isOriginalExpanded = block.index in uiState.expandedOriginalIndices,
+                                    isPagedMode = true,
+                                    onPagedTapAt = { globalX ->
+                                        latestHandlePagedTap(
+                                            globalX,
+                                            block as? ContentBlock.Text,
+                                            block as? ContentBlock.Image,
+                                        )
+                                    },
+                                    onTapText = { textBlock ->
+                                        if (readingPrefs.displayMode == DisplayMode.TRANSLATED &&
+                                            !textBlock.translation.isNullOrBlank() &&
+                                            textBlock.kind == TextKind.BODY
+                                        ) {
+                                            vm.toggleOriginalExpanded(textBlock.index)
+                                        } else {
+                                            showControls = !showControls
+                                        }
+                                    },
+                                    onLongPressText = { actionTargetBlock = it },
+                                    onTapImage = { zoomedImage = it },
                                 )
                             }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ChapterFooterSection(
+                                chapter = chapter,
+                                onChoiceClick = { choice -> vm.openChoice(choice) },
+                                onPrev = { if (chapter.hasPrev) vm.openChapter(chapter.chapterIndex - 1) },
+                                onCatalog = { onOpenDetail(bookId) },
+                                onNext = { if (chapter.hasNext) vm.openChapter(chapter.chapterIndex + 1) },
+                            )
                         }
                     }
                 }
@@ -712,10 +858,18 @@ fun ReaderScreen(
                         if (readingPrefs.pageMode == PageMode.PAGED) {
                             val targetPage = ((pagerState.pageCount - 1) * targetFraction).toInt()
                                 .coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
+                            isOnFooterPage = targetPage >= pages.size
+                            pages.getOrNull(targetPage)?.blocks?.firstOrNull()?.index?.let {
+                                anchorBlockIndex = it
+                            }
                             pagerState.scrollToPage(targetPage)
                         } else {
                             val targetItem = ((chapter.blocks.size - 1) * targetFraction).toInt()
                                 .coerceIn(0, (chapter.blocks.size - 1).coerceAtLeast(0))
+                            chapter.blocks.getOrNull(targetItem)?.index?.let {
+                                anchorBlockIndex = it
+                            }
+                            anchorScrollOffset = 0
                             listState.scrollToItem(targetItem, 0)
                         }
                     }
@@ -883,23 +1037,45 @@ fun ReaderScreen(
         )
     }
 
-    // 全书统一修改角色译名弹窗（支持一键点选本段出现的专有名词与已有词条）
+    // 全书统一修改角色译名弹窗（支持安全预览、旧译名自动带出/手填、例句核对与一键撤销）
     renamingBlock?.let { block ->
         val candidates = remember(block.original, uiState.glossaryEntries) {
             extractTermCandidatesFromParagraph(block.original, uiState.glossaryEntries)
         }
         var originalTerm by remember(block) { mutableStateOf(candidates.firstOrNull()?.first ?: "") }
-        var newTranslation by remember(block) { mutableStateOf(candidates.firstOrNull()?.second ?: "") }
+        var oldTranslation by remember(block) { mutableStateOf(candidates.firstOrNull()?.second ?: "") }
+        var newTranslation by remember(block) { mutableStateOf("") }
+        var isPreviewLoading by remember(block) { mutableStateOf(false) }
+        var previewResult by remember(block) { mutableStateOf<RenamePreview?>(null) }
+        var previewError by remember(block) { mutableStateOf<String?>(null) }
+
+        val matchedGlossary = remember(originalTerm, uiState.glossaryEntries) {
+            val clean = originalTerm.trim()
+            if (clean.isEmpty()) null else uiState.glossaryEntries.firstOrNull { it.original.equals(clean, ignoreCase = true) }
+        }
+
         AlertDialog(
             onDismissRequest = { renamingBlock = null },
             title = { Text("全书统一角色 / 名词译名") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
                         text = "原文参考：${block.original.take(110)}",
                         fontSize = 12.sp,
                         color = palette.textSecondary,
                     )
+                    if (!block.translation.isNullOrBlank()) {
+                        Text(
+                            text = "当前译文：${block.translation.take(110)}",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary,
+                        )
+                    }
                     if (candidates.isNotEmpty()) {
                         Text(
                             text = "点选句中人名/名词快速填入：",
@@ -912,7 +1088,9 @@ fun ReaderScreen(
                                     selected = originalTerm.equals(orig, ignoreCase = true),
                                     onClick = {
                                         originalTerm = orig
-                                        if (existingZh.isNotBlank()) newTranslation = existingZh
+                                        oldTranslation = existingZh
+                                        previewResult = null
+                                        previewError = null
                                     },
                                     label = {
                                         Text(
@@ -926,28 +1104,214 @@ fun ReaderScreen(
                     }
                     OutlinedTextField(
                         value = originalTerm,
-                        onValueChange = { originalTerm = it },
+                        onValueChange = {
+                            originalTerm = it
+                            val hit = uiState.glossaryEntries.firstOrNull { g -> g.original.equals(it.trim(), ignoreCase = true) }
+                            if (hit != null) {
+                                oldTranslation = hit.translation
+                            }
+                            previewResult = null
+                            previewError = null
+                        },
                         label = { Text("外文原名（例如 Kael）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
+                        value = oldTranslation,
+                        onValueChange = {
+                            oldTranslation = it
+                            previewResult = null
+                            previewError = null
+                        },
+                        label = { Text("旧译名（当前译文中要替换的写法）") },
+                        supportingText = {
+                            Text(
+                                text = if (matchedGlossary != null) {
+                                    "已自动带出词典原译名「${matchedGlossary.translation}」，也可按需修改"
+                                } else {
+                                    "新候选词请填入本段当前译文里的旧称呼，以安全替换已译章节"
+                                },
+                                fontSize = 11.sp,
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
                         value = newTranslation,
-                        onValueChange = { newTranslation = it },
+                        onValueChange = {
+                            newTranslation = it
+                            previewResult = null
+                            previewError = null
+                        },
                         label = { Text("统一改成的中文译名") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+
+                    if (isPreviewLoading) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = palette.accent,
+                            )
+                            Text("正在扫描全书已译章节与安全匹配…", fontSize = 12.sp, color = palette.textSecondary)
+                        }
+                    }
+
+                    previewError?.let { err ->
+                        Text(text = err, fontSize = 12.sp, color = palette.quoteBar)
+                    }
+
+                    previewResult?.let { preview ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.surfaceVariant.copy(alpha = 0.72f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        append("预览结果：命中 ${preview.matchedBlockCount} 处正文段落")
+                                        if (preview.matchedChapterTitleCount > 0) {
+                                            append(" · ${preview.matchedChapterTitleCount} 个章节标题")
+                                        }
+                                        if (preview.worldviewMatched) {
+                                            append(" · 世界观设定集")
+                                        }
+                                    },
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                )
+                                if (preview.skippedNonOriginalCount > 0) {
+                                    Text(
+                                        text = "已安全跳过 ${preview.skippedNonOriginalCount} 处原文不含「${preview.original}」的无关段落，防止误替",
+                                        fontSize = 11.5.sp,
+                                        color = palette.accent,
+                                    )
+                                }
+                                if (preview.totalHits == 0) {
+                                    Text(
+                                        text = if (oldTranslation.isBlank() && preview.oldTranslation.isBlank()) {
+                                            "未填写旧译名，确认后仅会存入本书词典；如需替换已译章节请先填写上方「旧译名」。"
+                                        } else {
+                                            "未在已译章节中命中需替换的段落（确认后仍会更新本书词典，后续新译自动生效）。"
+                                        },
+                                        fontSize = 11.5.sp,
+                                        color = palette.textSecondary,
+                                    )
+                                }
+                                if (preview.sampleSnippets.isNotEmpty()) {
+                                    HorizontalDivider(color = palette.divider)
+                                    Text(
+                                        text = "替换前后例句预览：",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textSecondary,
+                                    )
+                                    preview.sampleSnippets.take(3).forEach { snippet ->
+                                        Text(
+                                            text = "• $snippet",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = palette.textPrimary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        vm.renameTermAcrossBook(originalTerm.trim(), newTranslation.trim())
-                        renamingBlock = null
-                    },
-                    enabled = originalTerm.isNotBlank() && newTranslation.isNotBlank(),
-                ) { Text("全书统一") }
+                val preview = previewResult
+                if (preview == null) {
+                    TextButton(
+                        onClick = {
+                            isPreviewLoading = true
+                            previewError = null
+                            scope.launch {
+                                runCatching {
+                                    vm.previewRename(
+                                        original = originalTerm.trim(),
+                                        oldTranslation = oldTranslation.trim().ifBlank { null },
+                                        newTranslation = newTranslation.trim(),
+                                    )
+                                }.onSuccess { res ->
+                                    previewResult = res
+                                    if (oldTranslation.isBlank() && res.oldTranslation.isNotBlank()) {
+                                        oldTranslation = res.oldTranslation
+                                    }
+                                }.onFailure { err ->
+                                    previewError = "预览失败：${err.message ?: "未知错误"}"
+                                }
+                                isPreviewLoading = false
+                            }
+                        },
+                        enabled = originalTerm.isNotBlank() && newTranslation.isNotBlank() && !isPreviewLoading,
+                    ) { Text("预览并统一") }
+                } else {
+                    Button(
+                        onClick = {
+                            val orig = originalTerm.trim()
+                            val oldZh = oldTranslation.trim().ifBlank { null }
+                            val newZh = newTranslation.trim()
+                            renamingBlock = null
+                            vm.applySafeRename(
+                                original = orig,
+                                oldTranslation = oldZh,
+                                newTranslation = newZh,
+                            ) { result ->
+                                scope.launch {
+                                    val summary = buildString {
+                                        append("已将「$orig」统一为「$newZh」")
+                                        if (result.totalReplaced > 0) {
+                                            append("（同步 ${result.totalReplaced} 处")
+                                            if (result.skippedNonOriginalCount > 0) {
+                                                append("，跳过 ${result.skippedNonOriginalCount} 处无关段")
+                                            }
+                                            append("）")
+                                        } else {
+                                            append("（已记入本书词典）")
+                                        }
+                                    }
+                                    val undoId = result.undoId
+                                    if (!undoId.isNullOrBlank() && result.totalReplaced > 0) {
+                                        val action = snackbarHostState.showSnackbar(
+                                            message = summary,
+                                            actionLabel = "撤销",
+                                            duration = SnackbarDuration.Long,
+                                        )
+                                        if (action == SnackbarResult.ActionPerformed) {
+                                            vm.undoRename(undoId) { restored ->
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("已撤销本次统一改名（恢复 $restored 处）")
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        snackbarHostState.showSnackbar(summary)
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent,
+                        ),
+                    ) {
+                        Text(if (preview.totalHits > 0) "确认统一 (${preview.totalHits}处)" else "确认存入词典")
+                    }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { renamingBlock = null }) { Text("取消") }
@@ -1037,15 +1401,34 @@ private fun ReaderBlockItem(
     readingPrefs: ReadingPrefs,
     previewText: String?,
     isOriginalExpanded: Boolean,
+    isPagedMode: Boolean = false,
+    onPagedTapAt: ((globalX: Float) -> Unit)? = null,
     onTapText: (ContentBlock.Text) -> Unit,
     onLongPressText: (ContentBlock.Text) -> Unit,
     onTapImage: (ContentBlock.Image) -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
     val fontFamily = LocalReaderFontFamily.current
+    val latestBlock by rememberUpdatedState(block)
+    val latestOnPagedTapAt by rememberUpdatedState(onPagedTapAt)
+    val latestOnLongPressText by rememberUpdatedState(onLongPressText)
 
     when (block) {
         is ContentBlock.Image -> {
+            var imgLeftPx by remember { mutableFloatStateOf(0f) }
+            val imageTapModifier = if (isPagedMode && onPagedTapAt != null) {
+                Modifier
+                    .onGloballyPositioned { coords -> imgLeftPx = coords.positionInRoot().x }
+                    .pointerInput(isPagedMode) {
+                        detectTapGestures(
+                            onTap = { localOffset ->
+                                latestOnPagedTapAt?.invoke(imgLeftPx + localOffset.x)
+                            },
+                        )
+                    }
+            } else {
+                Modifier.clickable { onTapImage(block) }
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1059,7 +1442,7 @@ private fun ReaderBlockItem(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { onTapImage(block) },
+                        .then(imageTapModifier),
                 )
                 if (!block.caption.isNullOrBlank()) {
                     Spacer(Modifier.height(6.dp))
@@ -1074,6 +1457,23 @@ private fun ReaderBlockItem(
 
         is ContentBlock.Text -> {
             if (block.kind == TextKind.DIVIDER) {
+                var divLeftPx by remember { mutableFloatStateOf(0f) }
+                val dividerTapModifier = if (isPagedMode && onPagedTapAt != null) {
+                    Modifier
+                        .onGloballyPositioned { coords -> divLeftPx = coords.positionInRoot().x }
+                        .pointerInput(isPagedMode) {
+                            detectTapGestures(
+                                onTap = { localOffset ->
+                                    latestOnPagedTapAt?.invoke(divLeftPx + localOffset.x)
+                                },
+                            )
+                        }
+                } else {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { onTapText(block) }
+                }
                 Text(
                     text = "✦   ✦   ✦",
                     fontSize = 14.sp,
@@ -1082,10 +1482,7 @@ private fun ReaderBlockItem(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 10.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { onTapText(block) },
+                        .then(dividerTapModifier),
                 )
                 return
             }
@@ -1112,15 +1509,33 @@ private fun ReaderBlockItem(
                 }
             }
 
+            var itemLeftPx by remember { mutableFloatStateOf(0f) }
+            val blockGestureModifier = if (isPagedMode && onPagedTapAt != null) {
+                Modifier
+                    .onGloballyPositioned { coords -> itemLeftPx = coords.positionInRoot().x }
+                    .pointerInput(isPagedMode) {
+                        detectTapGestures(
+                            onLongPress = {
+                                (latestBlock as? ContentBlock.Text)?.let { latestOnLongPressText(it) }
+                            },
+                            onTap = { localOffset ->
+                                latestOnPagedTapAt?.invoke(itemLeftPx + localOffset.x)
+                            },
+                        )
+                    }
+            } else {
+                Modifier.combinedClickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { onTapText(block) },
+                    onLongClick = { onLongPressText(block) },
+                )
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .combinedClickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onTapText(block) },
-                        onLongClick = { onLongPressText(block) },
-                    ),
+                    .then(blockGestureModifier),
             ) {
                 when (readingPrefs.displayMode) {
                     DisplayMode.ORIGINAL -> {
@@ -1526,15 +1941,22 @@ private fun ReaderControlSheet(
                 }
             }
 
-            // 字号与行距滑块
+            // 字号与行距滑块（拖动仅本地预览标签，松手 onValueChangeFinished 才加密写盘防卡顿）
+            var localFontSize by remember(readingPrefs.fontSizeSp) { mutableFloatStateOf(readingPrefs.fontSizeSp) }
+            var localLineHeight by remember(readingPrefs.lineHeight) { mutableFloatStateOf(readingPrefs.lineHeight) }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("字号 ${readingPrefs.fontSizeSp.toInt()}", fontSize = 12.5.sp, color = palette.textSecondary, modifier = Modifier.width(64.dp))
+                Text("字号 ${localFontSize.toInt()}", fontSize = 12.5.sp, color = palette.textSecondary, modifier = Modifier.width(64.dp))
                 Slider(
-                    value = readingPrefs.fontSizeSp,
-                    onValueChange = { v -> onUpdateReading { it.copy(fontSizeSp = v) } },
+                    value = localFontSize,
+                    onValueChange = { localFontSize = it },
+                    onValueChangeFinished = {
+                        val committed = localFontSize
+                        onUpdateReading { it.copy(fontSizeSp = committed) }
+                    },
                     valueRange = 14f..32f,
                     modifier = Modifier.weight(1f),
                 )
@@ -1543,10 +1965,14 @@ private fun ReaderControlSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("行距 ${String.format(Locale.US, "%.1f", readingPrefs.lineHeight)}", fontSize = 12.5.sp, color = palette.textSecondary, modifier = Modifier.width(64.dp))
+                Text("行距 ${String.format(Locale.US, "%.1f", localLineHeight)}", fontSize = 12.5.sp, color = palette.textSecondary, modifier = Modifier.width(64.dp))
                 Slider(
-                    value = readingPrefs.lineHeight,
-                    onValueChange = { v -> onUpdateReading { it.copy(lineHeight = v) } },
+                    value = localLineHeight,
+                    onValueChange = { localLineHeight = it },
+                    onValueChangeFinished = {
+                        val committed = localLineHeight
+                        onUpdateReading { it.copy(lineHeight = committed) }
+                    },
                     valueRange = 1.4f..2.4f,
                     modifier = Modifier.weight(1f),
                 )
@@ -1645,53 +2071,172 @@ private fun ReaderControlSheet(
     }
 }
 
-/** 按屏幕与字号动态字数预算对章节切分预览页（用于左右翻页模式） */
-private fun paginateChapter(
+private data class MeasuredPage(
+    val blocks: List<ContentBlock>,
+    val needsVerticalScroll: Boolean = false,
+)
+
+private fun findPageForBlockIndex(
+    pages: List<MeasuredPage>,
+    blockIndex: Int,
+    pageCount: Int,
+): Int {
+    if (pages.isEmpty() || pageCount <= 0) return 0
+    val found = pages.indexOfFirst { page ->
+        page.blocks.any { it.index >= blockIndex }
+    }
+    val resolved = if (found >= 0) found else (pages.size - 1).coerceAtLeast(0)
+    return resolved.coerceIn(0, pageCount - 1)
+}
+
+/** 基于 TextMeasurer 真实高度测量对章节进行分页（用于左右翻页模式） */
+private fun paginateChapterMeasured(
     chapter: ChapterContent,
-    maxCharsPerPage: Int = 520,
-    displayMode: DisplayMode = DisplayMode.TRANSLATED,
-): List<List<ContentBlock>> {
-    val pages = mutableListOf<List<ContentBlock>>()
+    textMeasurer: TextMeasurer,
+    contentWidthPx: Int,
+    availableHeightPx: Int,
+    density: Density,
+    fontFamily: FontFamily,
+    readingPrefs: ReadingPrefs,
+): List<MeasuredPage> {
+    if (chapter.blocks.isEmpty()) return emptyList()
+
+    val safeWidthPx = contentWidthPx.coerceAtLeast(100)
+    val safeHeightPx = availableHeightPx.coerceAtLeast(160)
+    val paragraphSpacingPx = with(density) { readingPrefs.paragraphSpacingDp.dp.toPx().toInt() }
+    val dividerPadPx = with(density) { 20.dp.toPx().toInt() }
+    val bilingualSpacerPx = with(density) { 6.dp.toPx().toInt() }
+    val backupDotPx = with(density) { 10.dp.toPx().toInt() }
+    val quoteBarPx = with(density) { 13.dp.toPx().toInt() }
+
+    val bodyStyle = TextStyle(
+        fontFamily = fontFamily,
+        fontSize = readingPrefs.fontSizeSp.sp,
+        lineHeight = (readingPrefs.fontSizeSp * readingPrefs.lineHeight).sp,
+        fontWeight = FontWeight.Normal,
+        textAlign = TextAlign.Start,
+    )
+    val headingStyle = TextStyle(
+        fontFamily = fontFamily,
+        fontSize = (readingPrefs.fontSizeSp + 3f).sp,
+        lineHeight = ((readingPrefs.fontSizeSp + 3f) * 1.45f).sp,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+    )
+    val origFontSp = (readingPrefs.fontSizeSp - 2f).coerceAtLeast(13f)
+    val origLineHeightSp = origFontSp * 1.6f
+    val bilingualOrigBodyStyle = TextStyle(
+        fontFamily = fontFamily,
+        fontSize = origFontSp.sp,
+        lineHeight = origLineHeightSp.sp,
+        fontWeight = FontWeight.Normal,
+        textAlign = TextAlign.Start,
+    )
+    val bilingualOrigHeadingStyle = TextStyle(
+        fontFamily = fontFamily,
+        fontSize = origFontSp.sp,
+        lineHeight = origLineHeightSp.sp,
+        fontWeight = FontWeight.SemiBold,
+        textAlign = TextAlign.Center,
+    )
+    val dividerHeightPx = textMeasurer.measure(
+        text = "✦   ✦   ✦",
+        style = TextStyle(fontSize = 14.sp, textAlign = TextAlign.Center),
+        constraints = Constraints(maxWidth = safeWidthPx),
+    ).size.height + dividerPadPx
+
+    fun measureTextHeight(text: String, style: TextStyle, widthPx: Int): Int {
+        if (text.isEmpty()) return 0
+        return textMeasurer.measure(
+            text = text,
+            style = style,
+            constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)),
+        ).size.height
+    }
+
+    val pages = mutableListOf<MeasuredPage>()
     var current = mutableListOf<ContentBlock>()
-    var charCount = 0
+    var usedHeightPx = 0
 
     for (block in chapter.blocks) {
         when (block) {
             is ContentBlock.Image -> {
                 if (current.isNotEmpty()) {
-                    pages.add(current)
+                    pages.add(MeasuredPage(current, needsVerticalScroll = false))
                     current = mutableListOf()
-                    charCount = 0
+                    usedHeightPx = 0
                 }
-                pages.add(listOf(block))
+                pages.add(MeasuredPage(listOf(block), needsVerticalScroll = true))
             }
+
             is ContentBlock.Text -> {
-                val len = when (displayMode) {
-                    DisplayMode.BILINGUAL -> {
-                        val origWeight = (block.original.length * 0.55f).toInt()
-                        val zhWeight = block.translation?.length ?: 0
-                        (origWeight + zhWeight + 28).coerceAtLeast(40)
+                val blockHeightPx = if (block.kind == TextKind.DIVIDER) {
+                    dividerHeightPx
+                } else {
+                    val isHeading = block.kind == TextKind.HEADING
+                    val mainStyle = if (isHeading) headingStyle else bodyStyle
+                    val formattedZh = block.translation?.let {
+                        ChineseTypesetter.format(
+                            text = it,
+                            indentFirstLine = readingPrefs.indentFirstLine,
+                            smartPunctuation = readingPrefs.smartPunctuation,
+                            isBody = !isHeading,
+                        )
                     }
-                    DisplayMode.ORIGINAL -> {
-                        ((block.original.length * 0.55f).toInt() + 20).coerceAtLeast(28)
-                    }
-                    DisplayMode.TRANSLATED -> {
-                        val shown = block.translation ?: block.original
-                        val weight = if (block.translation != null) shown.length else (shown.length * 0.58f).toInt()
-                        (weight + 22).coerceAtLeast(28)
+                    when (readingPrefs.displayMode) {
+                        DisplayMode.ORIGINAL -> {
+                            measureTextHeight(block.original, mainStyle, safeWidthPx)
+                        }
+                        DisplayMode.TRANSLATED -> {
+                            val shown = formattedZh ?: block.original
+                            val textW = if (formattedZh != null && block.viaBackup) {
+                                (safeWidthPx - backupDotPx).coerceAtLeast(80)
+                            } else {
+                                safeWidthPx
+                            }
+                            measureTextHeight(shown, mainStyle, textW)
+                        }
+                        DisplayMode.BILINGUAL -> {
+                            val origStyle = if (isHeading) bilingualOrigHeadingStyle else bilingualOrigBodyStyle
+                            val origH = measureTextHeight(block.original, origStyle, safeWidthPx)
+                            if (formattedZh != null) {
+                                val zhW = if (!isHeading) {
+                                    (safeWidthPx - quoteBarPx).coerceAtLeast(80)
+                                } else {
+                                    safeWidthPx
+                                }
+                                val zhH = measureTextHeight(formattedZh, mainStyle, zhW)
+                                origH + bilingualSpacerPx + zhH
+                            } else {
+                                origH
+                            }
+                        }
                     }
                 }
-                if (current.isNotEmpty() && charCount + len > maxCharsPerPage) {
-                    pages.add(current)
+
+                val spacingNeeded = if (current.isEmpty()) 0 else paragraphSpacingPx
+                if (current.isNotEmpty() && usedHeightPx + spacingNeeded + blockHeightPx > safeHeightPx) {
+                    pages.add(MeasuredPage(current, needsVerticalScroll = false))
                     current = mutableListOf()
-                    charCount = 0
+                    usedHeightPx = 0
                 }
+
+                val addedSpacing = if (current.isEmpty()) 0 else paragraphSpacingPx
                 current.add(block)
-                charCount += len
+                usedHeightPx += addedSpacing + blockHeightPx
+
+                // 极端超长单段独自超出整屏高度时：单独成页并仅对该页开启纵向滚动
+                if (current.size == 1 && blockHeightPx > safeHeightPx) {
+                    pages.add(MeasuredPage(current, needsVerticalScroll = true))
+                    current = mutableListOf()
+                    usedHeightPx = 0
+                }
             }
         }
     }
-    if (current.isNotEmpty()) pages.add(current)
+    if (current.isNotEmpty()) {
+        pages.add(MeasuredPage(current, needsVerticalScroll = false))
+    }
     return pages
 }
 
@@ -1726,8 +2271,12 @@ private fun extractTermCandidatesFromParagraph(
     return out.values.take(10).toList()
 }
 
+private val clockFormatterThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+}
+
 private fun formatClock(): String =
-    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+    (clockFormatterThreadLocal.get() ?: SimpleDateFormat("HH:mm", Locale.getDefault())).format(Date())
 
 private fun readBatteryPercent(context: Context): Int {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return 100
@@ -1735,22 +2284,94 @@ private fun readBatteryPercent(context: Context): Int {
     return if (lvl in 1..100) lvl else 100
 }
 
-private fun copyFontToPrivateDir(context: Context, uri: Uri): Pair<String, String>? {
-    return runCatching {
+private const val MAX_CUSTOM_FONT_BYTES = 60L * 1024L * 1024L
+
+private fun hasValidFontMagicHeader(header: ByteArray): Boolean {
+    if (header.size < 4) return false
+    val isTtf = header[0] == 0x00.toByte() && header[1] == 0x01.toByte() && header[2] == 0x00.toByte() && header[3] == 0x00.toByte()
+    val isOtf = header[0] == 'O'.code.toByte() && header[1] == 'T'.code.toByte() && header[2] == 'T'.code.toByte() && header[3] == 'O'.code.toByte()
+    val isTrue = header[0] == 't'.code.toByte() && header[1] == 'r'.code.toByte() && header[2] == 'u'.code.toByte() && header[3] == 'e'.code.toByte()
+    val isTtc = header[0] == 't'.code.toByte() && header[1] == 't'.code.toByte() && header[2] == 'c'.code.toByte() && header[3] == 'f'.code.toByte()
+    return isTtf || isOtf || isTrue || isTtc
+}
+
+private suspend fun copyFontToPrivateDir(context: Context, uri: Uri): Pair<String, String>? = withContext(Dispatchers.IO) {
+    var tempFile: File? = null
+    try {
         val fontsDir = File(context.filesDir, "fonts").apply { mkdirs() }
         var displayName = "自定义字体.ttf"
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        var declaredSize = -1L
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
             if (cursor.moveToFirst()) {
-                displayName = cursor.getString(0) ?: displayName
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0) {
+                    displayName = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: displayName
+                }
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    declaredSize = cursor.getLong(sizeIdx)
+                }
             }
         }
+        if (declaredSize > MAX_CUSTOM_FONT_BYTES) return@withContext null
+
         val safeName = displayName.replace(Regex("""[^A-Za-z0-9._\-\u4e00-\u9fa5]"""), "_")
-        val dest = File(fontsDir, safeName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            dest.outputStream().use { output -> input.copyTo(output) }
-        } ?: return null
-        dest.absolutePath to displayName.substringBeforeLast('.')
-    }.getOrNull()
+        val staged = File(fontsDir, "staging_${System.currentTimeMillis()}_$safeName")
+        tempFile = staged
+
+        var totalBytes = 0L
+        var exceededLimit = false
+        val opened = context.contentResolver.openInputStream(uri)?.use { input ->
+            staged.outputStream().use { output ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    totalBytes += read
+                    if (totalBytes > MAX_CUSTOM_FONT_BYTES) {
+                        exceededLimit = true
+                        break
+                    }
+                    output.write(buffer, 0, read)
+                }
+            }
+            true
+        } ?: false
+
+        if (!opened || exceededLimit || totalBytes < 4L || totalBytes > MAX_CUSTOM_FONT_BYTES) {
+            staged.delete()
+            return@withContext null
+        }
+
+        val header = ByteArray(4)
+        val headerRead = staged.inputStream().use { it.read(header) }
+        if (headerRead < 4 || !hasValidFontMagicHeader(header)) {
+            staged.delete()
+            return@withContext null
+        }
+
+        val validated = runCatching { AndroidTypeface.createFromFile(staged) }.getOrNull()
+        if (validated == null) {
+            staged.delete()
+            return@withContext null
+        }
+
+        val dest = File(fontsDir, "${System.currentTimeMillis()}_$safeName")
+        val finalFile = if (staged.renameTo(dest)) dest else staged
+        finalFile.absolutePath to displayName.substringBeforeLast('.')
+    } catch (ce: CancellationException) {
+        tempFile?.delete()
+        throw ce
+    } catch (_: Throwable) {
+        tempFile?.delete()
+        null
+    }
 }
 
 @Composable

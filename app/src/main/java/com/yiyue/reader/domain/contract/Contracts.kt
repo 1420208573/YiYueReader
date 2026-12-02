@@ -18,6 +18,8 @@ import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PageAnalysis
 import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.ReaderTarget
+import com.yiyue.reader.domain.model.RenameApplyResult
+import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TranslationEvent
 import com.yiyue.reader.domain.model.UpdateCheckResult
 import com.yiyue.reader.domain.model.UsageStats
@@ -119,6 +121,25 @@ interface GlossaryRepository {
 
     /** 修改某个原名的译名并同步替换全书已缓存译文，返回受影响段落数 */
     suspend fun renameAcrossBook(bookId: String, original: String, newTranslation: String): Int
+
+    /** 预览全书安全改译名（核对原文命中，避免无关词误替换） */
+    suspend fun previewRenameAcrossBook(
+        bookId: String,
+        original: String,
+        oldTranslation: String?,
+        newTranslation: String,
+    ): RenamePreview
+
+    /** 执行全书安全改译名（同步正文、直译缓存、章节中文标题与设定集），返回含撤销 ID 的结果 */
+    suspend fun applySafeRenameAcrossBook(
+        bookId: String,
+        original: String,
+        oldTranslation: String?,
+        newTranslation: String,
+    ): RenameApplyResult
+
+    /** 一键撤销最近一次全书改译名操作，返回恢复条数 */
+    suspend fun undoRenameAcrossBook(undoId: String): Int
 }
 
 /** 锁屏 / 后台批量翻译任务 */

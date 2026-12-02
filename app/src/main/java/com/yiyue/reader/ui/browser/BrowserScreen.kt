@@ -3,8 +3,10 @@ package com.yiyue.reader.ui.browser
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -63,8 +65,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -93,6 +97,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.JsEvaluator
 import com.yiyue.reader.domain.model.AppSettings
@@ -110,7 +115,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+
+data class BlockedRedirectNotice(
+    val host: String,
+    val url: String,
+    val id: Long = System.nanoTime(),
+)
 
 /**
  * 跨底部导航栏持久化的内置浏览器会话状态：
@@ -128,6 +140,11 @@ class BrowserSessionState {
     var isInlineTranslating by mutableStateOf(false)
     var isInlineActive by mutableStateOf(false)
     var inlineProgress by mutableFloatStateOf(0f)
+    var inlineStatusText by mutableStateOf("")
+    var isActionBusy by mutableStateOf(false)
+    var isWebViewDestroyed by mutableStateOf(false)
+    var renderCrashNotice by mutableStateOf<String?>(null)
+    var blockedRedirect by mutableStateOf<BlockedRedirectNotice?>(null)
     var inlineJob: Job? = null
     var spaAnalyzeJob: Job? = null
     var webViewRef by mutableStateOf<WebView?>(null)
@@ -135,24 +152,33 @@ class BrowserSessionState {
 
     val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    fun closeToHome() {
+    fun cancelInline() {
         inlineJob?.cancel()
         inlineJob = null
+        isInlineActive = false
+        isInlineTranslating = false
+        inlineProgress = 0f
+        inlineStatusText = ""
+    }
+
+    fun closeToHome() {
+        cancelInline()
         spaAnalyzeJob?.cancel()
+        spaAnalyzeJob = null
         activeUrl = null
         urlInput = ""
         pageTitle = ""
         pageAnalysis = null
-        isInlineActive = false
-        isInlineTranslating = false
+        blockedRedirect = null
         canGoBack = false
         lastHistoryUrl = ""
         val wv = webViewRef
         webViewRef = null
+        isWebViewDestroyed = true
         if (wv != null) {
             (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.stopLoading()
-            wv.destroy()
+            runCatching { wv.stopLoading() }
+            runCatching { wv.destroy() }
         }
     }
 
@@ -183,10 +209,11 @@ fun BrowserScreen(
     var isRepairingSite by remember { mutableStateOf(false) }
     var repairResultMsg by remember { mutableStateOf<String?>(null) }
 
-    val jsEvaluator = remember(session.webViewRef) {
+    val jsEvaluator = remember(session.webViewRef, session.isWebViewDestroyed) {
         JsEvaluator { script ->
+            if (session.isWebViewDestroyed) return@JsEvaluator ""
             val wv = session.webViewRef ?: return@JsEvaluator ""
-            wv.evalJs(script)
+            wv.evalJs(script) { session.isWebViewDestroyed || session.webViewRef !== wv }
         }
     }
 
@@ -194,13 +221,15 @@ fun BrowserScreen(
         val normalized = normalizeUserUrl(raw)
         if (normalized.isBlank()) return
         focusManager.clearFocus()
-        session.inlineJob?.cancel()
-        session.isInlineTranslating = false
-        session.isInlineActive = false
+        session.cancelInline()
         session.pageAnalysis = null
         session.urlInput = normalized
         session.activeUrl = normalized
-        session.webViewRef?.loadUrl(normalized)
+        if (session.isWebViewDestroyed) {
+            session.isWebViewDestroyed = false
+        } else {
+            session.webViewRef?.loadUrl(normalized)
+        }
     }
 
     // 接收从其他浏览器「系统分享」过来的网址
@@ -212,8 +241,30 @@ fun BrowserScreen(
         }
     }
 
+    // 渲染进程异常恢复提示
+    LaunchedEffect(session.renderCrashNotice) {
+        val notice = session.renderCrashNotice ?: return@LaunchedEffect
+        session.renderCrashNotice = null
+        snackbarHostState.showSnackbar(notice)
+    }
+
+    // 拦截非手势恶意跨站广告跳转提示（支持一键放行）
+    LaunchedEffect(session.blockedRedirect) {
+        val blocked = session.blockedRedirect ?: return@LaunchedEffect
+        session.blockedRedirect = null
+        val res = snackbarHostState.showSnackbar(
+            message = "已拦截自动广告跳转：${blocked.host}",
+            actionLabel = "仍要打开",
+            duration = SnackbarDuration.Long,
+        )
+        if (res == SnackbarResult.ActionPerformed) {
+            navigateTo(blocked.url)
+        }
+    }
+
     // 夜间柔光模式实时注入 / 移除 CSS
-    LaunchedEffect(settings.browser.nightMode, session.activeUrl) {
+    LaunchedEffect(settings.browser.nightMode, session.activeUrl, session.isWebViewDestroyed) {
+        if (session.isWebViewDestroyed) return@LaunchedEffect
         val wv = session.webViewRef ?: return@LaunchedEffect
         if (session.activeUrl != null) {
             applyNightModeCss(wv, settings.browser.nightMode, AppContainer.webBridge.nightModeCss())
@@ -222,7 +273,8 @@ fun BrowserScreen(
 
     BackHandler(enabled = session.activeUrl != null) {
         val wv = session.webViewRef
-        if (wv != null && wv.canGoBack()) {
+        if (wv != null && !session.isWebViewDestroyed && wv.canGoBack()) {
+            session.cancelInline()
             wv.goBack()
         } else {
             session.closeToHome()
@@ -230,7 +282,9 @@ fun BrowserScreen(
     }
 
     val isBookmarked = remember(bookmarks, session.activeUrl) {
-        session.activeUrl != null && bookmarks.any { it.url == session.activeUrl }
+        val active = session.activeUrl ?: return@remember false
+        val cleanActive = SiteRules.cleanUrl(active)
+        bookmarks.any { SiteRules.cleanUrl(it.url) == cleanActive }
     }
 
     Scaffold(
@@ -272,12 +326,48 @@ fun BrowserScreen(
                         onDeleteBookmark = { bm -> scope.launch { AppContainer.bookmarks.remove(bm.url) } },
                         onShowAddBookmark = { showAddBookmarkDialog = true },
                     )
+                } else if (session.isWebViewDestroyed) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Text(
+                            text = "网页渲染进程已重置",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "刚才网页内核出现异常，已自动释放资源以保护应用稳定。",
+                            fontSize = 13.sp,
+                            color = palette.textSecondary,
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Button(
+                            onClick = {
+                                session.cancelInline()
+                                session.isWebViewDestroyed = false
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accent,
+                                contentColor = palette.onAccent,
+                            ),
+                        ) {
+                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("重新加载页面")
+                        }
+                    }
                 } else {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             val existing = session.webViewRef
-                            if (existing != null) {
+                            if (existing != null && !session.isWebViewDestroyed) {
                                 (existing.parent as? ViewGroup)?.removeView(existing)
                                 existing
                             } else {
@@ -291,12 +381,18 @@ fun BrowserScreen(
                                         javaScriptEnabled = true
                                         domStorageEnabled = true
                                         databaseEnabled = true
+                                        allowFileAccess = false
+                                        allowContentAccess = false
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            safeBrowsingEnabled = true
+                                        }
                                         useWideViewPort = true
                                         loadWithOverviewMode = true
                                         builtInZoomControls = true
                                         displayZoomControls = false
                                         setSupportMultipleWindows(false)
                                     }
+                                    SiteRules.runtimeWebViewUa = this.settings.userAgentString
                                     CookieManager.getInstance().apply {
                                         setAcceptCookie(true)
                                         setAcceptThirdPartyCookies(wv, true)
@@ -333,8 +429,29 @@ fun BrowserScreen(
                                             view: WebView?,
                                             request: WebResourceRequest?,
                                         ): Boolean {
-                                            val scheme = request?.url?.scheme?.lowercase() ?: return true
+                                            val reqUri = request?.url ?: return true
+                                            val scheme = reqUri.scheme?.lowercase() ?: return true
                                             if (scheme != "http" && scheme != "https") return true
+
+                                            val adBlockEnabled = AppContainer.settings.settings.value.browser.adBlock
+                                            if (adBlockEnabled && request.isForMainFrame && !request.hasGesture()) {
+                                                val currentUrl = session.activeUrl
+                                                if (!currentUrl.isNullOrBlank() && currentUrl.startsWith("http", ignoreCase = true)) {
+                                                    val currentHost = runCatching { Uri.parse(currentUrl).host.orEmpty().lowercase() }.getOrDefault("")
+                                                    val targetHost = reqUri.host.orEmpty().lowercase()
+                                                    if (currentHost.isNotEmpty() &&
+                                                        targetHost.isNotEmpty() &&
+                                                        extractRootDomain(targetHost) != extractRootDomain(currentHost) &&
+                                                        !isAllowedAuthOrSecurityHost(targetHost)
+                                                    ) {
+                                                        session.blockedRedirect = BlockedRedirectNotice(
+                                                            host = targetHost,
+                                                            url = reqUri.toString(),
+                                                        )
+                                                        return true
+                                                    }
+                                                }
+                                            }
                                             return false
                                         }
 
@@ -346,7 +463,7 @@ fun BrowserScreen(
                                                 session.lastHistoryUrl = url
                                             }
                                             session.canGoBack = view?.canGoBack() == true
-                                            session.isInlineActive = false
+                                            session.cancelInline()
                                             session.pageAnalysis = null
                                         }
 
@@ -354,20 +471,27 @@ fun BrowserScreen(
                                             super.doUpdateVisitedHistory(view, url, isReload)
                                             if (isReload || url.isNullOrBlank() || url == "about:blank") return
                                             session.canGoBack = view?.canGoBack() == true
-                                            // 动态 SPA 网站（如 React/Vue/Pixiv/Kakuyomu）无刷新切章自动同步地址与识别
+                                            // 动态 SPA 网站（如 React/Next.js/Vue/Pixiv/Kakuyomu）阶梯式识别（420ms / 1.3s / 2.7s）
                                             if (url != session.lastHistoryUrl) {
                                                 session.lastHistoryUrl = url
                                                 session.activeUrl = url
                                                 session.urlInput = url
-                                                session.isInlineActive = false
+                                                session.cancelInline()
                                                 session.spaAnalyzeJob?.cancel()
                                                 if (view != null) {
                                                     session.spaAnalyzeJob = session.sessionScope.launch {
-                                                        delay(420L)
-                                                        session.pageAnalysis = AppContainer.webBridge.analyzePage(
-                                                            url,
-                                                            JsEvaluator { js -> view.evalJs(js) },
-                                                        )
+                                                        val eval = JsEvaluator { js ->
+                                                            if (session.isWebViewDestroyed || session.webViewRef !== view) ""
+                                                            else view.evalJs(js) { session.isWebViewDestroyed || session.webViewRef !== view }
+                                                        }
+                                                        for (waitMs in listOf(420L, 900L, 1400L)) {
+                                                            delay(waitMs)
+                                                            if (session.isWebViewDestroyed || session.webViewRef !== view) return@launch
+                                                            if (session.activeUrl != url) return@launch
+                                                            val res = AppContainer.webBridge.analyzePage(url, eval)
+                                                            session.pageAnalysis = res
+                                                            if (res.isNovelChapter) break
+                                                        }
                                                     }
                                                 }
                                             }
@@ -382,33 +506,67 @@ fun BrowserScreen(
                                                 session.lastHistoryUrl = url
                                             }
                                             session.canGoBack = view?.canGoBack() == true
-                                            if (view != null && !url.isNullOrBlank() && url != "about:blank") {
+                                            if (view != null && !session.isWebViewDestroyed && !url.isNullOrBlank() && url != "about:blank") {
                                                 applyNightModeCss(
                                                     view,
                                                     AppContainer.settings.settings.value.browser.nightMode,
                                                     AppContainer.webBridge.nightModeCss(),
                                                 )
                                                 session.spaAnalyzeJob?.cancel()
-                                                session.sessionScope.launch {
-                                                    session.pageAnalysis = AppContainer.webBridge.analyzePage(
-                                                        url,
-                                                        JsEvaluator { js -> view.evalJs(js) },
-                                                    )
+                                                session.spaAnalyzeJob = session.sessionScope.launch {
+                                                    val eval = JsEvaluator { js ->
+                                                        if (session.isWebViewDestroyed || session.webViewRef !== view) ""
+                                                        else view.evalJs(js) { session.isWebViewDestroyed || session.webViewRef !== view }
+                                                    }
+                                                    for (waitMs in listOf(0L, 900L, 1400L)) {
+                                                        if (waitMs > 0L) delay(waitMs)
+                                                        if (session.isWebViewDestroyed || session.webViewRef !== view) return@launch
+                                                        if (session.activeUrl != url) return@launch
+                                                        val res = AppContainer.webBridge.analyzePage(url, eval)
+                                                        session.pageAnalysis = res
+                                                        if (res.isNovelChapter) break
+                                                    }
                                                 }
                                             }
                                         }
+
+                                        override fun onRenderProcessGone(
+                                            view: WebView?,
+                                            detail: RenderProcessGoneDetail?,
+                                        ): Boolean {
+                                            session.cancelInline()
+                                            session.spaAnalyzeJob?.cancel()
+                                            session.spaAnalyzeJob = null
+                                            session.isLoading = false
+                                            session.pageAnalysis = null
+                                            session.isWebViewDestroyed = true
+                                            session.webViewRef = null
+                                            if (view != null) {
+                                                (view.parent as? ViewGroup)?.removeView(view)
+                                                runCatching { view.destroy() }
+                                            }
+                                            session.renderCrashNotice = "网页渲染进程异常，已自动重置，请点击重新加载"
+                                            return true
+                                        }
                                     }
+                                    session.isWebViewDestroyed = false
                                     session.webViewRef = this
                                     session.activeUrl?.let { loadUrl(it) }
                                 }
                             }
                         },
                         update = { wv ->
-                            session.canGoBack = wv.canGoBack()
+                            if (!session.isWebViewDestroyed && wv === session.webViewRef) {
+                                runCatching { wv.onResume() }
+                                session.canGoBack = wv.canGoBack()
+                            }
                         },
                         onRelease = { wv ->
-                            // 切换底部标签时仅从旧容器卸下，保留 WebView 实例不销毁
+                            // 切换底部标签时仅从旧容器卸下并暂停省电，保留 WebView 实例不销毁
                             (wv.parent as? ViewGroup)?.removeView(wv)
+                            if (!session.isWebViewDestroyed && wv === session.webViewRef) {
+                                runCatching { wv.onPause() }
+                            }
                         },
                     )
                 }
@@ -450,8 +608,16 @@ fun BrowserScreen(
                                 onClick = {
                                     val url = session.activeUrl ?: return@BottomActionPill
                                     scope.launch {
-                                        runCatching {
-                                            val target = AppContainer.webBridge.openForReading(url, jsEvaluator)
+                                        if (session.isActionBusy) return@launch
+                                        val result = try {
+                                            session.isActionBusy = true
+                                            runCatching {
+                                                AppContainer.webBridge.openForReading(url, jsEvaluator)
+                                            }
+                                        } finally {
+                                            session.isActionBusy = false
+                                        }
+                                        result.onSuccess { target ->
                                             onOpenReader(target.bookId, target.chapterIndex)
                                         }.onFailure { err ->
                                             snackbarHostState.showSnackbar("打开精读失败：${err.message ?: "请刷新页面后重试"}")
@@ -469,24 +635,30 @@ fun BrowserScreen(
                                 onClick = {
                                     val url = session.activeUrl ?: return@BottomActionPill
                                     if (session.isInlineActive) {
-                                        session.inlineJob?.cancel()
-                                        session.isInlineTranslating = false
-                                        session.isInlineActive = false
+                                        session.cancelInline()
                                         session.sessionScope.launch { AppContainer.webBridge.stopInlineTranslation(jsEvaluator) }
                                     } else {
+                                        session.cancelInline()
                                         session.isInlineActive = true
                                         session.isInlineTranslating = true
                                         session.inlineProgress = 0.1f
-                                        session.inlineJob?.cancel()
                                         session.inlineJob = session.sessionScope.launch {
                                             AppContainer.webBridge.startInlineTranslation(url, jsEvaluator).collect { ev ->
                                                 when (ev) {
                                                     is TranslationEvent.Progress -> {
                                                         session.inlineProgress = if (ev.total > 0) ev.done.toFloat() / ev.total else 1f
                                                     }
-                                                    is TranslationEvent.Finished -> session.isInlineTranslating = false
+                                                    is TranslationEvent.Finished -> {
+                                                        session.isInlineTranslating = false
+                                                        session.inlineStatusText = ""
+                                                    }
                                                     is TranslationEvent.Failed -> {
                                                         session.isInlineTranslating = false
+                                                        session.inlineStatusText = ev.message
+                                                        if (session.inlineProgress <= 0.1f) {
+                                                            session.isInlineActive = false
+                                                            session.inlineProgress = 0f
+                                                        }
                                                         scope.launch { snackbarHostState.showSnackbar(ev.message) }
                                                     }
                                                     else -> Unit
@@ -506,8 +678,16 @@ fun BrowserScreen(
                                 onClick = {
                                     val url = session.activeUrl ?: return@BottomActionPill
                                     scope.launch {
-                                        runCatching {
-                                            val book = AppContainer.webBridge.addToBookshelf(url, jsEvaluator)
+                                        if (session.isActionBusy) return@launch
+                                        val result = try {
+                                            session.isActionBusy = true
+                                            runCatching {
+                                                AppContainer.webBridge.addToBookshelf(url, jsEvaluator)
+                                            }
+                                        } finally {
+                                            session.isActionBusy = false
+                                        }
+                                        result.onSuccess { book ->
                                             snackbarHostState.showSnackbar("已将《${book.displayTitle}》收入书架")
                                         }.onFailure { err ->
                                             snackbarHostState.showSnackbar("收书架失败：${err.message ?: "请检查网页加载状态"}")
@@ -552,9 +732,11 @@ fun BrowserScreen(
                             IconButton(
                                 onClick = {
                                     val url = session.activeUrl ?: return@IconButton
+                                    val cleanActive = SiteRules.cleanUrl(url)
+                                    val matched = bookmarks.firstOrNull { SiteRules.cleanUrl(it.url) == cleanActive }
                                     scope.launch {
-                                        if (isBookmarked) {
-                                            AppContainer.bookmarks.remove(url)
+                                        if (matched != null) {
+                                            AppContainer.bookmarks.remove(matched.url)
                                             snackbarHostState.showSnackbar("已移除书签")
                                         } else {
                                             AppContainer.bookmarks.add(session.pageTitle.ifBlank { url }, url)
@@ -585,7 +767,8 @@ fun BrowserScreen(
                         IconButton(
                             onClick = {
                                 val wv = session.webViewRef
-                                if (wv != null && wv.canGoBack()) {
+                                if (wv != null && !session.isWebViewDestroyed && wv.canGoBack()) {
+                                    session.cancelInline()
                                     wv.goBack()
                                 } else {
                                     session.closeToHome()
@@ -672,7 +855,15 @@ fun BrowserScreen(
                         IconButton(
                             onClick = {
                                 if (session.activeUrl != null) {
-                                    if (session.isLoading) session.webViewRef?.stopLoading() else session.webViewRef?.reload()
+                                    if (session.isWebViewDestroyed) {
+                                        session.cancelInline()
+                                        session.isWebViewDestroyed = false
+                                    } else if (session.isLoading) {
+                                        session.webViewRef?.stopLoading()
+                                    } else {
+                                        session.cancelInline()
+                                        session.webViewRef?.reload()
+                                    }
                                 } else if (session.urlInput.isNotBlank()) {
                                     navigateTo(session.urlInput)
                                 }
@@ -798,8 +989,16 @@ fun BrowserScreen(
                     onClick = {
                         showAiRepairDialog = false
                         scope.launch {
-                            runCatching {
-                                val target = AppContainer.webBridge.openForReading(curUrl, jsEvaluator)
+                            if (session.isActionBusy) return@launch
+                            val result = try {
+                                session.isActionBusy = true
+                                runCatching {
+                                    AppContainer.webBridge.openForReading(curUrl, jsEvaluator)
+                                }
+                            } finally {
+                                session.isActionBusy = false
+                            }
+                            result.onSuccess { target ->
                                 onOpenReader(target.bookId, target.chapterIndex)
                             }.onFailure { err ->
                                 snackbarHostState.showSnackbar("打开精读失败：${err.message ?: "请刷新重试"}")
@@ -1075,26 +1274,88 @@ private fun normalizeUserUrl(raw: String): String {
     return "https://www.bing.com/search?q=${Uri.encode(trimmed)}"
 }
 
+private val SECOND_LEVEL_TLDS = setOf(
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.tw", "org.tw", "com.hk", "com.au", "com.br", "co.kr",
+)
+
+private fun extractRootDomain(host: String): String {
+    val clean = host.lowercase().trimEnd('.')
+    val parts = clean.split('.').filter { it.isNotEmpty() }
+    if (parts.size <= 2) return clean
+    val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+    return if (lastTwo in SECOND_LEVEL_TLDS && parts.size >= 3) {
+        "${parts[parts.size - 3]}.$lastTwo"
+    } else {
+        lastTwo
+    }
+}
+
+private fun isAllowedAuthOrSecurityHost(host: String): Boolean {
+    val lower = host.lowercase().trimEnd('.')
+    if (lower == "cloudflare.com" || lower.endsWith(".cloudflare.com") ||
+        lower == "challenges.cloudflare.com" ||
+        lower == "accounts.google.com" ||
+        lower == "appleid.apple.com" ||
+        lower == "hcaptcha.com" || lower.endsWith(".hcaptcha.com") ||
+        lower == "recaptcha.net" || lower.endsWith(".recaptcha.net")
+    ) {
+        return true
+    }
+    if (lower.startsWith("login.") || lower.startsWith("auth.") || lower.startsWith("oauth.")) {
+        return true
+    }
+    val labels = lower.split('.')
+    return labels.any { it == "login" || it == "auth" || it == "oauth" || it == "sso" || it == "signin" }
+}
+
 private fun applyNightModeCss(webView: WebView, enabled: Boolean, css: String) {
     val script = if (enabled) {
         val quoted = JSONObject.quote(css)
         """
         (function(){
           var s=document.getElementById('yiyue-night-style');
-          if(!s){s=document.createElement('style');s.id='yiyue-night-style';document.head.appendChild(s);}
+          if(!s){s=document.createElement('style');s.id='yiyue-night-style';(document.head||document.documentElement).appendChild(s);}
           s.textContent=$quoted;
         })();
         """.trimIndent()
     } else {
         "document.getElementById('yiyue-night-style')?.remove();"
     }
-    webView.evaluateJavascript(script, null)
+    runCatching { webView.evaluateJavascript(script, null) }
 }
 
-private suspend fun WebView.evalJs(script: String): String = suspendCancellableCoroutine { cont ->
-    post {
-        evaluateJavascript(script) { value ->
-            if (cont.isActive) cont.resume(value ?: "")
+private suspend fun WebView.evalJs(
+    script: String,
+    isDestroyed: () -> Boolean = { false },
+): String {
+    if (isDestroyed()) return ""
+    return withTimeoutOrNull(8_000L) {
+        suspendCancellableCoroutine { cont ->
+            if (isDestroyed()) {
+                if (cont.isActive) cont.resume("")
+                return@suspendCancellableCoroutine
+            }
+            val posted = runCatching {
+                post {
+                    if (!cont.isActive || isDestroyed()) {
+                        if (cont.isActive) cont.resume("")
+                        return@post
+                    }
+                    runCatching {
+                        evaluateJavascript(script) { value ->
+                            if (cont.isActive) cont.resume(value ?: "")
+                        }
+                    }.onFailure {
+                        if (cont.isActive) cont.resume("")
+                    }
+                }
+            }.getOrDefault(false)
+            if (!posted && cont.isActive) {
+                cont.resume("")
+            }
         }
-    }
+    } ?: ""
 }

@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
@@ -41,8 +43,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -65,11 +69,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.yiyue.reader.backend.glossary.RealGlossaryRepository
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.Gender
 import com.yiyue.reader.domain.model.GlossaryCandidate
 import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
+import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
 import java.util.UUID
 import kotlinx.coroutines.launch
@@ -95,6 +101,8 @@ fun GlossaryScreen(
     var showWorldviewEditor by remember { mutableStateOf(false) }
     var scannedCandidates by remember { mutableStateOf<List<GlossaryCandidate>?>(null) }
     var editingEntry by remember { mutableStateOf<GlossaryEntry?>(null) }
+    var pendingSafeRename by remember { mutableStateOf<PendingSafeRename?>(null) }
+    var isApplyingRename by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
 
@@ -291,9 +299,9 @@ fun GlossaryScreen(
                                     color = palette.surfaceVariant,
                                 ) {
                                     Text(
-                                        text = if (wvText.isEmpty()) "未建立" else "${wvText.length}/650字",
+                                        text = if (wvText.isEmpty()) "未建立" else "${wvText.length}/${RealGlossaryRepository.MAX_WORLDVIEW_CHARS}字",
                                         fontSize = 11.sp,
-                                        color = palette.textSecondary,
+                                        color = if (wvText.length > 650) palette.quoteBar else palette.textSecondary,
                                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                     )
                                 }
@@ -509,28 +517,107 @@ fun GlossaryScreen(
         )
     }
 
-    // 编辑词条弹窗（支持全书已译章节同步改名）
+    // 编辑词条弹窗（支持全书已译章节安全同步改名 + 预览确认 + 一键撤销）
     editingEntry?.let { entry ->
         EntryEditorDialog(
             initial = entry,
             bookId = bookId,
             onSave = { updated, syncAcrossBook ->
+                editingEntry = null
                 scope.launch {
                     if (syncAcrossBook && updated.translation != entry.translation) {
-                        val count = AppContainer.glossary.renameAcrossBook(
-                            bookId = bookId,
-                            original = updated.original,
-                            newTranslation = updated.translation,
-                        )
-                        AppContainer.glossary.upsert(updated)
-                        snackbarHostState.showSnackbar("已更新词条并同步替换全书 $count 处译文")
+                        try {
+                            val preview = AppContainer.glossary.previewRenameAcrossBook(
+                                bookId = bookId,
+                                original = updated.original,
+                                oldTranslation = entry.translation,
+                                newTranslation = updated.translation,
+                            )
+                            pendingSafeRename = PendingSafeRename(
+                                originalEntry = entry,
+                                updatedEntry = updated,
+                                preview = preview,
+                            )
+                        } catch (e: Exception) {
+                            snackbarHostState.showSnackbar("预览全书替换失败：${e.message ?: "请稍后重试"}")
+                        }
                     } else {
                         AppContainer.glossary.upsert(updated)
+                        snackbarHostState.showSnackbar("已保存词条修改")
                     }
                 }
-                editingEntry = null
             },
             onDismiss = { editingEntry = null },
+        )
+    }
+
+    // 全书安全改译名确认弹窗
+    pendingSafeRename?.let { pending ->
+        SafeRenameConfirmDialog(
+            preview = pending.preview,
+            isApplying = isApplyingRename,
+            onConfirm = {
+                if (isApplyingRename) return@SafeRenameConfirmDialog
+                scope.launch {
+                    isApplyingRename = true
+                    try {
+                        // 先按原 ID 原地更新词条（即使同时改了 original 也不会残留重复旧行），再显式传入 oldTranslation 执行安全全书替换
+                        AppContainer.glossary.upsert(pending.updatedEntry)
+                        val result = AppContainer.glossary.applySafeRenameAcrossBook(
+                            bookId = bookId,
+                            original = pending.updatedEntry.original,
+                            oldTranslation = pending.originalEntry.translation,
+                            newTranslation = pending.updatedEntry.translation,
+                        )
+                        AppContainer.glossary.upsert(pending.updatedEntry)
+                        pendingSafeRename = null
+
+                        val undoId = result.undoId
+                        val summary = buildString {
+                            if (result.totalReplaced > 0) {
+                                append("已精准替换 ")
+                                val parts = buildList {
+                                    if (result.replacedBlocks > 0) add("${result.replacedBlocks} 段正文")
+                                    if (result.replacedTitles > 0) add("${result.replacedTitles} 个标题")
+                                    if (result.worldviewUpdated) add("世界观设定集")
+                                }
+                                append(parts.joinToString("、"))
+                                if (result.skippedNonOriginalCount > 0) {
+                                    append("（跳过 ${result.skippedNonOriginalCount} 处无关段）")
+                                }
+                            } else if (!undoId.isNullOrBlank()) {
+                                append("已更新词条并同步替换网页直译缓存")
+                            } else {
+                                append("已更新词条（全书暂无匹配段落需替换）")
+                            }
+                        }
+
+                        if (!undoId.isNullOrBlank()) {
+                            val action = snackbarHostState.showSnackbar(
+                                message = summary,
+                                actionLabel = "撤销",
+                                duration = SnackbarDuration.Long,
+                            )
+                            if (action == SnackbarResult.ActionPerformed) {
+                                val restored = AppContainer.glossary.undoRenameAcrossBook(undoId)
+                                AppContainer.glossary.upsert(
+                                    pending.updatedEntry.copy(translation = pending.originalEntry.translation),
+                                )
+                                snackbarHostState.showSnackbar("已撤销全书改名，恢复 $restored 处译文与原词条译名")
+                            }
+                        } else {
+                            snackbarHostState.showSnackbar(summary)
+                        }
+                    } catch (e: Exception) {
+                        snackbarHostState.showSnackbar("全书替换失败：${e.message ?: "请稍后重试"}")
+                    } finally {
+                        isApplyingRename = false
+                    }
+                }
+            },
+            onDismiss = {
+                if (!isApplyingRename) pendingSafeRename = null
+            },
         )
     }
 
@@ -576,6 +663,180 @@ fun GlossaryScreen(
     }
 }
 
+private data class PendingSafeRename(
+    val originalEntry: GlossaryEntry,
+    val updatedEntry: GlossaryEntry,
+    val preview: RenamePreview,
+)
+
+@Composable
+private fun SafeRenameConfirmDialog(
+    preview: RenamePreview,
+    isApplying: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalYiYuePalette.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("全书安全改译名确认") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "外文原词：${preview.original}",
+                            fontSize = 12.5.sp,
+                            color = palette.textSecondary,
+                        )
+                        Text(
+                            text = "「${preview.oldTranslation}」 → 「${preview.newTranslation}」",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "本次精准替换范围：",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = "• 正文段落：${preview.matchedBlockCount} 段",
+                        fontSize = 13.sp,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = "• 章节标题：${preview.matchedChapterTitleCount} 个",
+                        fontSize = 13.sp,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = "• 世界观设定集：${if (preview.worldviewMatched) "将同步更新" else "未包含旧译名（无需更新）"}",
+                        fontSize = 13.sp,
+                        color = palette.textPrimary,
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.badgeBg,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "🛡️ 已自动跳过 ${preview.skippedNonOriginalCount} 处不含该外文原词的段落（防止误伤无关汉字）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 17.sp,
+                        color = palette.badgeFg,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+
+                if (preview.oldTranslation.length == 1) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.quoteBar.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "⚠️ 温和提醒：旧译名「${preview.oldTranslation}」为单字。即便段落包含外文原词，段内同字普通词语也可能被一并替换，请先核对下方例句；确认后仍可随时点「撤销」恢复。",
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.5.sp,
+                            color = palette.textPrimary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
+                val snippets = preview.sampleSnippets.take(3)
+                if (snippets.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "替换前后例句对比（展示 ${snippets.size} 条）：",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textSecondary,
+                        )
+                        snippets.forEachIndexed { idx, snippet ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = palette.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                val parts = snippet.split(" → ", limit = 2)
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    if (parts.size == 2) {
+                                        Text(
+                                            text = "例${idx + 1} 前：${parts[0]}",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = palette.textSecondary,
+                                        )
+                                        Text(
+                                            text = "例${idx + 1} 后：${parts[1]}",
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textPrimary,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "例${idx + 1}：$snippet",
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                            color = palette.textPrimary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                enabled = !isApplying,
+            ) {
+                if (isApplying) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("替换中…")
+                } else {
+                    Text(if (preview.totalHits > 0) "确认替换 (${preview.totalHits} 处)" else "仅保存词条")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isApplying,
+            ) { Text("取消") }
+        },
+    )
+}
+
 @Composable
 private fun WorldviewEditorDialog(
     initialText: String,
@@ -583,7 +844,8 @@ private fun WorldviewEditorDialog(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
-    var draft by remember(initialText) { mutableStateOf(initialText) }
+    val maxChars = RealGlossaryRepository.MAX_WORLDVIEW_CHARS
+    var draft by remember(initialText) { mutableStateOf(initialText.take(maxChars)) }
     val template = """
         1. 世界观背景：（例如：近未来赛博朋克世界，人类与脑机接口高度结合，底层黑客在夹缝求生）
         2. 人物口吻：（例如：主角 Leo 疲惫愤世嫉俗，对话简短粗糙；AI Seraph 用词极度精确冰冷）
@@ -601,13 +863,13 @@ private fun WorldviewEditorDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "建议控制在 500~700 字内（当前 ${draft.length} 字）",
+                        text = "推荐 ≤650 字，上限 $maxChars 字（${draft.length}/$maxChars）",
                         fontSize = 12.sp,
-                        color = if (draft.length > 750) palette.quoteBar else palette.textSecondary,
+                        color = if (draft.length > 650) palette.quoteBar else palette.textSecondary,
                     )
                     if (draft.isBlank()) {
                         TextButton(
-                            onClick = { draft = template },
+                            onClick = { draft = template.take(maxChars) },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         ) {
                             Text("填入模板", fontSize = 12.sp)
@@ -616,16 +878,29 @@ private fun WorldviewEditorDialog(
                 }
                 OutlinedTextField(
                     value = draft,
-                    onValueChange = { draft = it },
+                    onValueChange = { next ->
+                        draft = if (next.length <= maxChars) next else next.take(maxChars)
+                    },
                     minLines = 7,
                     maxLines = 12,
                     placeholder = { Text(template, fontSize = 12.sp) },
+                    supportingText = {
+                        Text(
+                            text = when {
+                                draft.length >= maxChars -> "已达翻译系统提示词注入上限 $maxChars 字（超出内容无法生效）"
+                                draft.length > 650 -> "已超出推荐 650 字，建议保持精炼以突出核心设定"
+                                else -> "保存后将全量注入翻译系统提示词（上限 $maxChars 字）"
+                            },
+                            fontSize = 11.sp,
+                            color = if (draft.length > 650) palette.quoteBar else palette.textSecondary,
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(draft) }) { Text("保存设定") }
+            TextButton(onClick = { onSave(draft.trim().take(maxChars)) }) { Text("保存设定") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
@@ -768,12 +1043,21 @@ private fun EntryEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (initial != null) {
+                    val palette = LocalYiYuePalette.current
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("同步替换全书已译章节", fontSize = 13.sp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("同时替换全书已译章节中的旧译名", fontSize = 13.sp)
+                            Text(
+                                text = "核对原文命中后安全替换，支持预览与一键撤销",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
                         Switch(checked = syncAcrossBook, onCheckedChange = { syncAcrossBook = it })
                     }
                 }

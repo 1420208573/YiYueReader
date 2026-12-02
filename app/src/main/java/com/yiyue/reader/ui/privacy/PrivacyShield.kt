@@ -3,6 +3,7 @@ package com.yiyue.reader.ui.privacy
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
+import android.view.WindowManager
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedVisibility
@@ -50,7 +51,8 @@ tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
 /**
  * 切入手机后台 / 多任务卡片时的自动模糊防窥容器：
  * 1. Android 13+（API 33）关闭系统最近任务截图缓存；
- * 2. 失去焦点 / 切后台时覆盖一层不透明文艺遮罩并模糊底层内容，防止旁边人瞄到文字。
+ * 2. Android 8~12（API < 33）使用 FLAG_SECURE 兜底保护最近任务缩略图与防截屏；
+ * 3. 失去焦点 / 切后台时覆盖一层不透明文艺遮罩并模糊底层内容，防止旁边人瞄到文字。
  */
 @Composable
 fun PrivacyShieldContainer(
@@ -64,8 +66,15 @@ fun PrivacyShieldContainer(
     var isBackgrounded by remember { mutableStateOf(false) }
 
     LaunchedEffect(activity, blurInRecents) {
+        val act = activity ?: return@LaunchedEffect
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            activity?.setRecentsScreenshotEnabled(!blurInRecents)
+            act.setRecentsScreenshotEnabled(!blurInRecents)
+        } else {
+            if (blurInRecents) {
+                act.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
         }
     }
 

@@ -24,12 +24,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapVert
@@ -47,7 +47,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -57,11 +56,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.ChapterInfo
 import com.yiyue.reader.domain.model.ChapterTranslationState
@@ -82,6 +84,11 @@ import com.yiyue.reader.ui.bookshelf.BookTitleEditorDialog
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
 import kotlinx.coroutines.launch
 
+private enum class DetailHeaderSection {
+    BOOK_CARD,
+    CHAPTER_BAR,
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookDetailScreen(
@@ -90,6 +97,9 @@ fun BookDetailScreen(
     onOpenReader: (bookId: String, chapterIndex: Int) -> Unit,
     onOpenGlossary: (bookId: String) -> Unit,
 ) {
+    val vm: BookDetailViewModel = viewModel(key = "detail_$bookId")
+    val uiState by vm.uiState.collectAsState()
+
     val palette = LocalYiYuePalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -99,51 +109,35 @@ fun BookDetailScreen(
     val book by AppContainer.bookshelf.observeBook(bookId).collectAsState(initial = null)
     val chapters by AppContainer.bookshelf.observeChapters(bookId).collectAsState(initial = emptyList())
 
-    var batchMode by remember { mutableStateOf(false) }
-    var reverseOrder by remember { mutableStateOf(false) }
-    var selectedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    var skipTranslated by remember { mutableStateOf(true) }
-    var showExportDialog by remember { mutableStateOf(false) }
-    var isExporting by remember { mutableStateOf(false) }
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var pendingExportOptions by remember { mutableStateOf(ExportOptions()) }
-    var pendingBatchList by remember { mutableStateOf<List<Int>?>(null) }
+    var showExportDialog by rememberSaveable(bookId) { mutableStateOf(false) }
+    var showRenameDialog by rememberSaveable(bookId) { mutableStateOf(false) }
 
-    val displayedChapters = remember(chapters, reverseOrder) {
-        if (reverseOrder) chapters.asReversed() else chapters
+    val displayedChapters = remember(chapters, uiState.reverseOrder) {
+        if (uiState.reverseOrder) chapters.asReversed() else chapters
     }
 
-    fun startBatchNow(list: List<Int>) {
-        scope.launch {
-            AppContainer.batch.enqueue(bookId, list, skipTranslated)
-            batchMode = false
-            selectedIndices = emptySet()
-            snackbarHostState.showSnackbar("已加入后台锁屏翻译队列（共 ${list.size} 章），可去「任务与设置」查看进度")
+    // 统一声明位于章节列表前方的头部区块，保证「定位当前」偏移量与 LazyColumn 头部 item 数量严格一致
+    val headerSections = remember {
+        listOf(DetailHeaderSection.BOOK_CARD, DetailHeaderSection.CHAPTER_BAR)
+    }
+
+    LaunchedEffect(vm) {
+        vm.snackbarMessage.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
         }
     }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ ->
-        pendingBatchList?.let { list ->
-            pendingBatchList = null
-            startBatchNow(list)
-        }
+        vm.onNotificationPermissionResult(bookId)
     }
 
     val exportDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                isExporting = true
-                try {
-                    val res = AppContainer.exporter.export(bookId, pendingExportOptions, uri)
-                    snackbarHostState.showSnackbar(res.message)
-                } finally {
-                    isExporting = false
-                }
-            }
+            vm.exportBook(bookId, uri)
         }
     }
 
@@ -171,7 +165,7 @@ fun BookDetailScreen(
             )
         },
         bottomBar = {
-            if (batchMode) {
+            if (uiState.batchMode) {
                 Surface(color = palette.surface, shadowElevation = 8.dp) {
                     Column(
                         modifier = Modifier
@@ -185,19 +179,17 @@ fun BookDetailScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.clickable { skipTranslated = !skipTranslated },
+                                modifier = Modifier.clickable { vm.setSkipTranslated(!uiState.skipTranslated) },
                             ) {
-                                Checkbox(checked = skipTranslated, onCheckedChange = { skipTranslated = it })
+                                Checkbox(
+                                    checked = uiState.skipTranslated,
+                                    onCheckedChange = { vm.setSkipTranslated(it) },
+                                )
                                 Text("跳过已译章节", fontSize = 13.sp, color = palette.textPrimary)
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(onClick = {
-                                    selectedIndices = chapters.filter { it.state != ChapterTranslationState.DONE }
-                                        .map { it.index }.toSet()
-                                }) { Text("选未译") }
-                                TextButton(onClick = {
-                                    selectedIndices = chapters.map { it.index }.toSet()
-                                }) { Text("全选") }
+                                TextButton(onClick = { vm.selectUntranslated(chapters) }) { Text("选未译") }
+                                TextButton(onClick = { vm.selectAll(chapters) }) { Text("全选") }
                             }
                         }
                         Row(
@@ -205,31 +197,31 @@ fun BookDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             OutlinedButton(
-                                onClick = { batchMode = false; selectedIndices = emptySet() },
+                                onClick = { vm.cancelBatchMode() },
                                 modifier = Modifier.weight(0.8f),
                             ) { Text("取消") }
                             Button(
                                 onClick = {
-                                    val list = selectedIndices.sorted()
+                                    val list = uiState.selectedIndices.sorted()
                                     if (list.isNotEmpty()) {
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                                         ) {
-                                            pendingBatchList = list
+                                            vm.setPendingBatchList(list)
                                             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                         } else {
-                                            startBatchNow(list)
+                                            vm.enqueueBatch(bookId, list)
                                         }
                                     }
                                 },
-                                enabled = selectedIndices.isNotEmpty(),
+                                enabled = uiState.selectedIndices.isNotEmpty(),
                                 modifier = Modifier.weight(1.4f),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = palette.accent,
                                     contentColor = palette.onAccent,
                                 ),
                             ) {
-                                Text("开始后台翻译 (${selectedIndices.size}章)")
+                                Text("开始后台翻译 (${uiState.selectedIndices.size}章)")
                             }
                         }
                     }
@@ -258,164 +250,159 @@ fun BookDetailScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 书籍信息头卡
-            item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = palette.surface),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
+            headerSections.forEach { section ->
+                when (section) {
+                    DetailHeaderSection.BOOK_CARD -> item(key = "header_book_card") {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = palette.surface),
                         ) {
-                            Text(
-                                text = currentBook.displayTitle,
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.textPrimary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(
-                                onClick = { showRenameDialog = true },
-                                modifier = Modifier.size(32.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "修改书名",
-                                    tint = palette.textSecondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                        Text(
-                            text = currentBook.titleOriginal,
-                            fontSize = 13.sp,
-                            color = palette.textSecondary,
-                        )
-                        Text(
-                            text = "${currentBook.author} · ${currentBook.sourceSite} · ${currentBook.language.label} · ${currentBook.status.label}",
-                            fontSize = 12.5.sp,
-                            color = palette.textSecondary,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Button(
-                                onClick = { onOpenReader(currentBook.id, -1) },
-                                modifier = Modifier.weight(1.2f),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.accent,
-                                    contentColor = palette.onAccent,
-                                ),
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("继续阅读")
-                            }
-                            if (!currentBook.inShelf) {
-                                OutlinedButton(
-                                    onClick = {
-                                        scope.launch {
-                                            AppContainer.bookshelf.setInShelf(currentBook.id, true)
-                                            snackbarHostState.showSnackbar("已永久收入书架")
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("收书架")
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = { onOpenGlossary(currentBook.id) },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(Icons.Rounded.Book, null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("词典")
-                                }
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    batchMode = !batchMode
-                                    if (batchMode) {
-                                        selectedIndices = chapters
-                                            .filter { it.state != ChapterTranslationState.DONE }
-                                            .map { it.index }.toSet()
+                                    Text(
+                                        text = currentBook.displayTitle,
+                                        fontSize = 19.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textPrimary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = { showRenameDialog = true },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "修改书名",
+                                            tint = palette.textSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Rounded.Checklist, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("批量翻译")
-                            }
-                            OutlinedButton(
-                                onClick = { showExportDialog = true },
-                                enabled = !isExporting,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                if (isExporting) {
-                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
-                                    Spacer(Modifier.width(5.dp))
-                                    Text("打包中…")
-                                } else {
-                                    Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("导出电子书")
+                                }
+                                Text(
+                                    text = currentBook.titleOriginal,
+                                    fontSize = 13.sp,
+                                    color = palette.textSecondary,
+                                )
+                                Text(
+                                    text = "${currentBook.author} · ${currentBook.sourceSite} · ${currentBook.language.label} · ${currentBook.status.label}",
+                                    fontSize = 12.5.sp,
+                                    color = palette.textSecondary,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(
+                                        onClick = { onOpenReader(currentBook.id, -1) },
+                                        modifier = Modifier.weight(1.2f),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.accent,
+                                            contentColor = palette.onAccent,
+                                        ),
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("继续阅读")
+                                    }
+                                    if (!currentBook.inShelf) {
+                                        OutlinedButton(
+                                            onClick = { vm.addToShelf(currentBook.id) },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("收书架")
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { onOpenGlossary(currentBook.id) },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Rounded.Book, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("词典")
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { vm.toggleBatchMode(chapters) },
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(Icons.Rounded.Checklist, null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("批量翻译")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { showExportDialog = true },
+                                        enabled = !uiState.isExporting,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        if (uiState.isExporting) {
+                                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(5.dp))
+                                            Text("打包中…")
+                                        } else {
+                                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("导出电子书")
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            }
 
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "章节目录（共 ${chapters.size} 章 · 已译 ${currentBook.translatedChapters} 章）",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (chapters.size > 4) {
-                        TextButton(
-                            onClick = {
-                                val targetPos = displayedChapters.indexOfFirst { it.index == currentBook.readingChapterIndex }
-                                if (targetPos >= 0) {
-                                    // 前 2 项为书籍头卡与目录标题栏
-                                    scope.launch { chapterListState.animateScrollToItem(targetPos + 2) }
+                    DetailHeaderSection.CHAPTER_BAR -> item(key = "header_chapter_bar") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "章节目录（共 ${chapters.size} 章 · 已译 ${currentBook.translatedChapters} 章）",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (chapters.size > 4) {
+                                TextButton(
+                                    onClick = {
+                                        val targetPos = displayedChapters.indexOfFirst { it.index == currentBook.readingChapterIndex }
+                                        if (targetPos >= 0) {
+                                            val headerOffset = headerSections.size
+                                            val totalItems = chapterListState.layoutInfo.totalItemsCount
+                                            val targetIndex = (targetPos + headerOffset).let { idx ->
+                                                if (totalItems > 0) idx.coerceIn(0, totalItems - 1) else idx
+                                            }
+                                            scope.launch { chapterListState.animateScrollToItem(targetIndex) }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Icon(Icons.Rounded.MyLocation, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("定位当前", fontSize = 12.sp)
                                 }
-                            },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Icon(Icons.Rounded.MyLocation, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("定位当前", fontSize = 12.sp)
-                        }
-                        TextButton(
-                            onClick = { reverseOrder = !reverseOrder },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Icon(Icons.Rounded.SwapVert, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(2.dp))
-                            Text(if (reverseOrder) "倒序" else "正序", fontSize = 12.sp)
+                                TextButton(
+                                    onClick = { vm.toggleReverseOrder() },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Icon(Icons.Rounded.SwapVert, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(2.dp))
+                                    Text(if (uiState.reverseOrder) "倒序" else "正序", fontSize = 12.sp)
+                                }
+                            }
                         }
                     }
                 }
@@ -425,15 +412,11 @@ fun BookDetailScreen(
                 ChapterRowCard(
                     chapter = ch,
                     isCurrentReading = ch.index == currentBook.readingChapterIndex,
-                    batchMode = batchMode,
-                    checked = ch.index in selectedIndices,
+                    batchMode = uiState.batchMode,
+                    checked = ch.index in uiState.selectedIndices,
                     onClick = {
-                        if (batchMode) {
-                            selectedIndices = if (ch.index in selectedIndices) {
-                                selectedIndices - ch.index
-                            } else {
-                                selectedIndices + ch.index
-                            }
+                        if (uiState.batchMode) {
+                            vm.toggleChapterSelection(ch.index)
                         } else {
                             onOpenReader(bookId, ch.index)
                         }
@@ -445,9 +428,9 @@ fun BookDetailScreen(
 
     if (showExportDialog) {
         ExportOptionsDialog(
-            initial = pendingExportOptions,
+            initial = uiState.pendingExportOptions,
             onConfirm = { options ->
-                pendingExportOptions = options
+                vm.updatePendingExportOptions(options)
                 showExportDialog = false
                 val baseName = (book?.displayTitle ?: "译阅导出").replace(Regex("""[<>:"/\\|?*]"""), "_")
                 val fileName = "$baseName.${options.format.extension}"
@@ -462,7 +445,7 @@ fun BookDetailScreen(
             book = book!!,
             onSaved = { msg ->
                 showRenameDialog = false
-                scope.launch { snackbarHostState.showSnackbar(msg) }
+                vm.postMessage(msg)
             },
             onDismiss = { showRenameDialog = false },
         )
@@ -500,7 +483,7 @@ private fun ChapterRowCard(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (isCurrentReading) {
                         Icon(
-                            imageVector = Icons.Rounded.MenuBook,
+                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
                             contentDescription = "正在读",
                             tint = palette.accent,
                             modifier = Modifier.size(15.dp),

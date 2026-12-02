@@ -21,6 +21,18 @@ class KeystoreVault(context: Context) {
     private val secretPrefs = context.getSharedPreferences("yiyue_secure_vault", Context.MODE_PRIVATE)
     private val settingsPrefs = context.getSharedPreferences("yiyue_app_settings", Context.MODE_PRIVATE)
 
+    @Volatile
+    private var primaryDecryptFailed = false
+
+    @Volatile
+    private var backupDecryptFailed = false
+
+    private sealed interface DecryptResult {
+        data object Empty : DecryptResult
+        data class Success(val plain: String) : DecryptResult
+        data object Failed : DecryptResult
+    }
+
     companion object {
         private const val KEY_ALIAS = "yiyue_master_aes"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -48,45 +60,82 @@ class KeystoreVault(context: Context) {
             .generateKey()
     }
 
-    private fun encryptSecret(plain: String): String {
-        if (plain.isEmpty()) return ""
-        return runCatching {
-            val cipher = Cipher.getInstance(AES_GCM)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
-            val iv = cipher.iv
-            val enc = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(1 + iv.size + enc.size)
-            combined[0] = iv.size.toByte()
-            System.arraycopy(iv, 0, combined, 1, iv.size)
-            System.arraycopy(enc, 0, combined, 1 + iv.size, enc.size)
-            "v1:" + Base64.encodeToString(combined, Base64.NO_WRAP)
-        }.getOrElse {
-            // 极端机型 KeyStore 异常时退化为混淆存储，避免应用崩溃
-            "v0:" + Base64.encodeToString(plain.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    private fun resetMasterKey() {
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
         }
     }
 
-    private fun decryptSecret(stored: String?): String {
-        if (stored.isNullOrBlank()) return ""
+    private fun encryptWithKeystore(plain: String): String {
+        val cipher = Cipher.getInstance(AES_GCM)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        val iv = cipher.iv
+        val enc = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(1 + iv.size + enc.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(enc, 0, combined, 1 + iv.size, enc.size)
+        return "v1:" + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    /**
+     * 加密明文密钥。
+     * 返回 null 表示加密失败且磁盘已有 v1: 密文，调用方应跳过覆盖以防降级为 v0: 明文。
+     */
+    private fun encryptSecret(plain: String, existingStored: String?, hasAnyV1Ciphertext: Boolean): String? {
+        if (plain.isEmpty()) return ""
+        val firstTry = runCatching { encryptWithKeystore(plain) }
+        if (firstTry.isSuccess) return firstTry.getOrThrow()
+
+        // 仅在磁盘上没有任何 v1: 密文依赖旧主密钥时才重置主密钥，避免误毁另一把密钥的密文
+        if (!hasAnyV1Ciphertext) {
+            resetMasterKey()
+        }
+        val secondTry = runCatching { encryptWithKeystore(plain) }
+        if (secondTry.isSuccess) return secondTry.getOrThrow()
+
+        // 仍失败且磁盘已有 v1: 密文时，绝不用 v0: 明文覆盖
+        if (existingStored?.startsWith("v1:") == true) {
+            return null
+        }
+        // 极端机型且无历史 v1 密文时退化为混淆存储，避免应用崩溃
+        return "v0:" + Base64.encodeToString(plain.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    }
+
+    private fun decryptSecret(stored: String?): DecryptResult {
+        if (stored.isNullOrBlank()) return DecryptResult.Empty
         return runCatching {
             if (stored.startsWith("v0:")) {
-                return String(Base64.decode(stored.removePrefix("v0:"), Base64.NO_WRAP), Charsets.UTF_8)
+                val plain = String(Base64.decode(stored.removePrefix("v0:"), Base64.NO_WRAP), Charsets.UTF_8)
+                return DecryptResult.Success(plain)
+            }
+            if (!stored.startsWith("v1:")) {
+                return DecryptResult.Failed
             }
             val payload = stored.removePrefix("v1:")
             val bytes = Base64.decode(payload, Base64.NO_WRAP)
+            if (bytes.isEmpty()) return DecryptResult.Failed
             val ivLen = bytes[0].toInt() and 0xFF
+            if (ivLen <= 0 || bytes.size <= 1 + ivLen) return DecryptResult.Failed
             val iv = bytes.copyOfRange(1, 1 + ivLen)
             val cipherText = bytes.copyOfRange(1 + ivLen, bytes.size)
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(cipherText), Charsets.UTF_8)
-        }.getOrDefault("")
+            DecryptResult.Success(String(cipher.doFinal(cipherText), Charsets.UTF_8))
+        }.getOrElse { DecryptResult.Failed }
     }
 
     @Synchronized
     fun loadSettings(): AppSettings {
-        val primaryKey = decryptSecret(secretPrefs.getString(PREF_PRIMARY_KEY, null))
-        val backupKey = decryptSecret(secretPrefs.getString(PREF_BACKUP_KEY, null))
+        val primaryRes = decryptSecret(secretPrefs.getString(PREF_PRIMARY_KEY, null))
+        val backupRes = decryptSecret(secretPrefs.getString(PREF_BACKUP_KEY, null))
+        primaryDecryptFailed = primaryRes is DecryptResult.Failed
+        backupDecryptFailed = backupRes is DecryptResult.Failed
+        val primaryKey = (primaryRes as? DecryptResult.Success)?.plain.orEmpty()
+        val backupKey = (backupRes as? DecryptResult.Success)?.plain.orEmpty()
         val raw = settingsPrefs.getString(PREF_SETTINGS_JSON, null)
         if (raw.isNullOrBlank()) {
             return AppSettings().let { def ->
@@ -100,15 +149,58 @@ class KeystoreVault(context: Context) {
         }
         return runCatching {
             JSONObject(raw).toAppSettings(primaryKey, backupKey)
-        }.getOrDefault(AppSettings())
+        }.getOrElse {
+            AppSettings().let { def ->
+                def.copy(
+                    translation = def.translation.copy(
+                        primary = def.translation.primary.copy(apiKey = primaryKey),
+                        backup = def.translation.backup.copy(apiKey = backupKey),
+                    ),
+                )
+            }
+        }
     }
 
     @Synchronized
     fun saveSettings(settings: AppSettings) {
-        secretPrefs.edit()
-            .putString(PREF_PRIMARY_KEY, encryptSecret(settings.translation.primary.apiKey))
-            .putString(PREF_BACKUP_KEY, encryptSecret(settings.translation.backup.apiKey))
-            .apply()
+        val primaryKey = settings.translation.primary.apiKey
+        val backupKey = settings.translation.backup.apiKey
+        val editor = secretPrefs.edit()
+        var secretChanged = false
+
+        val existingPrimary = secretPrefs.getString(PREF_PRIMARY_KEY, null)
+        val existingBackup = secretPrefs.getString(PREF_BACKUP_KEY, null)
+        val hasAnyV1 = existingPrimary?.startsWith("v1:") == true || existingBackup?.startsWith("v1:") == true
+
+        if (primaryDecryptFailed && primaryKey.isEmpty()) {
+            // 上次解密失败且未重新输入非空 Key：跳过覆盖，保护磁盘原密文
+        } else {
+            val encrypted = encryptSecret(primaryKey, existingPrimary, hasAnyV1)
+            if (encrypted != null) {
+                editor.putString(PREF_PRIMARY_KEY, encrypted)
+                secretChanged = true
+                if (primaryKey.isNotEmpty()) {
+                    primaryDecryptFailed = false
+                }
+            }
+        }
+
+        if (backupDecryptFailed && backupKey.isEmpty()) {
+            // 上次解密失败且未重新输入非空 Key：跳过覆盖，保护磁盘原密文
+        } else {
+            val encrypted = encryptSecret(backupKey, existingBackup, hasAnyV1)
+            if (encrypted != null) {
+                editor.putString(PREF_BACKUP_KEY, encrypted)
+                secretChanged = true
+                if (backupKey.isNotEmpty()) {
+                    backupDecryptFailed = false
+                }
+            }
+        }
+
+        if (secretChanged) {
+            editor.apply()
+        }
         settingsPrefs.edit()
             .putString(PREF_SETTINGS_JSON, settings.toSafeJson().toString())
             .apply()

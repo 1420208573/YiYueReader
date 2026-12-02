@@ -1,0 +1,305 @@
+package com.yiyue.reader
+
+import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.net.SharedHttpClient
+import com.yiyue.reader.backend.net.YiYueCrashLogger
+import com.yiyue.reader.domain.model.BookLanguage
+import org.json.JSONArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SiteRulesTest {
+
+    @Test
+    fun builtinRulesJson_serializesAll13SiteRulesCompletely() {
+        val rawJson = SiteRules.builtinRulesJson()
+        val arr = JSONArray(rawJson)
+
+        assertEquals(13, SiteRules.builtinRules.size)
+        assertEquals(13, arr.length())
+
+        val expectedIds = setOf(
+            "mcstories",
+            "literotica",
+            "readonlymind",
+            "ao3",
+            "royalroad",
+            "scribblehub",
+            "fanfiction",
+            "chyoa",
+            "syosetu",
+            "kakuyomu",
+            "nifty",
+            "wattpad",
+            "pixiv",
+        )
+        val actualIds = mutableSetOf<String>()
+        val languageById = mutableMapOf<String, BookLanguage>()
+        val hostRegexById = mutableMapOf<String, Regex>()
+
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val id = obj.getString("id")
+            val hostPattern = obj.getString("hostPattern")
+            val defaultLang = BookLanguage.valueOf(obj.getString("defaultLanguage"))
+
+            assertTrue("Site rule id should not be blank", id.isNotBlank())
+            assertTrue("Site rule hostPattern should not be blank for $id", hostPattern.isNotBlank())
+
+            actualIds.add(id)
+            languageById[id] = defaultLang
+            hostRegexById[id] = Regex(hostPattern, RegexOption.IGNORE_CASE)
+        }
+
+        assertEquals(expectedIds, actualIds)
+        assertEquals(BookLanguage.JAPANESE, languageById["syosetu"])
+        assertEquals(BookLanguage.JAPANESE, languageById["kakuyomu"])
+        assertEquals(BookLanguage.JAPANESE, languageById["pixiv"])
+        assertEquals(BookLanguage.ENGLISH, languageById["royalroad"])
+        assertEquals(BookLanguage.ENGLISH, languageById["ao3"])
+
+        assertTrue(hostRegexById.getValue("royalroad").containsMatchIn("www.royalroad.com"))
+        assertTrue(hostRegexById.getValue("ao3").containsMatchIn("archiveofourown.org"))
+        assertTrue(hostRegexById.getValue("syosetu").containsMatchIn("ncode.syosetu.com"))
+        assertTrue(hostRegexById.getValue("kakuyomu").containsMatchIn("kakuyomu.jp"))
+        assertTrue(hostRegexById.getValue("pixiv").containsMatchIn("www.pixiv.net"))
+    }
+
+    @Test
+    fun effectiveTextLength_weightsCjkAt2Point5xComparedToEnglish() {
+        val english = "Hello"
+        val englishWithSpace = "Hello world"
+        val chinese = "异世界冒险"
+        val japanese = "異世界ファンタジー"
+        val korean = "안녕하세요"
+
+        assertEquals(0.0, SiteRules.effectiveTextLength(""), 0.001)
+        assertEquals(5.0, SiteRules.effectiveTextLength(english), 0.001)
+        assertEquals(10.5, SiteRules.effectiveTextLength(englishWithSpace), 0.001)
+        assertEquals(12.5, SiteRules.effectiveTextLength(chinese), 0.001)
+        assertEquals(22.5, SiteRules.effectiveTextLength(japanese), 0.001)
+        assertEquals(12.5, SiteRules.effectiveTextLength(korean), 0.001)
+
+        // 同字数下中日韩文本有效长度为英文字符的 2.5 倍
+        assertEquals(
+            SiteRules.effectiveTextLength(english) * 2.5,
+            SiteRules.effectiveTextLength(chinese),
+            0.001,
+        )
+    }
+
+    @Test
+    fun isRubyGloss_ignoresPlainHiraganaAndKeepsGikunGlosses() {
+        // 普通平假名振假名应返回 false
+        assertFalse(SiteRules.isRubyGloss("最強", "さいきょう"))
+        assertFalse(SiteRules.isRubyGloss("彼女", "かのじょ"))
+        assertFalse(SiteRules.isRubyGloss("魔法", "まほう"))
+
+        // 片假名 / 英文 / 汉字义训应返回 true
+        assertTrue(SiteRules.isRubyGloss("異能", "ギフト"))
+        assertTrue(SiteRules.isRubyGloss("魔法", "システム"))
+        assertTrue(SiteRules.isRubyGloss("禁呪", "Forbidden"))
+        assertTrue(SiteRules.isRubyGloss("宿敵", "親友"))
+
+        // 边界情况：空文本或与基文本完全一致返回 false
+        assertFalse(SiteRules.isRubyGloss("", "ギフト"))
+        assertFalse(SiteRules.isRubyGloss("異能", ""))
+        assertFalse(SiteRules.isRubyGloss("ギフト", "ギフト"))
+    }
+
+    @Test
+    fun isStandardBrowserCssSelector_rejectsNonStandardPseudosAndAllowsStandardCss() {
+        // 拦截 jQuery / Jsoup 非标准伪类与非法注入字符
+        assertFalse(SiteRules.isStandardBrowserCssSelector("div:contains(Chapter)"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector("p:containsOwn(Next)"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector("p:matches(^Chapter\\s+\\d+)"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector("div.story p:eq(0)"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector("div.story p:gt(1)"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector("div.story p:lt(3)"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector("div.story { display: none; }"))
+        assertFalse(SiteRules.isStandardBrowserCssSelector(""))
+        assertFalse(SiteRules.isStandardBrowserCssSelector(".chapter-content, "))
+
+        // 放行标准浏览器 querySelectorAll CSS 选择器
+        assertTrue(SiteRules.isStandardBrowserCssSelector(".chapter-content"))
+        assertTrue(SiteRules.isStandardBrowserCssSelector("#chp_raw"))
+        assertTrue(
+            SiteRules.isStandardBrowserCssSelector(
+                "#chapters > .chapter > div.userstuff[role=\"article\"], #workskin div.userstuff",
+            ),
+        )
+        assertTrue(
+            SiteRules.isStandardBrowserCssSelector(
+                "a[rel=\"next\"]:not([href*=\"?page=\"])",
+            ),
+        )
+    }
+
+    @Test
+    fun isOverbroadContentSelector_blocksGenericContainersAndAllowsSpecificSelectors() {
+        assertTrue(SiteRules.isOverbroadContentSelector("body"))
+        assertTrue(SiteRules.isOverbroadContentSelector("div"))
+        assertTrue(SiteRules.isOverbroadContentSelector("html, body"))
+        assertTrue(SiteRules.isOverbroadContentSelector("*"))
+        assertTrue(SiteRules.isOverbroadContentSelector("body > div > p"))
+        assertTrue(SiteRules.isOverbroadContentSelector("   "))
+
+        assertFalse(SiteRules.isOverbroadContentSelector(".chapter-content"))
+        assertFalse(SiteRules.isOverbroadContentSelector("#chp_raw"))
+        assertFalse(SiteRules.isOverbroadContentSelector("section#chapter-content, .chapter-prose"))
+        assertFalse(SiteRules.isOverbroadContentSelector(".widget-episodeBody"))
+    }
+
+    @Test
+    fun isAgeGateOrErrorText_and_isBoundaryMetaParagraph_behaveAccurately() {
+        // 年龄确认页 / 拦截页 / 错页文案检测
+        assertTrue(SiteRules.isAgeGateOrErrorText(null))
+        assertTrue(SiteRules.isAgeGateOrErrorText("   "))
+        assertTrue(SiteRules.isAgeGateOrErrorText("Age Verification Required"))
+        assertTrue(SiteRules.isAgeGateOrErrorText("Are you over 18? Please confirm your age."))
+        assertTrue(SiteRules.isAgeGateOrErrorText("Just a moment... Checking your browser"))
+        assertTrue(SiteRules.isAgeGateOrErrorText("404 Not Found"))
+        assertTrue(SiteRules.isAgeGateOrErrorText("需要年龄验证，请确认年龄后继续"))
+        assertTrue(SiteRules.isAgeGateOrErrorText("章节抓取失败"))
+        assertTrue(SiteRules.isAgeGateOrErrorText("未命名章节"))
+
+        assertFalse(SiteRules.isAgeGateOrErrorText("Chapter 1: The Awakening"))
+        assertFalse(SiteRules.isAgeGateOrErrorText("第一章 黎明之前"))
+        assertFalse(SiteRules.isAgeGateOrErrorText("Rain tapped softly against the arched window."))
+
+        // 章节首尾元信息段落过滤（仅限首尾边界，不误伤正文与常规叙事）
+        assertTrue(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "Disclaimer: All characters are fictional.",
+                index = 0,
+                total = 30,
+            ),
+        )
+        assertTrue(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "Author's Note: Thank you for reading!",
+                index = 2,
+                total = 30,
+            ),
+        )
+        assertTrue(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "By Jane_Writer",
+                index = 1,
+                total = 30,
+            ),
+        )
+        assertFalse(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "By the time he opened the door, the street was already empty.",
+                index = 1,
+                total = 30,
+            ),
+        )
+        assertTrue(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "End of Chapter 5",
+                index = 29,
+                total = 30,
+            ),
+        )
+        assertTrue(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "To be continued...",
+                index = 28,
+                total = 30,
+            ),
+        )
+        assertFalse(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "Disclaimer: This line appears in the middle of the story.",
+                index = 14,
+                total = 30,
+            ),
+        )
+        assertFalse(
+            SiteRules.isBoundaryMetaParagraph(
+                text = "She folded the letter and stepped into the morning mist.",
+                index = 29,
+                total = 30,
+            ),
+        )
+    }
+
+    @Test
+    fun sharedHttpClient_isSameRootDomain_isolatesCrossSiteCookiesCorrectly() {
+        // 同主域子域共享返回 true
+        assertTrue(
+            SharedHttpClient.isSameRootDomain(
+                "https://a.example.com/story/1",
+                "https://b.example.com/assets/cover.jpg",
+            ),
+        )
+        assertTrue(
+            SharedHttpClient.isSameRootDomain(
+                "https://A.EXAMPLE.COM/page",
+                "https://example.com/",
+            ),
+        )
+        assertTrue(
+            SharedHttpClient.isSameRootDomain(
+                "https://img.novel.co.jp/1.png",
+                "https://www.novel.co.jp/read",
+            ),
+        )
+
+        // 跨主域严格隔离返回 false（如 Pixiv 图床 vs 主站）
+        assertFalse(
+            SharedHttpClient.isSameRootDomain(
+                "https://i.pximg.net/img-original/img/12345.png",
+                "https://www.pixiv.net/",
+            ),
+        )
+
+        // 二级公共后缀（如 co.jp / com.cn）下不同站点不可误判为同域
+        assertFalse(
+            SharedHttpClient.isSameRootDomain(
+                "https://a.co.jp/novel",
+                "https://b.co.jp/novel",
+            ),
+        )
+        assertFalse(
+            SharedHttpClient.isSameRootDomain(
+                "https://a.com.cn/index",
+                "https://b.com.cn/index",
+            ),
+        )
+        assertFalse(
+            SharedHttpClient.isSameRootDomain(
+                "invalid-url",
+                "https://example.com/",
+            ),
+        )
+    }
+
+    @Test
+    fun crashLogger_sanitize_redactsBearerSkApiKeyAndCookieSecrets() {
+        val rawLog = """
+            java.io.IOException: HTTP 401
+            Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.superSecretJwtPayload
+            OpenAI Key: sk-proj-AbCdEf1234567890SecretKey
+            "api_key": "raw_secret_api_key_value"
+            Cookie: PHPSESSID=secret_session_123; cf_clearance=token_xyz_789
+            at com.yiyue.reader.backend.translator.LlmHttpClient.execute(LlmHttpClient.kt:246)
+        """.trimIndent()
+
+        val sanitized = YiYueCrashLogger.sanitize(rawLog)
+
+        assertFalse(sanitized.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(sanitized.contains("superSecretJwtPayload"))
+        assertFalse(sanitized.contains("sk-proj-AbCdEf1234567890SecretKey"))
+        assertFalse(sanitized.contains("raw_secret_api_key_value"))
+        assertFalse(sanitized.contains("PHPSESSID=secret_session_123"))
+        assertFalse(sanitized.contains("cf_clearance=token_xyz_789"))
+
+        assertTrue(sanitized.contains("[REDACTED]"))
+        assertTrue(sanitized.contains("LlmHttpClient.kt:246"))
+    }
+}

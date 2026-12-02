@@ -1,127 +1,26 @@
 (function () {
   'use strict';
-  if (window.__YiYue && window.__YiYue.__version === '1.3') return;
+  if (window.__YiYue && window.__YiYue.__version === '1.4') return;
 
-  var RULES = [
-    {
-      id: 'mcstories',
-      match: /(^|\.)mcstories\.com$/i,
-      bookTitleSelector: 'h3.title, h2.title, .mc_title, article > h1, h1',
-      titleSelector: 'h3.title, h2.title, .mc_title, article > h1, h2, h1, .title',
-      contentSelector: '#mcstories, article, div.story',
-      bodyParagraphs: true,
-      metaFilter: true,
-      guessNextChapter: true
-    },
-    {
-      id: 'literotica',
-      match: /(^|\.)literotica\.com$/i,
-      bookTitleSelector: 'h1[class*="_title"], h1.headline, .b-story-header h1, .j_bm h1',
-      titleSelector: 'h1[class*="_title"], h1.headline, .b-story-header h1, .j_bm h1',
-      contentSelector: '.aa_ht > div, .aa_ht, .b-story-body-x > div, .b-story-body-x, [class*="_article__content"], .panel.article',
-      nextPageSelector: 'a[class*="_pagination__item"][title*="Next" i], a.l_bJ[title*="Next" i], .b-pager-next a[href*="?page="], a[rel="next"][href*="?page="]',
-      nextChapterSelector: '[class*="_series__next"] a[href*="/s/"], [class*="_ReadNext"] a[href*="/s/"], .b-pager-next a:not([href*="?page="])',
-      prevChapterSelector: '[class*="_series__prev"] a[href*="/s/"], .b-pager-prev a:not([href*="?page="])'
-    },
-    {
-      id: 'readonlymind',
-      match: /(^|\.)readonlymind\.com$/i,
-      bookTitleSelector: '.chapter-overview > header h1, .story-overview h1, meta[property="og:title"]',
-      titleSelector: '.chapter-overview > header h2, .chapter-title, .chapter-overview > header h1',
-      authorSelector: 'meta[name="author"], .chapter-overview > header h3 a, .chapter-overview a.author, .story-overview a.author',
-      contentSelector: 'section#chapter-content, #chapter-content, .chapter-prose, .chapter-content',
-      nextChapterSelector: '.chapter-navigation-next a, nav.chapter-navigation a[rel="next"]',
-      prevChapterSelector: '.chapter-navigation-previous a, nav.chapter-navigation a[rel="prev"]',
-      guessNextChapter: true
-    },
-    {
-      id: 'ao3',
-      match: /(^|\.)archiveofourown\.org$/i,
-      bookTitleSelector: 'h2.title.heading, .preface h2.title',
-      titleSelector: '#chapters > .chapter h3.title, h2.title.heading',
-      authorSelector: '.preface a[rel="author"], h3.byline a[rel="author"]',
-      contentSelector: '#chapters > .chapter > div.userstuff[role="article"], #chapters div.userstuff[role="article"], #workskin div.userstuff',
-      nextChapterSelector: 'li.chapter.next a',
-      prevChapterSelector: 'li.chapter.previous a'
-    },
-    {
-      id: 'royalroad',
-      match: /(^|\.)royalroad\.com$/i,
-      bookTitleSelector: '.fic-header h2, .fic-header h1, .fic-title h1',
-      titleSelector: '.fic-header h1, h1.font-white',
-      authorSelector: '.fic-header h4 a, .fic-header a[href*="/profile/"]',
-      contentSelector: '.chapter-inner.chapter-content',
-      nextChapterSelector: '.nav-buttons a[rel="next"]',
-      prevChapterSelector: '.nav-buttons a[rel="prev"]',
-      strictVisibility: true
-    },
-    {
-      id: 'scribblehub',
-      match: /(^|\.)scribblehub\.com$/i,
-      bookTitleSelector: '.chp_byauthor a[href*="/series/"], .fic_title',
-      titleSelector: '.chapter-title',
-      authorSelector: '.chp_byauthor a[href*="/profile/"], .auth_name_fic',
-      contentSelector: '#chp_raw',
-      nextChapterSelector: 'a.btn-next',
-      prevChapterSelector: 'a.btn-prev'
-    },
-    {
-      id: 'fanfiction',
-      match: /(^|\.)fanfiction\.net$/i,
-      bookTitleSelector: '#profile_top b.xcontrast_txt',
-      titleSelector: '#profile_top b.xcontrast_txt',
-      authorSelector: '#profile_top a.xcontrast_txt[href*="/u/"]',
-      contentSelector: '#storytext'
-    },
-    {
-      id: 'chyoa',
-      match: /(^|\.)chyoa\.com$/i,
-      bookTitleSelector: '.story-head h1, header.question-header h1',
-      titleSelector: 'header.question-header h1, .story-head h1',
-      contentSelector: '.chapter-content',
-      choiceSelector: '.question-content ul li a[href]'
-    },
-    {
-      id: 'syosetu',
-      match: /(^|\.)syosetu\.com$/i,
-      bookTitleSelector: '.p-novel__title, .novel_title, .c-announce a[href*="/"]',
-      titleSelector: '.p-novel__subtitle, .novel_subtitle, .p-novel__title',
-      authorSelector: '.p-novel__author a, .novel_writername a',
-      contentSelector: '.js-novel-text.p-novel__text--honbun, .p-novel__body, #novel_honbun',
-      nextChapterSelector: '.c-pager__item--next, a.novelview_pager-next',
-      prevChapterSelector: '.c-pager__item--before, a.novelview_pager-before'
-    },
-    {
-      id: 'kakuyomu',
-      match: /(^|\.)kakuyomu\.jp$/i,
-      bookTitleSelector: '#contentMain-header-workTitle, .widget-workTitle',
-      titleSelector: '.widget-episodeTitle',
-      authorSelector: '#contentMain-header-author a',
-      contentSelector: '.widget-episodeBody',
-      nextChapterSelector: '#contentMain-readNextEpisode, a[href*="/episodes/"][rel="next"]',
-      prevChapterSelector: '#contentMain-readPreviousEpisode, a[href*="/episodes/"][rel="prev"]'
-    },
-    {
-      id: 'nifty',
-      match: /(^|\.)nifty\.org$/i,
-      titleSelector: 'h1, h2, title',
-      unwrapPre: true,
-      metaFilter: true
-    },
-    {
-      id: 'wattpad',
-      match: /(^|\.)wattpad\.com$/i,
-      titleSelector: 'header h1, h2.part-title',
-      contentSelector: 'pre > p, .panel-reading pre, [data-page-number]',
-      nextChapterSelector: 'a.next-part-link'
-    },
-    {
-      id: 'pixiv',
-      match: /(^|\.)pixiv\.net$/i,
-      titleSelector: 'h1, .title, [class*="title"]',
-      metaContent: true
-    }
+  // 单一规则源：由 Kotlin SiteRules.builtinRulesJson() 注入编译，不再在 JS 端硬编码重复维护
+  var RULES = [];
+
+  var RULE_WHITELIST = [
+    'contentSelector', 'titleSelector', 'bookTitleSelector', 'authorSelector',
+    'nextPageSelector', 'nextChapterSelector', 'prevChapterSelector', 'choiceSelector',
+    'bodyParagraphs', 'metaFilter', 'strictVisibility', 'multiPageChapter',
+    'unwrapPre', 'metaContent', 'guessNextChapter'
   ];
+
+  var RULE_BOOL_KEYS = {
+    bodyParagraphs: true,
+    metaFilter: true,
+    strictVisibility: true,
+    multiPageChapter: true,
+    unwrapPre: true,
+    metaContent: true,
+    guessNextChapter: true
+  };
 
   var HINTS = [
     'article', '[role="article"]', 'main', '[role="main"]',
@@ -139,8 +38,46 @@
   var CHAPTER_HEADING_RE = /^(?:ch(?:ap(?:ter)?)?|part|ep(?:isode)?|vol(?:ume)?|section|prolog(?:ue)?|epilog(?:ue)?)\b[\s.:：\-0-9]|^第\s*[0-9零一二三四五六七八九十百千万]+\s*[章话話節节回卷篇]/i;
   var NEXT_TEXT_RE = /^(?:[«‹<>\s\[\]【】()（）—\-]*)(?:next(?:\s+(?:chapter|page|part|episode))?|continue(?:\s+reading)?|下一[章節节頁页话話回篇]|下[章頁页回]|后一[章頁页]|次へ|次の[話ページ章]|次[話章])(?:[»›<>\s→➡➔›»\[\]【】()（）—\-]*)$/i;
   var PREV_TEXT_RE = /^(?:[«‹←⬅<>\s\[\]【】()（）—\-]*)(?:prev(?:ious)?(?:\s+(?:chapter|page|part|episode))?|上一[章節节頁页话話回篇]|上[章頁页回]|前一[章頁页]|前へ|前の[話ページ章]|前[話章])(?:[»›<>\s\[\]【】()（）—\-]*)$/i;
+  var NON_CHAPTER_PATH_RE = /\/(?:login|logout|signin|signup|register|search|tags?|categor(?:y|ies)|authors?|users?|members?|profile|account|settings|donate|patreon|ko-fi|discord|privacy|terms|contact|report|abuse|comments?|reviews?|bookmarks?|feed|rss)(?:\/|$)/i;
+  var STATIC_EXT_RE = /\.(?:jpg|jpeg|png|gif|webp|svg|ico|css|js|mjs|json|xml|pdf|zip|rar|7z|epub|mobi|mp3|mp4|webm)$/i;
+  var CJK_CHAR_RE = /[\u3040-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F\uFF66-\uFF9F]/;
+
+  var INLINE_STYLE_ID = 'yiyue-inline-style';
+  var INLINE_STYLE_CSS = [
+    '.yiyue-inline-trans{',
+    'display:block !important;',
+    'margin:6px 0 14px !important;',
+    'padding:6px 12px !important;',
+    'border:none !important;',
+    'border-left:2.5px solid #b0563a !important;',
+    'background-color:rgba(176,86,58,0.06) !important;',
+    'line-height:1.8 !important;',
+    'font-size:0.98em !important;',
+    'opacity:1 !important;',
+    'word-break:break-word !important;',
+    'white-space:pre-wrap !important;',
+    'box-sizing:border-box !important;',
+    '}',
+    '.yiyue-inline-trans.yiyue-inline-trans--backup{',
+    'border-left:2.5px solid #d97706 !important;',
+    'background-color:rgba(217,119,6,0.07) !important;',
+    '}',
+    '.yiyue-inline-trans.yiyue-inline-trans--preview{',
+    'opacity:0.75 !important;',
+    '}',
+    '.yiyue-inline-trans.yiyue-inline-trans--inside{',
+    'margin:8px 0 4px !important;',
+    'width:100% !important;',
+    '}'
+  ].join('\n');
 
   var customRule = null;
+  var _inlineNodes = Object.create(null);
+  var _inlineBoxes = Object.create(null);
+  var _inlineNextIdx = 0;
+  var _inlineContainer = null;
+  var _inlineRule = null;
+  var _inlineUseLeafDivs = false;
 
   function norm(s) {
     return String(s || '')
@@ -149,6 +86,110 @@
       .replace(/\r/g, '')
       .replace(/[ \t]+\n/g, '\n')
       .trim();
+  }
+
+  function effectiveTextLength(text) {
+    var s = String(text || '');
+    var sum = 0;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (/\s/.test(ch)) {
+        sum += 0.5;
+      } else if (CJK_CHAR_RE.test(ch)) {
+        sum += 2.5;
+      } else {
+        sum += 1.0;
+      }
+    }
+    return sum;
+  }
+
+  // 智能 <ruby> 义训判定：纯平假名/长音/中点/空白属于普通振假名或傍点，剥离；含片假名/拉丁字母/汉字属于义训双关，保留
+  function isRubyGloss(base, rt) {
+    var b = norm(base);
+    var r = norm(rt);
+    if (!b || !r || b === r) return false;
+    if (/^[\u3040-\u309F\u30FC\u30FB•·、。\s\u3000]+$/.test(r)) return false;
+    return /[\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9FA-Za-z\uFF21-\uFF3A\uFF41-\uFF5A\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/.test(r);
+  }
+
+  function processRubies(root) {
+    if (!root || !root.querySelectorAll) return;
+    var doc = root.ownerDocument || document;
+    var rubies = root.querySelectorAll('ruby');
+    for (var i = 0; i < rubies.length; i++) {
+      var ruby = rubies[i];
+      var out = '';
+      var baseBuf = '';
+      var nodes = ruby.childNodes;
+      for (var j = 0; j < nodes.length; j++) {
+        var n = nodes[j];
+        if (n.nodeType === 3) {
+          baseBuf += n.nodeValue || '';
+        } else if (n.nodeType === 1) {
+          var tn = n.tagName.toUpperCase();
+          if (tn === 'RP') continue;
+          if (tn === 'RT') {
+            var rtText = norm(n.textContent || '');
+            if (baseBuf && isRubyGloss(baseBuf, rtText)) {
+              out += baseBuf + '（' + rtText + '）';
+            } else {
+              out += baseBuf;
+            }
+            baseBuf = '';
+          } else {
+            baseBuf += n.textContent || '';
+          }
+        }
+      }
+      out += baseBuf;
+      ruby.replaceWith(doc.createTextNode(out));
+    }
+    root.querySelectorAll('rt, rp').forEach(function (n) { n.remove(); });
+  }
+
+  function cleanTextWithoutRuby(el) {
+    if (!el) return '';
+    var tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (tag === 'META') {
+      return norm(el.getAttribute('content') || '');
+    }
+    var clone = el.cloneNode(true);
+    clone.querySelectorAll('script, style, noscript, button, select').forEach(function (n) { n.remove(); });
+    processRubies(clone);
+    if (tag === 'PRE') {
+      clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\n'); });
+      return norm(clone.textContent || '');
+    }
+    // 用私用区占位符保留 <br> 显式换行，同时规范化源码缩进换行与多余行内空白
+    clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\uE000'); });
+    var raw = String(clone.textContent || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200b-\u200d\ufeff]/g, '')
+      .replace(/[\r\n\t ]+/g, ' ');
+    var lines = raw.split('\uE000').map(function (line) { return line.trim(); });
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function sanitizeCustomRule(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var clean = {};
+    var hasAny = false;
+    for (var i = 0; i < RULE_WHITELIST.length; i++) {
+      var k = RULE_WHITELIST[i];
+      if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+      var v = raw[k];
+      if (RULE_BOOL_KEYS[k]) {
+        if (typeof v === 'boolean') {
+          clean[k] = v;
+          hasAny = true;
+        }
+      } else if (typeof v === 'string' && v.trim()) {
+        clean[k] = v.trim();
+        hasAny = true;
+      }
+    }
+    return hasAny ? clean : null;
   }
 
   function cleanUrlForCompare(raw) {
@@ -168,14 +209,46 @@
   function computeStoryKey(rawUrl) {
     try {
       var u = new URL(String(rawUrl || location.href).replace(/%40/g, '@'), location.href);
+      var host = (u.hostname || '').toLowerCase();
       var p = (u.pathname || '/').replace(/%40/g, '@').replace(/\/+$/, '') || '/';
-      var m = p.match(/^(\/@[^/]+\/[^/]+)(?:\/\d+.*)?$/) ||
-        p.match(/^(\/works\/\d+)(?:\/(?:chapters|episodes)\/\d+)?$/i) ||
-        p.match(/^(\/fiction\/\d+)(?:\/[^/]+)?(?:\/chapter\/\d+(?:\/[^/]+)?)?$/i) ||
-        p.match(/^(\/s\/\d+)(?:\/\d+(?:\/.*)?)?$/i) ||
-        p.match(/^(.+?)\/(?:ch(?:ap(?:ter)?)?[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$/i);
+      var m = p.match(/^(\/@[^/]+\/[^/]+)(?:\/\d+.*)?$/);
+      if (m) return u.origin + m[1];
+      m = p.match(/^(\/works\/\d+)(?:\/(?:chapters|episodes)\/\d+)?$/i);
+      if (m) return u.origin + m[1];
+      m = p.match(/^(\/fiction\/\d+)(?:\/[^/]+)?(?:\/chapter\/\d+(?:\/[^/]+)?)?$/i);
+      if (m) return u.origin + m[1];
+      m = p.match(/^(\/s\/\d+)(?:\/\d+(?:\/.*)?)?$/i);
+      if (m) return u.origin + m[1];
+      m = p.match(/^\/(?:read|series)\/(\d+)/i);
+      if (m) return u.origin + '/sh/' + m[1];
+      if (/literotica\.com$/i.test(host)) {
+        m = p.match(/^\/s\/([a-z0-9-]+?)(?:-(?:ch|chap|chapter|pt|part)-\d+|-\d{1,3})?$/i);
+        if (m) return u.origin + '/s/' + m[1];
+      }
+      m = p.match(/^(.+?)\/(?:ch(?:ap(?:ter)?)?[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$/i);
       return u.origin + (m ? m[1] : p);
     } catch (e) { return ''; }
+  }
+
+  function isSameStoryUrl(candidate, originUrl) {
+    try {
+      var cu = new URL(candidate, originUrl || location.href);
+      var ou = new URL(originUrl || location.href);
+      if (cu.hostname.toLowerCase() !== ou.hostname.toLowerCase()) return false;
+      var path = (cu.pathname || '').replace(/%40/g, '@').replace(/\/+$/, '');
+      if (STATIC_EXT_RE.test(path) || NON_CHAPTER_PATH_RE.test(path)) return false;
+      if (/[?&](?:comment[_-]?page|cpage|reply|sort|order)=/i.test(cu.search)) return false;
+      var host = cu.hostname.toLowerCase();
+      var origPath = (ou.pathname || '').replace(/%40/g, '@').replace(/\/+$/, '');
+      var storyKey = computeStoryKey(ou.href);
+      if (/^\/@[^/]+\/[^/]+(?:\/.*)?$/.test(origPath)) {
+        return /^\/@[^/]+\/[^/]+\/\d+$/.test(path) && computeStoryKey(cu.href) === storyKey;
+      }
+      if (computeStoryKey(cu.href) === storyKey) return true;
+      if (/literotica\.com$/i.test(host) && /^\/s\/[a-z0-9-]+$/i.test(path)) return true;
+      if (/chyoa\.com$/i.test(host) && /^\/chapter\//i.test(path)) return true;
+      return false;
+    } catch (e) { return false; }
   }
 
   function detectSiteBrand() {
@@ -196,10 +269,24 @@
     var host = location.hostname || '';
     var base = null;
     for (var i = 0; i < RULES.length; i++) {
-      if (RULES[i].match.test(host)) { base = RULES[i]; break; }
+      if (RULES[i].match && RULES[i].match.test(host)) { base = RULES[i]; break; }
     }
     if (!customRule) return base;
-    return Object.assign({}, base || {}, customRule);
+    var merged = base ? Object.assign({}, base) : {};
+    for (var j = 0; j < RULE_WHITELIST.length; j++) {
+      var k = RULE_WHITELIST[j];
+      if (Object.prototype.hasOwnProperty.call(customRule, k)) {
+        merged[k] = customRule[k];
+      }
+    }
+    // 禁止 customRule 覆盖 match 或 id
+    if (base) {
+      merged.id = base.id;
+      merged.match = base.match;
+    } else {
+      merged.id = host ? (host.toLowerCase() + '-ai') : 'custom-ai';
+    }
+    return merged;
   }
 
   function isNoise(el) {
@@ -218,8 +305,8 @@
 
   function isVisible(el, strict) {
     if (!el) return false;
-    if (el.closest(OVERLAY_ANCESTOR_SEL)) return false;
-    var modalAncestor = el.closest('[id*="modal" i], [class*="modal" i], [class*="popup" i], [role="dialog"]');
+    if (el.closest && el.closest(OVERLAY_ANCESTOR_SEL)) return false;
+    var modalAncestor = el.closest ? el.closest('[id*="modal" i], [class*="modal" i], [class*="popup" i], [role="dialog"]') : null;
     if (modalAncestor && ((modalAncestor.textContent || '').length < 1200)) return false;
     var cur = el;
     while (cur && cur.nodeType === 1) {
@@ -231,7 +318,8 @@
       if (typeof el.checkVisibility === 'function') {
         if (!el.checkVisibility({ checkOpacity: !!strict, checkVisibilityCSS: true })) return false;
       }
-      var cs = getComputedStyle(el);
+      var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      var cs = win.getComputedStyle(el);
       if (cs.display === 'none' || cs.visibility === 'hidden') return false;
       if (strict) {
         if (parseFloat(cs.opacity) === 0 || parseFloat(cs.fontSize) === 0 || cs.clipPath === 'inset(100%)') return false;
@@ -240,24 +328,13 @@
     } catch (e) { return true; }
   }
 
-  function cleanTextWithoutRuby(el) {
-    if (!el) return '';
-    if (el.tagName && el.tagName.toUpperCase() === 'META') {
-      return norm(el.getAttribute('content') || '');
-    }
-    var clone = el.cloneNode(true);
-    clone.querySelectorAll('rt, rp, script, style, noscript, button, select').forEach(function (n) { n.remove(); });
-    clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\n'); });
-    return norm(clone.textContent || '');
-  }
-
-  function queryVisibleByPriority(selectorGroup, skipSiteNavbar) {
-    if (!selectorGroup) return null;
+  function queryVisibleByPriorityInRoot(root, selectorGroup, skipSiteNavbar) {
+    if (!root || !selectorGroup) return null;
     var siteBrand = skipSiteNavbar ? detectSiteBrand() : '';
     var parts = String(selectorGroup).split(',').map(function (s) { return s.trim(); }).filter(Boolean);
     for (var i = 0; i < parts.length; i++) {
       try {
-        var list = document.querySelectorAll(parts[i]);
+        var list = root.querySelectorAll(parts[i]);
         for (var j = 0; j < list.length; j++) {
           var el = list[j];
           if (el.tagName && el.tagName.toUpperCase() === 'META') {
@@ -271,6 +348,10 @@
       } catch (e) {}
     }
     return null;
+  }
+
+  function queryVisibleByPriority(selectorGroup, skipSiteNavbar) {
+    return queryVisibleByPriorityInRoot(document, selectorGroup, skipSiteNavbar);
   }
 
   function unwrapPre(raw) {
@@ -288,39 +369,84 @@
     }).filter(Boolean);
   }
 
+  function computeLinkRatio(el, textEff) {
+    if (!textEff || textEff <= 0) return 1;
+    var links = el.getElementsByTagName('a');
+    var linkEff = 0;
+    for (var i = 0; i < links.length; i++) {
+      linkEff += effectiveTextLength((links[i].textContent || '').trim());
+    }
+    return Math.min(1, linkEff / textEff);
+  }
+
   function scoreEl(el) {
     var raw = el.textContent || '';
-    if (raw.length < 240) return 0;
+    if (raw.length < 70) return 0;
     var text = norm(raw);
-    if (text.length < 220) return 0;
-    var links = el.getElementsByTagName('a');
-    var linkLen = 0;
-    for (var i = 0; i < links.length; i++) linkLen += (links[i].textContent || '').trim().length;
-    var linkRatio = Math.min(1, linkLen / text.length);
+    var effLen = effectiveTextLength(text);
+    if (effLen < 200) return 0;
+    var linkRatio = computeLinkRatio(el, effLen);
     if (linkRatio > 0.55) return 0;
     var pCount = el.getElementsByTagName('p').length;
     var brCount = el.getElementsByTagName('br').length;
-    var punct = (text.match(/[，。！？；：“”‘’,.!?;:"'—…]/g) || []).length;
+    var punct = (text.match(/[，。！？；：“”‘’「」『』―〜・,.!?;:"'—…]/g) || []).length;
     var punctBonus = Math.min(1.25, 0.65 + (punct / Math.max(1, text.length)) * 12);
     var paraBonus = Math.min(1.3, 0.55 + Math.min(20, pCount + Math.floor(brCount / 2)) * 0.045);
     var tag = el.tagName.toUpperCase();
     var ident = tag + ' ' + (typeof el.className === 'string' ? el.className : '') + ' ' + (el.id || '');
     var boost = (tag === 'ARTICLE' || /chapter|story|novel|episode|entry-content|post-content|honbun|userstuff|aa_ht/i.test(ident)) ? 1.28 : (tag === 'MAIN' ? 1.1 : 1);
-    return text.length * (1 - linkRatio) * punctBonus * paraBonus * boost;
+    return effLen * (1 - linkRatio) * punctBonus * paraBonus * boost;
   }
 
-  function findContentContainer(rule) {
+  // 启发式容器紧致度收缩（最多 3 层），剔除包裹在外层的评论区/推荐栏
+  function shrinkContainer(best, strict) {
+    var cur = best;
+    for (var depth = 0; depth < 3 && cur; depth++) {
+      var curEff = effectiveTextLength(norm(cur.textContent || ''));
+      if (curEff < 200) break;
+      var curLinkRatio = computeLinkRatio(cur, curEff);
+      var nextBest = null;
+      var nextBestEff = 0;
+      var children = cur.children || [];
+      for (var i = 0; i < children.length; i++) {
+        var ch = children[i];
+        var tag = ch.tagName ? ch.tagName.toUpperCase() : '';
+        if (tag === 'P' || tag === 'PRE' || tag === 'BLOCKQUOTE' || tag === 'SPAN' || tag === 'A') continue;
+        if (isSiteChrome(ch, cur) || !isVisible(ch, strict)) continue;
+        var chEff = effectiveTextLength(norm(ch.textContent || ''));
+        if (chEff >= curEff * 0.72) {
+          var chLinkRatio = computeLinkRatio(ch, chEff);
+          if (chLinkRatio <= curLinkRatio + 0.05 && chEff > nextBestEff) {
+            nextBest = ch;
+            nextBestEff = chEff;
+          }
+        }
+      }
+      if (!nextBest) break;
+      cur = nextBest;
+    }
+    return cur;
+  }
+
+  function findBestInRoot(root, rule) {
+    if (!root || !root.querySelectorAll) return { container: null, score: 0 };
+    var strict = !!(rule && rule.strictVisibility);
     if (rule && rule.contentSelector) {
-      var explicit = queryVisibleByPriority(rule.contentSelector, false);
-      if (explicit && norm(explicit.textContent).length >= 80) return explicit;
+      var explicit = queryVisibleByPriorityInRoot(root, rule.contentSelector, false);
+      if (explicit && effectiveTextLength(norm(explicit.textContent || '')) >= 120) {
+        return { container: explicit, score: 999999 };
+      }
     }
     var candidates = new Set();
     try {
-      document.querySelectorAll(HINTS.join(',')).forEach(function (el) { candidates.add(el); });
-      var ps = document.querySelectorAll('p, blockquote, pre');
-      for (var i = 0; i < Math.min(ps.length, 240); i += Math.max(1, Math.ceil(ps.length / 60))) {
+      root.querySelectorAll(HINTS.join(',')).forEach(function (el) { candidates.add(el); });
+      var ps = root.querySelectorAll('p, blockquote, pre');
+      var step = Math.max(1, Math.ceil(ps.length / 60));
+      for (var i = 0; i < Math.min(ps.length, 240); i += step) {
         var parent = ps[i].parentElement;
-        if (parent && parent !== document.body && parent !== document.documentElement) candidates.add(parent);
+        if (parent && parent.tagName && !/^(?:BODY|HTML)$/i.test(parent.tagName)) {
+          candidates.add(parent);
+        }
       }
     } catch (e) {}
     var best = null;
@@ -330,7 +456,63 @@
       var s = scoreEl(el);
       if (s > bestScore) { bestScore = s; best = el; }
     });
-    return best || document.body;
+    if (best) {
+      best = shrinkContainer(best, strict);
+    }
+    return { container: best, score: bestScore };
+  }
+
+  function probeOpenShadowRoots(root, out, depth) {
+    if (!root || depth > 3 || out.length >= 16) return;
+    try {
+      var all = root.querySelectorAll('*');
+      var limit = Math.min(all.length, 1500);
+      for (var i = 0; i < limit && out.length < 16; i++) {
+        var sr = all[i].shadowRoot;
+        if (sr) {
+          out.push(sr);
+          probeOpenShadowRoots(sr, out, depth + 1);
+        }
+      }
+    } catch (e) {}
+  }
+
+  function findContentContainer(rule) {
+    var mainRes = findBestInRoot(document, rule);
+    if (mainRes.container && mainRes.score > 0) {
+      return mainRes.container;
+    }
+
+    // 主文档无合适正文容器时，尝试探测开放 shadowRoot 与同源 iframe
+    var bestNested = null;
+    var bestNestedScore = 0;
+
+    var shadows = [];
+    probeOpenShadowRoots(document, shadows, 0);
+    for (var s = 0; s < shadows.length; s++) {
+      var sRes = findBestInRoot(shadows[s], rule);
+      if (sRes.container && sRes.score > bestNestedScore) {
+        bestNested = sRes.container;
+        bestNestedScore = sRes.score;
+      }
+    }
+
+    try {
+      var iframes = document.querySelectorAll('iframe');
+      for (var f = 0; f < iframes.length && f < 8; f++) {
+        try {
+          var idoc = iframes[f].contentDocument;
+          if (!idoc || !idoc.body) continue;
+          var iRes = findBestInRoot(idoc, rule);
+          if (iRes.container && iRes.score > bestNestedScore) {
+            bestNested = iRes.container;
+            bestNestedScore = iRes.score;
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+
+    return bestNested || document.body;
   }
 
   function extractPixivMeta() {
@@ -510,13 +692,69 @@
     return false;
   }
 
+  function findNextIntraPage(rule) {
+    try {
+      var baseUri = new URL(location.href);
+      var basePath = baseUri.pathname.replace(/\/+$/, '');
+      var curPage = parseInt(baseUri.searchParams.get('page') || '1', 10) || 1;
+      var curClean = cleanUrlForCompare(location.href);
+
+      var checkCand = function (rawHref, strictPlusOne) {
+        if (!rawHref || /^(?:javascript:|mailto:|tel:|#)/i.test(String(rawHref).trim())) return null;
+        try {
+          var nextUri = new URL(rawHref, location.href);
+          if (!/^https?:$/i.test(nextUri.protocol)) return null;
+          if (nextUri.hostname.toLowerCase() !== baseUri.hostname.toLowerCase()) return null;
+          var clean = cleanUrlForCompare(nextUri.href);
+          if (clean === curClean) return null;
+          var nextPath = nextUri.pathname.replace(/\/+$/, '');
+          var np = parseInt(nextUri.searchParams.get('page') || '0', 10) || 0;
+          if (nextPath === basePath && (strictPlusOne ? np === curPage + 1 : np > curPage)) {
+            return clean;
+          }
+          if (!strictPlusOne && rule && rule.nextPageSelector) {
+            if (np > curPage || /[?&](?:p|pg|page)=\d+/i.test(nextUri.search)) {
+              return clean;
+            }
+          }
+        } catch (e) {}
+        return null;
+      };
+
+      if (rule && rule.nextPageSelector) {
+        var parts = String(rule.nextPageSelector).split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        for (var i = 0; i < parts.length; i++) {
+          try {
+            var els = document.querySelectorAll(parts[i]);
+            for (var j = 0; j < els.length; j++) {
+              var hit = checkCand(els[j].getAttribute('href') || els[j].href, false);
+              if (hit) return hit;
+            }
+          } catch (e) {}
+        }
+      }
+
+      var pageLinks = document.querySelectorAll('a[href*="page="]');
+      for (var k = 0; k < pageLinks.length; k++) {
+        var hit2 = checkCand(pageLinks[k].getAttribute('href') || pageLinks[k].href, true);
+        if (hit2) return hit2;
+      }
+    } catch (e) {}
+    return null;
+  }
+
   function findLink(rule, dir) {
     var curClean = cleanUrlForCompare(location.href);
+    var curHost = (location.hostname || '').toLowerCase();
+    var skipIntraPage = dir === 'next' && !!(rule && rule.multiPageChapter);
+
     var isValidCand = function (rawHref) {
       if (!rawHref || /^(?:javascript:|mailto:|tel:|#)/i.test(String(rawHref).trim())) return null;
       try {
         var u = new URL(rawHref, location.href);
         if (!/^https?:$/i.test(u.protocol)) return null;
+        if (u.hostname.toLowerCase() !== curHost) return null;
+        if (skipIntraPage && u.searchParams.has('page')) return null;
         var clean = cleanUrlForCompare(u.href);
         if (clean === curClean) return null;
         return u.href;
@@ -540,16 +778,20 @@
     var rels = document.querySelectorAll('a[rel~="' + dir + '"], link[rel~="' + dir + '"]');
     for (var r = 0; r < rels.length; r++) {
       var relHit = isValidCand(rels[r].getAttribute('href') || rels[r].href);
-      if (relHit) return relHit;
+      if (relHit && isSameStoryUrl(relHit, location.href)) return relHit;
     }
 
     var re = dir === 'next' ? NEXT_TEXT_RE : PREV_TEXT_RE;
     var links = document.querySelectorAll('a[href]');
     for (var i = 0; i < links.length; i++) {
-      var txt = norm(links[i].textContent || '').replace(/\s+/g, ' ');
+      var aEl = links[i];
+      if (aEl.closest && aEl.closest('[id*="comment" i], [class*="comment" i], [id*="recommend" i], [class*="recommend" i], [id*="related" i], [class*="related" i], aside')) {
+        continue;
+      }
+      var txt = norm(aEl.textContent || '').replace(/\s+/g, ' ');
       if (re.test(txt)) {
-        var txtHit = isValidCand(links[i].getAttribute('href') || links[i].href);
-        if (txtHit) return txtHit;
+        var txtHit = isValidCand(aEl.getAttribute('href') || aEl.href);
+        if (txtHit && isSameStoryUrl(txtHit, location.href)) return txtHit;
       }
     }
 
@@ -563,7 +805,7 @@
         var unpadded = String(targetNum);
         for (var k = 0; k < links.length; k++) {
           var cand = isValidCand(links[k].getAttribute('href') || links[k].href);
-          if (!cand) continue;
+          if (!cand || !isSameStoryUrl(cand, location.href)) continue;
           try {
             var cu = new URL(cand);
             var cp = cu.pathname.replace(/%40/g, '@').replace(/\/+$/, '');
@@ -577,9 +819,167 @@
     return null;
   }
 
+  function firstSrcFromSrcset(srcset) {
+    if (!srcset) return '';
+    var parts = String(srcset).split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var cand = parts[i].trim().split(/\s+/)[0];
+      if (cand) return cand;
+    }
+    return '';
+  }
+
+  function isPlaceholderImgSrc(src) {
+    if (!src) return true;
+    if (/^data:image\/(?:svg\+xml|svg|gif)/i.test(src)) return true;
+    if (/(?:^|\/)(?:blank|spacer|transparent|placeholder|loading|spinner|grey|gray|pixel|1x1)\.(?:gif|png|jpg|jpeg|webp|svg)(?:$|\?)/i.test(src)) return true;
+    return false;
+  }
+
+  function resolveImageSrc(el) {
+    var candidates = [
+      el.getAttribute('data-original'),
+      el.getAttribute('data-lazy-src'),
+      el.getAttribute('data-src'),
+      el.getAttribute('data-echo'),
+      firstSrcFromSrcset(el.getAttribute('data-srcset') || el.getAttribute('srcset')),
+      el.currentSrc,
+      el.getAttribute('src')
+    ];
+    var baseHref = (el.ownerDocument && el.ownerDocument.baseURI) || location.href;
+    for (var i = 0; i < candidates.length; i++) {
+      var c = String(candidates[i] || '').trim();
+      if (!c || isPlaceholderImgSrc(c)) continue;
+      try {
+        return new URL(c, baseHref).href;
+      } catch (e) {}
+    }
+    return '';
+  }
+
+  function isBoundaryMetaParagraph(text, index, total) {
+    var nearStart = index < 8;
+    var nearEnd = index >= Math.max(0, total - 5);
+    if (!nearStart && !nearEnd) return false;
+    var clean = norm(text);
+    if (clean.length > 220) return false;
+    if (nearStart) {
+      if (/^(?:disclaimer|copyright|legal\s+notice|archive\s+notes?|author'?s?\s+notes?|intro\s*comments?|synopsis|summary|tags?|codes?|categories|warnings?|author|written\s+by|posted(?:\s+on)?|published(?:\s+on)?|updated(?:\s+on)?|date|words?|word\s+count|length|rating|chapters?|作者|字[数數]|发[布佈]时间|更新时间|日期|标[签籤]|简介)\s*[:：\-—]/i.test(clean)) {
+        return true;
+      }
+      if (/^copyright\s+(?:©|\(c\)|\d{4}|by\b)/i.test(clean)) return true;
+      if (/^(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,3}(?:,\d{3})*\s*(?:words?|字|文字))$/i.test(clean)) return true;
+      if (clean.length <= 75 &&
+          /^by\s+[A-Za-z0-9_@.\-' ]+$/i.test(clean) &&
+          !/^by\s+(?:the|then|now|far|all|some|any|most|no|this|that|these|those|my|his|her|our|their|its|morning|night|noon|evening|midnight|dawn|dusk|time|way)\b/i.test(clean)) {
+        return true;
+      }
+    }
+    if (nearEnd) {
+      if (clean.length <= 120 && /^(?:end\s+of\s+(?:part|chapter|book)|to\s+be\s+continued\.{0,3}|send\s+feedback\s+to\b|comments?\s+and\s+feedback\b|return\s+to\s+(?:index|top|story)|posted(?:\s+on)?\s*[:：]|updated(?:\s+on)?\s*[:：]|words?\s*[:：]|字[数數]\s*[:：]|作者有[话話]说)/i.test(clean)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  var PHRASING_TAGS = {
+    SPAN: true, A: true, B: true, I: true, EM: true, STRONG: true, U: true, S: true,
+    SUB: true, SUP: true, RUBY: true, FONT: true, SMALL: true, BIG: true, MARK: true,
+    DEL: true, INS: true, WBR: true, ABBR: true, CITE: true, CODE: true, Q: true
+  };
+
+  // 安全探测并（在 attachInlineIds=true 时）包裹纯 <br> 分隔的段落，避免“显示能直译却 0 段报错”
+  function extractBrSegments(container, attachInlineIds) {
+    if (!container || container === document.body || container === document.documentElement) return null;
+    if (container.querySelectorAll('br').length < 1) return null;
+    var doc = container.ownerDocument || document;
+    var children = Array.prototype.slice.call(container.childNodes);
+    // 仅在直接子节点全部为纯行内/文本/<br>/<hr> 节点时安全包裹
+    for (var i = 0; i < children.length; i++) {
+      var n = children[i];
+      if (n.nodeType === 3 || n.nodeType === 8) continue;
+      if (n.nodeType === 1) {
+        var tn = n.tagName.toUpperCase();
+        if (tn === 'BR' || tn === 'HR' || PHRASING_TAGS[tn]) continue;
+      }
+      return null;
+    }
+
+    var measureRunText = function (nodes) {
+      var tmp = doc.createElement('div');
+      for (var k = 0; k < nodes.length; k++) tmp.appendChild(nodes[k].cloneNode(true));
+      return cleanTextWithoutRuby(tmp);
+    };
+
+    var buildRuns = function (splitOnSingleBr) {
+      var runs = [];
+      var cur = [];
+      var brStreak = 0;
+      var flush = function () {
+        if (!cur.length) return;
+        var txt = measureRunText(cur);
+        if (txt) {
+          runs.push({ type: 'TEXT', text: txt, kind: SCENE_BREAK_RE.test(txt) ? 'DIVIDER' : 'BODY', nodes: cur.slice() });
+        }
+        cur = [];
+      };
+      for (var idx = 0; idx < children.length; idx++) {
+        var node = children[idx];
+        if (node.nodeType === 8) continue;
+        if (node.nodeType === 1 && node.tagName.toUpperCase() === 'HR') {
+          flush();
+          brStreak = 0;
+          runs.push({ type: 'TEXT', text: '✦  ✦  ✦', kind: 'DIVIDER', nodes: null });
+          continue;
+        }
+        if (node.nodeType === 1 && node.tagName.toUpperCase() === 'BR') {
+          brStreak++;
+          if (splitOnSingleBr || brStreak >= 2) {
+            flush();
+          }
+          continue;
+        }
+        if (node.nodeType === 3 && !String(node.nodeValue || '').trim()) {
+          if (brStreak > 0) continue;
+          if (cur.length) cur.push(node);
+          continue;
+        }
+        if (brStreak === 1 && !splitOnSingleBr && cur.length) {
+          // 保留段内单 <br>
+          var prev = children[idx - 1];
+          if (prev && prev.nodeType === 1 && prev.tagName.toUpperCase() === 'BR') {
+            cur.push(prev);
+          }
+        }
+        brStreak = 0;
+        cur.push(node);
+      }
+      flush();
+      return runs;
+    };
+
+    var chosen = buildRuns(false);
+    var nonDivCount = chosen.filter(function (r) { return r.kind !== 'DIVIDER'; }).length;
+    if (nonDivCount < 2) {
+      chosen = buildRuns(true);
+      nonDivCount = chosen.filter(function (r) { return r.kind !== 'DIVIDER'; }).length;
+    }
+    if (nonDivCount < 2) return null;
+
+    return chosen.map(function (r) {
+      return {
+        block: { type: 'TEXT', text: r.text, kind: r.kind, mountable: !!(r.nodes && r.kind !== 'DIVIDER') },
+        hostEl: null,
+        wrapNodes: (r.nodes && r.kind !== 'DIVIDER') ? r.nodes : null
+      };
+    });
+  }
+
   function extractBlocksFromContainer(container, rule, attachInlineIds) {
     var strict = !!(rule && rule.strictVisibility);
-    var blocks = [];
+    var entries = [];
+    var usedLeafDivs = false;
 
     var nodeSel = 'p, center, blockquote, pre, li, hr, img, h1, h2, h3, h4, h5, h6';
     var els = Array.prototype.slice.call(container.querySelectorAll(nodeSel));
@@ -591,25 +991,40 @@
       var tag = el.tagName.toUpperCase();
 
       if (tag === 'IMG') {
-        var src = el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '';
-        if (!src || /^data:image\/svg/i.test(src)) continue;
-        try { src = new URL(src, location.href).href; } catch (e) { continue; }
+        var src = resolveImageSrc(el);
+        if (!src) continue;
         var rect = el.getBoundingClientRect();
+        var natW = el.naturalWidth || 0;
+        var natH = el.naturalHeight || 0;
         if ((rect.width > 0 && rect.width < 60) || (rect.height > 0 && rect.height < 60)) continue;
-        if (/avatar|emoji|icon|badge|logo|pixel|tracker/i.test(src + ' ' + (el.className || ''))) continue;
-        blocks.push({ type: 'IMAGE', url: src, caption: norm(el.getAttribute('alt') || '') || null });
+        if ((natW > 0 && natW < 60) || (natH > 0 && natH < 60)) continue;
+        var attrW = parseInt(el.getAttribute('width') || '0', 10);
+        var attrH = parseInt(el.getAttribute('height') || '0', 10);
+        if ((attrW > 0 && attrW < 60) || (attrH > 0 && attrH < 60)) continue;
+        var imgCls = typeof el.className === 'string' ? el.className : '';
+        if (/avatar|emoji|icon|badge|logo|pixel|tracker|spacer|placeholder/i.test(src + ' ' + imgCls + ' ' + (el.getAttribute('alt') || ''))) continue;
+        entries.push({
+          block: { type: 'IMAGE', url: src, caption: norm(el.getAttribute('alt') || '') || null, mountable: false },
+          hostEl: null
+        });
         continue;
       }
 
       if (tag === 'HR') {
-        blocks.push({ type: 'TEXT', text: '✦  ✦  ✦', kind: 'DIVIDER' });
+        entries.push({
+          block: { type: 'TEXT', text: '✦  ✦  ✦', kind: 'DIVIDER', mountable: false },
+          hostEl: null
+        });
         continue;
       }
 
       if (tag === 'PRE' && ((rule && rule.unwrapPre) || (el.textContent || '').length > 500)) {
         var preParas = unwrapPre(el.textContent || '');
         for (var j = 0; j < preParas.length; j++) {
-          blocks.push({ type: 'TEXT', text: preParas[j], kind: SCENE_BREAK_RE.test(preParas[j]) ? 'DIVIDER' : 'BODY' });
+          entries.push({
+            block: { type: 'TEXT', text: preParas[j], kind: SCENE_BREAK_RE.test(preParas[j]) ? 'DIVIDER' : 'BODY', mountable: false },
+            hostEl: null
+          });
         }
         continue;
       }
@@ -621,15 +1036,16 @@
       var text = cleanTextWithoutRuby(el);
       if (!text) continue;
       var kind = SCENE_BREAK_RE.test(text) ? 'DIVIDER' : (/^H[1-6]|CENTER$/.test(tag) ? 'HEADING' : 'BODY');
-      if (attachInlineIds && kind !== 'DIVIDER') {
-        el.setAttribute('data-yiyue-idx', String(blocks.length));
-      }
-      blocks.push({ type: 'TEXT', text: text, kind: kind, inlineReady: attachInlineIds });
+      entries.push({
+        block: { type: 'TEXT', text: text, kind: kind, mountable: kind !== 'DIVIDER' },
+        hostEl: kind !== 'DIVIDER' ? el : null
+      });
     }
 
     // 兼容用叶子 <div> 作为段落的网站（同时支持原地直译挂载）
-    if (blocks.filter(function (b) { return b.type === 'TEXT'; }).length < 2) {
+    if (entries.filter(function (e) { return e.block.type === 'TEXT'; }).length < 2) {
       var divs = Array.prototype.slice.call(container.querySelectorAll('div'));
+      var divAdded = 0;
       for (var d = 0; d < divs.length; d++) {
         var divEl = divs[d];
         if (divEl === container || divEl.closest('.yiyue-inline-trans')) continue;
@@ -638,45 +1054,211 @@
         var dt = cleanTextWithoutRuby(divEl);
         if (!dt) continue;
         var dk = SCENE_BREAK_RE.test(dt) ? 'DIVIDER' : 'BODY';
-        if (attachInlineIds && dk !== 'DIVIDER') {
-          divEl.setAttribute('data-yiyue-idx', String(blocks.length));
+        entries.push({
+          block: { type: 'TEXT', text: dt, kind: dk, mountable: dk !== 'DIVIDER' },
+          hostEl: dk !== 'DIVIDER' ? divEl : null
+        });
+        divAdded++;
+      }
+      if (divAdded >= 2) usedLeafDivs = true;
+    }
+
+    // 纯 <br> 分隔降级：优先安全包裹可挂载行内片段，无法安全包裹时诚实标记 mountable=false
+    if (entries.filter(function (e) { return e.block.type === 'TEXT'; }).length < 2) {
+      var brEntries = extractBrSegments(container, attachInlineIds);
+      if (brEntries && brEntries.length >= 2) {
+        entries = brEntries;
+      } else {
+        var clone = container.cloneNode(true);
+        clone.querySelectorAll('script, style, noscript, nav, aside, footer, form, button, select, ' + OVERLAY_ANCESTOR_SEL).forEach(function (n) { n.remove(); });
+        processRubies(clone);
+        clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\n'); });
+        clone.querySelectorAll('hr').forEach(function (hr) { hr.replaceWith('\n\n✦  ✦  ✦\n\n'); });
+        var rawText = (rule && rule.unwrapPre) ? unwrapPre(clone.textContent || '').join('\n\n') : (clone.textContent || '');
+        var split = rawText.replace(/\r/g, '').split(/\n\s*\n/).map(norm).filter(Boolean);
+        if (split.length < 2) split = rawText.replace(/\r/g, '').split('\n').map(norm).filter(Boolean);
+        if (split.length >= 2) {
+          entries = split.map(function (p) {
+            return {
+              block: { type: 'TEXT', text: p, kind: SCENE_BREAK_RE.test(p) ? 'DIVIDER' : 'BODY', mountable: false },
+              hostEl: null
+            };
+          });
         }
-        blocks.push({ type: 'TEXT', text: dt, kind: dk, inlineReady: attachInlineIds });
       }
     }
 
-    if (blocks.filter(function (b) { return b.type === 'TEXT'; }).length < 2) {
-      var clone = container.cloneNode(true);
-      clone.querySelectorAll('rt, rp, script, style, noscript, nav, aside, footer, form, button, select, ' + OVERLAY_ANCESTOR_SEL).forEach(function (n) { n.remove(); });
-      clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\n'); });
-      clone.querySelectorAll('hr').forEach(function (hr) { hr.replaceWith('\n\n✦  ✦  ✦\n\n'); });
-      var rawText = (rule && rule.unwrapPre) ? unwrapPre(clone.textContent || '').join('\n\n') : (clone.textContent || '');
-      var split = rawText.replace(/\r/g, '').split(/\n\s*\n/).map(norm).filter(Boolean);
-      if (split.length < 2) split = rawText.replace(/\r/g, '').split('\n').map(norm).filter(Boolean);
-      if (split.length >= 2) {
-        blocks = split.map(function (p) {
-          return { type: 'TEXT', text: p, kind: SCENE_BREAK_RE.test(p) ? 'DIVIDER' : 'BODY' };
-        });
+    // 补齐 metaFilter：过滤首尾常见作者/字数/日期元信息短段
+    if (rule && rule.metaFilter && entries.length > 0) {
+      var total = entries.length;
+      var kept = [];
+      for (var m = 0; m < total; m++) {
+        var b = entries[m].block;
+        if (b.type === 'TEXT' && b.kind === 'BODY' && isBoundaryMetaParagraph(b.text, m, total)) {
+          continue;
+        }
+        kept.push(entries[m]);
       }
+      entries = kept;
     }
-    return blocks;
+
+    // 仅在过滤完成后统一分配连续索引并（按需）挂载 DOM 节点
+    var doc = container.ownerDocument || document;
+    var blocks = [];
+    var hostEls = [];
+    for (var idx = 0; idx < entries.length; idx++) {
+      var ent = entries[idx];
+      var hostEl = ent.hostEl;
+      if (attachInlineIds && !hostEl && ent.wrapNodes && ent.wrapNodes.length > 0) {
+        try {
+          var firstNode = ent.wrapNodes[0];
+          if (firstNode && firstNode.parentNode) {
+            var wrapSpan = doc.createElement('span');
+            wrapSpan.className = 'yiyue-br-wrap';
+            firstNode.parentNode.insertBefore(wrapSpan, firstNode);
+            for (var wn = 0; wn < ent.wrapNodes.length; wn++) {
+              if (ent.wrapNodes[wn].parentNode === wrapSpan.parentNode) {
+                wrapSpan.appendChild(ent.wrapNodes[wn]);
+              }
+            }
+            hostEl = wrapSpan;
+          }
+        } catch (e) {
+          hostEl = null;
+        }
+      }
+      if (attachInlineIds && hostEl) {
+        hostEl.setAttribute('data-yiyue-idx', String(idx));
+      }
+      blocks.push(ent.block);
+      hostEls.push(hostEl || null);
+    }
+
+    return { blocks: blocks, hostEls: hostEls, usedLeafDivs: usedLeafDivs };
   }
 
   function extractBestBlocks(rule, attachInlineIds) {
     var container = findContentContainer(rule);
-    var blocks = container ? extractBlocksFromContainer(container, rule, attachInlineIds) : [];
-    var textCount = blocks.filter(function (b) { return b.type === 'TEXT' && b.kind !== 'DIVIDER'; }).length;
+    var res = container ? extractBlocksFromContainer(container, rule, attachInlineIds) : { blocks: [], hostEls: [], usedLeafDivs: false };
+    var textCount = res.blocks.filter(function (b) { return b.type === 'TEXT' && b.kind !== 'DIVIDER'; }).length;
     if (textCount < 2 && rule && rule.contentSelector) {
       var fallback = findContentContainer(null);
       if (fallback && fallback !== container) {
-        var fbBlocks = extractBlocksFromContainer(fallback, rule, attachInlineIds);
-        if (fbBlocks.length > blocks.length) {
+        if (attachInlineIds) {
+          clearContainerInlineMarks(container);
+        }
+        var fbRes = extractBlocksFromContainer(fallback, rule, attachInlineIds);
+        if (fbRes.blocks.length > res.blocks.length) {
           container = fallback;
-          blocks = fbBlocks;
+          res = fbRes;
         }
       }
     }
-    return { container: container, blocks: blocks };
+    return { container: container, blocks: res.blocks, hostEls: res.hostEls, usedLeafDivs: res.usedLeafDivs };
+  }
+
+  function injectInlineStyleIntoRoot(target) {
+    if (!target) return;
+    try {
+      var existing = target.getElementById ? target.getElementById(INLINE_STYLE_ID) : target.querySelector('#' + INLINE_STYLE_ID);
+      if (existing) {
+        if (existing.textContent !== INLINE_STYLE_CSS) existing.textContent = INLINE_STYLE_CSS;
+        return;
+      }
+      var doc = target.ownerDocument || (target.nodeType === 9 ? target : document);
+      var styleEl = doc.createElement('style');
+      styleEl.id = INLINE_STYLE_ID;
+      styleEl.textContent = INLINE_STYLE_CSS;
+      if (target.nodeType === 9) {
+        (target.head || target.documentElement).appendChild(styleEl);
+      } else {
+        target.appendChild(styleEl);
+      }
+    } catch (e) {}
+  }
+
+  function ensureInlineStyle(container) {
+    injectInlineStyleIntoRoot(document);
+    if (container) {
+      try {
+        var rootNode = typeof container.getRootNode === 'function' ? container.getRootNode() : container.ownerDocument;
+        if (rootNode && rootNode !== document) {
+          injectInlineStyleIntoRoot(rootNode);
+        }
+      } catch (e) {}
+    }
+  }
+
+  function shouldMountInside(host) {
+    if (!host || host.nodeType !== 1) return false;
+    var tag = host.tagName ? host.tagName.toUpperCase() : '';
+    if (tag === 'LI') return true;
+    var parent = host.parentElement;
+    if (parent) {
+      try {
+        var win = (parent.ownerDocument && parent.ownerDocument.defaultView) || window;
+        var disp = (win.getComputedStyle(parent).display || '').toLowerCase();
+        if (disp.indexOf('flex') !== -1 || disp.indexOf('grid') !== -1) return true;
+      } catch (e) {}
+    }
+    return false;
+  }
+
+  function upsertInlineBox(host, idx, text, isPreview, viaBackup) {
+    if (!host) return;
+    var key = String(idx);
+    var inside = shouldMountInside(host);
+    var box = _inlineBoxes[key];
+    if (box && !box.isConnected) {
+      box = null;
+    }
+    if (!box) {
+      if (inside) {
+        var ch = host.children;
+        for (var i = ch.length - 1; i >= 0; i--) {
+          if (ch[i].classList && ch[i].classList.contains('yiyue-inline-trans') && ch[i].getAttribute('data-for') === key) {
+            box = ch[i];
+            break;
+          }
+        }
+      } else {
+        var sib = host.nextElementSibling;
+        if (sib && sib.classList && sib.classList.contains('yiyue-inline-trans') && sib.getAttribute('data-for') === key) {
+          box = sib;
+        }
+      }
+    }
+    if (!box) {
+      var doc = host.ownerDocument || document;
+      box = doc.createElement('div');
+      box.setAttribute('data-for', key);
+      if (inside) {
+        host.appendChild(box);
+      } else {
+        host.insertAdjacentElement('afterend', box);
+      }
+      _inlineBoxes[key] = box;
+    }
+    var cls = 'yiyue-inline-trans';
+    if (viaBackup) cls += ' yiyue-inline-trans--backup';
+    if (isPreview) cls += ' yiyue-inline-trans--preview';
+    if (inside) cls += ' yiyue-inline-trans--inside';
+    if (box.className !== cls) box.className = cls;
+    if (box.textContent !== text) box.textContent = text;
+  }
+
+  function clearContainerInlineMarks(root) {
+    if (!root || !root.querySelectorAll) return;
+    try {
+      root.querySelectorAll('.yiyue-inline-trans').forEach(function (el) { el.remove(); });
+      root.querySelectorAll('[data-yiyue-idx]').forEach(function (el) { el.removeAttribute('data-yiyue-idx'); });
+      root.querySelectorAll('.yiyue-br-wrap').forEach(function (wrap) {
+        var p = wrap.parentNode;
+        if (!p) return;
+        while (wrap.firstChild) p.insertBefore(wrap.firstChild, wrap);
+        p.removeChild(wrap);
+      });
+    } catch (e) {}
   }
 
   function describeEl(el) {
@@ -688,10 +1270,33 @@
   }
 
   window.__YiYue = {
-    __version: '1.3',
+    __version: '1.4',
+
+    setBuiltinRules: function (jsonStr) {
+      try {
+        var arr = typeof jsonStr === 'string' ? JSON.parse(jsonStr) : jsonStr;
+        if (!Array.isArray(arr)) return;
+        var compiled = [];
+        for (var i = 0; i < arr.length; i++) {
+          var item = arr[i];
+          if (!item || typeof item !== 'object' || !item.hostPattern) continue;
+          try {
+            var copy = Object.assign({}, item);
+            copy.match = new RegExp(item.hostPattern, 'i');
+            compiled.push(copy);
+          } catch (e) {}
+        }
+        RULES = compiled;
+      } catch (e) {}
+    },
 
     setCustomRule: function (jsonStr) {
-      try { customRule = jsonStr ? JSON.parse(jsonStr) : null; } catch (e) { customRule = null; }
+      try {
+        var parsed = jsonStr ? (typeof jsonStr === 'string' ? JSON.parse(jsonStr) : jsonStr) : null;
+        customRule = sanitizeCustomRule(parsed);
+      } catch (e) {
+        customRule = null;
+      }
     },
 
     analyze: function () {
@@ -699,13 +1304,18 @@
       if (rule && rule.metaContent) {
         var px = extractPixivMeta();
         if (px && px.blocks.length >= 1) {
+          // 诚实检查 DOM 实际可挂载段落数：若 Pixiv 仅从 #meta-preload-data 拿到正文但 DOM 无可挂载段落，supportsInline 必须为 false
+          var domExtracted = extractBestBlocks(rule, false);
+          var domMountable = domExtracted.blocks.filter(function (b) {
+            return b.type === 'TEXT' && b.kind !== 'DIVIDER' && b.mountable;
+          }).length;
           return JSON.stringify({
             isNovelChapter: true,
             title: px.title,
             bookTitle: px.bookTitle || px.title,
             paragraphCount: px.blocks.length,
             siteRuleId: rule.id,
-            supportsInline: true,
+            supportsInline: domMountable >= 2,
             isAgeGate: false
           });
         }
@@ -714,8 +1324,9 @@
       var bookTitle = extractBookTitle(rule, title);
       var extracted = extractBestBlocks(rule, false);
       var textBlocks = extracted.blocks.filter(function (b) { return b.type === 'TEXT' && b.kind !== 'DIVIDER'; });
-      var totalChars = textBlocks.reduce(function (s, b) { return s + b.text.length; }, 0);
-      var ok = (textBlocks.length >= 2 && totalChars >= 90) || totalChars >= 280;
+      var mountableCount = textBlocks.filter(function (b) { return !!b.mountable; }).length;
+      var totalEffChars = textBlocks.reduce(function (s, b) { return s + effectiveTextLength(b.text); }, 0);
+      var ok = (textBlocks.length >= 2 && totalEffChars >= 90) || totalEffChars >= 280;
       var isGate = !ok && detectVisibleAgeGate();
       return JSON.stringify({
         isNovelChapter: ok,
@@ -723,7 +1334,7 @@
         bookTitle: bookTitle,
         paragraphCount: textBlocks.length,
         siteRuleId: rule ? rule.id : null,
-        supportsInline: textBlocks.length >= 2,
+        supportsInline: mountableCount >= 2,
         isAgeGate: isGate
       });
     },
@@ -797,50 +1408,217 @@
         choices: choices,
         prevUrl: findLink(rule, 'prev'),
         nextUrl: findLink(rule, 'next'),
+        intraNextUrl: findNextIntraPage(rule),
         chapterList: chapterList
       });
     },
 
-    prepareInline: function () {
+    _inlineSessionId: 0,
+
+    prepareInline: function (sessionId) {
       this.clearInline();
+      this._inlineSessionId = Number(sessionId) || 1;
       var rule = matchRule();
       var extracted = extractBestBlocks(rule, true);
       var container = extracted.container;
       var blocks = extracted.blocks;
-      if (!container || !blocks.length) return '[]';
+      var hostEls = extracted.hostEls || [];
+      if (!container || !blocks.length) {
+        return JSON.stringify({
+          sessionId: this._inlineSessionId,
+          firstVisibleIndex: 0,
+          items: []
+        });
+      }
+      ensureInlineStyle(container);
+      _inlineContainer = container;
+      _inlineRule = rule;
+      _inlineUseLeafDivs = !!extracted.usedLeafDivs;
+      _inlineNodes = Object.create(null);
+      _inlineBoxes = Object.create(null);
+
       var out = [];
+      var maxIdx = -1;
+      var firstVisibleIdx = -1;
       for (var i = 0; i < blocks.length; i++) {
         if (blocks[i].type === 'TEXT' && blocks[i].kind !== 'DIVIDER') {
-          var host = container.querySelector('[data-yiyue-idx="' + i + '"]');
+          var host = hostEls[i] || container.querySelector('[data-yiyue-idx="' + i + '"]');
           if (host) {
+            _inlineNodes[i] = host;
+            if (i > maxIdx) maxIdx = i;
             out.push({ index: i, text: blocks[i].text, kind: blocks[i].kind });
+            if (firstVisibleIdx === -1) {
+              try {
+                if (host.getBoundingClientRect().bottom > 20) firstVisibleIdx = i;
+              } catch (e) {}
+            }
           }
         }
       }
-      return JSON.stringify(out);
+      _inlineNextIdx = maxIdx + 1;
+      if (firstVisibleIdx === -1) {
+        firstVisibleIdx = out.length > 0 ? out[0].index : 0;
+      }
+      return JSON.stringify({
+        sessionId: this._inlineSessionId,
+        firstVisibleIndex: firstVisibleIdx,
+        items: out
+      });
     },
 
-    setInline: function (idx, text, isPreview, viaBackup) {
-      var host = document.querySelector('[data-yiyue-idx="' + idx + '"]');
-      if (!host) return;
-      var sibling = host.nextElementSibling;
-      var box = (sibling && sibling.classList && sibling.classList.contains('yiyue-inline-trans') && sibling.getAttribute('data-for') === String(idx))
-        ? sibling
-        : null;
-      if (!box) {
-        box = document.createElement('div');
-        box.className = 'yiyue-inline-trans';
-        box.setAttribute('data-for', String(idx));
-        host.insertAdjacentElement('afterend', box);
+    applyInlineBatch: function (sessionId, itemsJson) {
+      var sid = Number(sessionId);
+      if (!this._inlineSessionId || sid !== this._inlineSessionId) return 0;
+      var items;
+      try {
+        items = typeof itemsJson === 'string' ? JSON.parse(itemsJson) : itemsJson;
+      } catch (e) {
+        return 0;
       }
-      var borderColor = viaBackup ? '#d97706' : '#b0563a';
-      box.style.cssText = 'margin:6px 0 14px;padding:6px 12px;border-left:2.5px solid ' + borderColor + ';line-height:1.8;font-size:0.98em;opacity:' + (isPreview ? '0.75' : '1') + ';word-break:break-word;';
-      box.textContent = text;
+      if (!Array.isArray(items) || !items.length) return 0;
+      var self = this;
+      var run = function () {
+        if (sid !== self._inlineSessionId) return;
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i];
+          if (!it) continue;
+          var idx = it.idx !== undefined && it.idx !== null ? it.idx : it.index;
+          if (idx === undefined || idx === null) continue;
+          var host = _inlineNodes[idx];
+          if (!host || !host.isConnected) {
+            host = (_inlineContainer && _inlineContainer.querySelector('[data-yiyue-idx="' + idx + '"]')) ||
+              document.querySelector('[data-yiyue-idx="' + idx + '"]');
+            if (host) _inlineNodes[idx] = host;
+          }
+          if (host) {
+            upsertInlineBox(host, idx, String(it.text || ''), !!it.isPreview, !!it.viaBackup);
+          }
+        }
+      };
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(run);
+      } else {
+        run();
+      }
+      return items.length;
+    },
+
+    setInline: function (sessionId, idx, text, isPreview, viaBackup) {
+      if (!this._inlineSessionId || Number(sessionId) !== this._inlineSessionId) return;
+      var host = _inlineNodes[idx];
+      if (!host || !host.isConnected) {
+        host = (_inlineContainer && _inlineContainer.querySelector('[data-yiyue-idx="' + idx + '"]')) ||
+          document.querySelector('[data-yiyue-idx="' + idx + '"]');
+        if (host) _inlineNodes[idx] = host;
+      }
+      if (!host) return;
+      upsertInlineBox(host, idx, String(text || ''), !!isPreview, !!viaBackup);
+    },
+
+    scanNewInlineItems: function (sessionId) {
+      if (!this._inlineSessionId || Number(sessionId) !== this._inlineSessionId || !_inlineContainer || !_inlineContainer.isConnected) {
+        return '[]';
+      }
+      var strict = !!(_inlineRule && _inlineRule.strictVisibility);
+      var added = [];
+      var sel = 'p, center, blockquote, pre, li, h1, h2, h3, h4, h5, h6';
+      var els = Array.prototype.slice.call(_inlineContainer.querySelectorAll(sel));
+
+      var collectFrom = function (list, isLeafDivMode) {
+        for (var i = 0; i < list.length; i++) {
+          var el = list[i];
+          if (!el || el === _inlineContainer) continue;
+          if (el.hasAttribute('data-yiyue-idx')) continue;
+          if (el.classList && el.classList.contains('yiyue-inline-trans')) continue;
+          if (el.closest('.yiyue-inline-trans')) continue;
+          if (el.querySelector('.yiyue-inline-trans')) continue;
+          if (isSiteChrome(el, _inlineContainer) || !isVisible(el, strict)) continue;
+          try {
+            if (isLeafDivMode) {
+              if (el.querySelector('div, p, section, article, blockquote, pre, ul, ol, table')) continue;
+            } else {
+              if (el.querySelector('p, blockquote, pre, h1, h2, h3, h4, h5, h6')) continue;
+            }
+          } catch (e) {}
+          var text = cleanTextWithoutRuby(el);
+          if (!text || SCENE_BREAK_RE.test(text)) continue;
+          var tag = el.tagName.toUpperCase();
+          var kind = /^H[1-6]|CENTER$/.test(tag) ? 'HEADING' : 'BODY';
+          var idx = _inlineNextIdx++;
+          el.setAttribute('data-yiyue-idx', String(idx));
+          _inlineNodes[idx] = el;
+          added.push({ index: idx, text: text, kind: kind });
+        }
+      };
+
+      collectFrom(els, false);
+      if (added.length === 0 && _inlineUseLeafDivs) {
+        collectFrom(Array.prototype.slice.call(_inlineContainer.querySelectorAll('div')), true);
+      }
+      return JSON.stringify(added);
     },
 
     clearInline: function () {
-      document.querySelectorAll('.yiyue-inline-trans').forEach(function (el) { el.remove(); });
-      document.querySelectorAll('[data-yiyue-idx]').forEach(function (el) { el.removeAttribute('data-yiyue-idx'); });
+      this._inlineSessionId = 0;
+      clearContainerInlineMarks(document);
+      if (_inlineContainer && _inlineContainer.ownerDocument !== document) {
+        clearContainerInlineMarks(_inlineContainer);
+      } else if (_inlineContainer) {
+        try {
+          var rn = typeof _inlineContainer.getRootNode === 'function' ? _inlineContainer.getRootNode() : null;
+          if (rn && rn !== document) clearContainerInlineMarks(rn);
+        } catch (e) {}
+      }
+      _inlineNodes = Object.create(null);
+      _inlineBoxes = Object.create(null);
+      _inlineNextIdx = 0;
+      _inlineContainer = null;
+      _inlineRule = null;
+      _inlineUseLeafDivs = false;
+    },
+
+    sandboxTestRule: function (candidateRuleJson) {
+      var measureCurrent = function () {
+        var rule = matchRule();
+        var blocks = [];
+        if (rule && rule.metaContent) {
+          var px = extractPixivMeta();
+          if (px && px.blocks && px.blocks.length) blocks = px.blocks;
+        }
+        if (!blocks.length) {
+          blocks = extractBestBlocks(rule, false).blocks;
+        }
+        var textBlocks = blocks.filter(function (b) { return b.type === 'TEXT' && b.kind !== 'DIVIDER'; });
+        var effChars = 0;
+        for (var i = 0; i < textBlocks.length; i++) {
+          effChars += effectiveTextLength(textBlocks[i].text);
+        }
+        var isGate = textBlocks.length < 2 && detectVisibleAgeGate();
+        return { paragraphs: textBlocks.length, effChars: Math.round(effChars), isAgeGate: isGate };
+      };
+
+      var oldStat = measureCurrent();
+      var savedCustom = customRule;
+      var newStat;
+      try {
+        var parsed = candidateRuleJson
+          ? (typeof candidateRuleJson === 'string' ? JSON.parse(candidateRuleJson) : candidateRuleJson)
+          : null;
+        customRule = sanitizeCustomRule(parsed);
+        newStat = measureCurrent();
+      } catch (e) {
+        newStat = { paragraphs: 0, effChars: 0, isAgeGate: false };
+      } finally {
+        customRule = savedCustom;
+      }
+
+      return JSON.stringify({
+        oldParagraphs: oldStat.paragraphs,
+        oldEffChars: oldStat.effChars,
+        newParagraphs: newStat.paragraphs,
+        newEffChars: newStat.effChars,
+        isAgeGate: newStat.isAgeGate
+      });
     },
 
     collectDomHints: function () {

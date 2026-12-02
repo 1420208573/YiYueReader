@@ -1,5 +1,8 @@
 package com.yiyue.reader.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -21,6 +24,8 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Restore
@@ -29,6 +34,7 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -49,51 +55,114 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ApiProviders
 import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
+import com.yiyue.reader.domain.model.BookUsage
 import com.yiyue.reader.domain.model.CacheStats
 import com.yiyue.reader.domain.model.TranslationStyle
 import com.yiyue.reader.domain.model.UsageStats
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsScreen() {
+    val vm: SettingsViewModel = viewModel()
+    val uiState by vm.uiState.collectAsState()
+
     val palette = LocalYiYuePalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by AppContainer.settings.settings.collectAsState(initial = AppSettings())
+    val allBooks by AppContainer.bookshelf.observeBooks().collectAsState(initial = emptyList())
     val jobs by AppContainer.batch.observeJobs().collectAsState(initial = emptyList())
     val usage by AppContainer.settings.observeUsage().collectAsState(
         initial = UsageStats(0, 0, 0, 0, 0.0, emptyList(), 0L),
     )
     val cacheStats by AppContainer.settings.observeCacheStats().collectAsState(initial = CacheStats())
 
+    var lastCrashLog by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(context) {
+        lastCrashLog = withContext(Dispatchers.IO) {
+            runCatching { YiYueCrashLogger.readLastCrashLog(context) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    LaunchedEffect(uiState.statusMessage) {
+        val msg = uiState.statusMessage ?: return@LaunchedEffect
+        try {
+            snackbarHostState.showSnackbar(msg)
+        } finally {
+            vm.clearStatusMessage(msg)
+        }
+    }
+
+    // 二楼私密书架书籍 ID 集合：用于在账单明细与批量队列中兜底脱敏，避免历史数据泄漏私密书名
+    val privateBookIds = remember(allBooks) {
+        allBooks.asSequence().filter { it.isPrivate }.map { it.id }.toSet()
+    }
+    val displayPerBook = remember(usage.perBook, privateBookIds) {
+        val publicItems = mutableListOf<BookUsage>()
+        var privateChars = 0L
+        var privateCost = 0.0
+        var hasPrivate = false
+        for (item in usage.perBook) {
+            if (item.bookId in privateBookIds) {
+                hasPrivate = true
+                privateChars += item.translatedChars
+                privateCost += item.costCny
+            } else {
+                publicItems.add(item)
+            }
+        }
+        if (hasPrivate) {
+            publicItems.add(
+                BookUsage(
+                    bookId = "__private_books_masked__",
+                    title = "私密书架藏书（已隐身）",
+                    translatedChars = privateChars,
+                    costCny = privateCost,
+                ),
+            )
+        }
+        publicItems.sortedByDescending { it.translatedChars }
+    }
+
     val shareLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri != null) {
-            scope.launch { snackbarHostState.showSnackbar(AppContainer.settings.exportShareable(uri)) }
+            vm.exportShareable(uri)
         }
     }
 
@@ -101,7 +170,7 @@ fun SettingsScreen() {
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri != null) {
-            scope.launch { snackbarHostState.showSnackbar(AppContainer.settings.exportFullBackup(uri)) }
+            vm.exportFullBackup(uri)
         }
     }
 
@@ -109,7 +178,7 @@ fun SettingsScreen() {
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            scope.launch { snackbarHostState.showSnackbar(AppContainer.settings.importBackup(uri)) }
+            vm.importBackup(uri)
         }
     }
 
@@ -153,11 +222,19 @@ fun SettingsScreen() {
                             )
                         } else {
                             jobs.forEach { job ->
+                                val displayJob = if (job.bookId in privateBookIds) {
+                                    job.copy(
+                                        bookTitle = "私密书架任务（已隐身）",
+                                        currentChapterTitle = job.currentChapterTitle?.let { "私密章节（已隐身保护）" },
+                                    )
+                                } else {
+                                    job
+                                }
                                 BatchJobCard(
-                                    job = job,
-                                    onPause = { scope.launch { AppContainer.batch.pause(job.id) } },
-                                    onResume = { scope.launch { AppContainer.batch.resume(job.id) } },
-                                    onCancel = { scope.launch { AppContainer.batch.cancel(job.id) } },
+                                    job = displayJob,
+                                    onPause = { vm.pauseBatchJob(job.id) },
+                                    onResume = { vm.resumeBatchJob(job.id) },
+                                    onCancel = { vm.cancelBatchJob(job.id) },
                                 )
                             }
                         }
@@ -191,18 +268,26 @@ fun SettingsScreen() {
                                     color = palette.textSecondary,
                                 )
                             }
-                            TextButton(onClick = { scope.launch { AppContainer.settings.resetUsage() } }) {
+                            TextButton(onClick = { vm.resetUsage() }) {
                                 Text("清零统计")
                             }
                         }
-                        if (usage.perBook.isNotEmpty()) {
+                        if (displayPerBook.isNotEmpty()) {
                             HorizontalDivider(color = palette.divider)
-                            usage.perBook.take(4).forEach { b ->
+                            displayPerBook.take(4).forEach { b ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(b.title, fontSize = 12.5.sp, color = palette.textPrimary)
+                                    Text(
+                                        text = b.title,
+                                        fontSize = 12.5.sp,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    )
                                     Text(
                                         text = "${formatChars(b.translatedChars)} · ¥${String.format(Locale.US, "%.2f", b.costCny)}",
                                         fontSize = 12.sp,
@@ -255,17 +340,19 @@ fun SettingsScreen() {
                             lineHeight = 17.sp,
                         )
                         OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val msg = AppContainer.settings.clearUncollectedCache()
-                                    snackbarHostState.showSnackbar(msg)
-                                }
-                            },
+                            onClick = { vm.clearUncollectedCache() },
+                            enabled = !uiState.isClearingCache,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("一键清理未入书架的翻译缓存")
+                            if (uiState.isClearingCache) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("正在清理缓存…")
+                            } else {
+                                Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("一键清理未入书架的翻译缓存")
+                            }
                         }
                     }
                 }
@@ -277,15 +364,10 @@ fun SettingsScreen() {
                 ApiConfigCard(
                     title = "主力翻译接口（日常主力）",
                     config = settings.translation.primary,
-                    onSaveConfig = { updated ->
-                        scope.launch {
-                            AppContainer.settings.update {
-                                it.copy(translation = it.translation.copy(primary = updated))
-                            }
-                            snackbarHostState.showSnackbar("主力接口配置已保存")
-                        }
-                    },
-                    onFeedback = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                    slotState = uiState.primaryApi,
+                    onFetchModels = { draft -> vm.fetchModels(ApiSlot.PRIMARY, draft) },
+                    onTestConnection = { draft -> vm.testConnection(ApiSlot.PRIMARY, draft) },
+                    onSaveConfig = { updated -> vm.saveApiConfig(ApiSlot.PRIMARY, updated) },
                 )
                 Spacer(Modifier.height(10.dp))
                 Card(
@@ -305,10 +387,8 @@ fun SettingsScreen() {
                             Switch(
                                 checked = settings.translation.backupEnabled,
                                 onCheckedChange = { enabled ->
-                                    scope.launch {
-                                        AppContainer.settings.update {
-                                            it.copy(translation = it.translation.copy(backupEnabled = enabled))
-                                        }
+                                    vm.updateSettings {
+                                        it.copy(translation = it.translation.copy(backupEnabled = enabled))
                                     }
                                 },
                             )
@@ -320,15 +400,10 @@ fun SettingsScreen() {
                     ApiConfigCard(
                         title = "备用兜底接口（建议填海外/无过滤模型）",
                         config = settings.translation.backup,
-                        onSaveConfig = { updated ->
-                            scope.launch {
-                                AppContainer.settings.update {
-                                    it.copy(translation = it.translation.copy(backup = updated))
-                                }
-                                snackbarHostState.showSnackbar("备用接口配置已保存")
-                            }
-                        },
-                        onFeedback = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                        slotState = uiState.backupApi,
+                        onFetchModels = { draft -> vm.fetchModels(ApiSlot.BACKUP, draft) },
+                        onTestConnection = { draft -> vm.testConnection(ApiSlot.BACKUP, draft) },
+                        onSaveConfig = { updated -> vm.saveApiConfig(ApiSlot.BACKUP, updated) },
                     )
                 }
             }
@@ -347,10 +422,8 @@ fun SettingsScreen() {
                                 FilterChip(
                                     selected = settings.translation.style == st,
                                     onClick = {
-                                        scope.launch {
-                                            AppContainer.settings.update {
-                                                it.copy(translation = it.translation.copy(style = st))
-                                            }
+                                        vm.updateSettings {
+                                            it.copy(translation = it.translation.copy(style = st))
                                         }
                                     },
                                     label = { Text(st.label, fontSize = 11.5.sp) },
@@ -374,10 +447,8 @@ fun SettingsScreen() {
                             subtitle = "先通读全章提取非字面俚语/双关/设定词（如 too blue=筋疲力竭），勾选确认后再正式精翻",
                             checked = settings.translation.preReadIdiomsBeforeTranslate,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update {
-                                        it.copy(translation = it.translation.copy(preReadIdiomsBeforeTranslate = v))
-                                    }
+                                vm.updateSettings {
+                                    it.copy(translation = it.translation.copy(preReadIdiomsBeforeTranslate = v))
                                 }
                             },
                         )
@@ -386,9 +457,7 @@ fun SettingsScreen() {
                             subtitle = "点下一章直接秒看中文，不用等",
                             checked = settings.translation.preloadNextChapter,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(translation = it.translation.copy(preloadNextChapter = v)) }
-                                }
+                                vm.updateSettings { it.copy(translation = it.translation.copy(preloadNextChapter = v)) }
                             },
                         )
                         SettingSwitchRow(
@@ -396,9 +465,7 @@ fun SettingsScreen() {
                             subtitle = "只有你手动下拉刷新书架时才检查，平时绝不偷跑流量",
                             checked = settings.translation.autoTranslateUpdates,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(translation = it.translation.copy(autoTranslateUpdates = v)) }
-                                }
+                                vm.updateSettings { it.copy(translation = it.translation.copy(autoTranslateUpdates = v)) }
                             },
                         )
                         SettingSwitchRow(
@@ -406,9 +473,7 @@ fun SettingsScreen() {
                             subtitle = "保留外文原名作为副标题备查",
                             checked = settings.translation.translateTitles,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(translation = it.translation.copy(translateTitles = v)) }
-                                }
+                                vm.updateSettings { it.copy(translation = it.translation.copy(translateTitles = v)) }
                             },
                         )
                         SettingSwitchRow(
@@ -416,9 +481,7 @@ fun SettingsScreen() {
                             subtitle = "翻译一句显示一句，如遇代理不兼容可关闭",
                             checked = settings.translation.stream,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(translation = it.translation.copy(stream = v)) }
-                                }
+                                vm.updateSettings { it.copy(translation = it.translation.copy(stream = v)) }
                             },
                         )
 
@@ -433,10 +496,8 @@ fun SettingsScreen() {
                                     FilterChip(
                                         selected = settings.translation.concurrency == n,
                                         onClick = {
-                                            scope.launch {
-                                                AppContainer.settings.update {
-                                                    it.copy(translation = it.translation.copy(concurrency = n))
-                                                }
+                                            vm.updateSettings {
+                                                it.copy(translation = it.translation.copy(concurrency = n))
                                             }
                                         },
                                         label = { Text("${n}路") },
@@ -461,9 +522,7 @@ fun SettingsScreen() {
                             subtitle = "防止别人无意瞄到手机屏幕上的小说内容",
                             checked = settings.privacy.blurInRecents,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(privacy = it.privacy.copy(blurInRecents = v)) }
-                                }
+                                vm.updateSettings { it.copy(privacy = it.privacy.copy(blurInRecents = v)) }
                             },
                         )
                         SettingSwitchRow(
@@ -471,9 +530,7 @@ fun SettingsScreen() {
                             subtitle = "屏蔽小说站常见的横幅广告和乱跳窗口",
                             checked = settings.browser.adBlock,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(browser = it.browser.copy(adBlock = v)) }
-                                }
+                                vm.updateSettings { it.copy(browser = it.browser.copy(adBlock = v)) }
                             },
                         )
                         SettingSwitchRow(
@@ -481,18 +538,16 @@ fun SettingsScreen() {
                             subtitle = "晚上逛白底目录页时自动压暗背景不刺眼",
                             checked = settings.browser.nightMode,
                             onCheckedChange = { v ->
-                                scope.launch {
-                                    AppContainer.settings.update { it.copy(browser = it.browser.copy(nightMode = v)) }
-                                }
+                                vm.updateSettings { it.copy(browser = it.browser.copy(nightMode = v)) }
                             },
                         )
                     }
                 }
             }
 
-            // 6. 分享与备份
+            // 6. 分享、数据备份与维护
             item {
-                SectionHeader("书友分享与数据备份")
+                SectionHeader("数据备份与维护")
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = palette.surface),
@@ -500,6 +555,7 @@ fun SettingsScreen() {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = { shareLauncher.launch("yiyue-share-rules-glossary.json") },
+                            enabled = !uiState.isBusyBackup,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Icon(Icons.Rounded.Share, null, modifier = Modifier.size(18.dp))
@@ -517,6 +573,7 @@ fun SettingsScreen() {
                         ) {
                             OutlinedButton(
                                 onClick = { backupLauncher.launch("yiyue-full-backup.json") },
+                                enabled = !uiState.isBusyBackup,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.Backup, null, modifier = Modifier.size(17.dp))
@@ -525,11 +582,91 @@ fun SettingsScreen() {
                             }
                             OutlinedButton(
                                 onClick = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
+                                enabled = !uiState.isBusyBackup,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.Restore, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("恢复备份")
+                            }
+                        }
+
+                        if (uiState.isBusyBackup) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = uiState.backupBusyLabel ?: "正在处理数据备份…",
+                                    fontSize = 12.sp,
+                                    color = palette.accent,
+                                )
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                    color = palette.accent,
+                                    trackColor = palette.surfaceVariant,
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = palette.divider, modifier = Modifier.padding(vertical = 4.dp))
+
+                        Text(
+                            text = "本地诊断日志",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary,
+                        )
+                        val crashSnapshot = lastCrashLog
+                        if (crashSnapshot.isNullOrBlank()) {
+                            Text(
+                                text = "运行稳定，暂无异常崩溃记录",
+                                fontSize = 12.sp,
+                                color = palette.textSecondary,
+                            )
+                        } else {
+                            Text(
+                                text = "检测到最近一次异常退出快照（已自动脱敏处理，不含密钥与密码）。",
+                                fontSize = 12.sp,
+                                color = palette.textSecondary,
+                                lineHeight = 17.sp,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        if (clipboard != null) {
+                                            clipboard.setPrimaryClip(ClipData.newPlainText("yiyue_crash_log", crashSnapshot))
+                                            vm.postStatusMessage("已复制脱敏诊断日志，不含 API Key 与密码")
+                                        } else {
+                                            vm.postStatusMessage("当前设备暂不支持剪贴板服务")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("复制脱敏诊断日志", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                runCatching { YiYueCrashLogger.clearCrashLogs(context) }
+                                            }
+                                            lastCrashLog = null
+                                            vm.postStatusMessage("已清除本地诊断日志")
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("清除")
+                                }
                             }
                         }
                     }
@@ -570,7 +707,15 @@ private fun BatchJobCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(job.bookTitle, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            Text(
+                text = job.bookTitle,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
             Text("${job.status.label} · ${job.doneChapters}/${job.totalChapters}章", fontSize = 12.sp, color = palette.accent)
         }
         job.currentChapterTitle?.let {
@@ -613,21 +758,22 @@ private fun BatchJobCard(
 private fun ApiConfigCard(
     title: String,
     config: ApiConfig,
+    slotState: ApiSlotState,
+    onFetchModels: (ApiConfig) -> Unit,
+    onTestConnection: (ApiConfig) -> Unit,
     onSaveConfig: (ApiConfig) -> Unit,
-    onFeedback: (String) -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
-    val scope = rememberCoroutineScope()
 
-    var providerId by remember(config) { mutableStateOf(config.providerId) }
-    var baseUrl by remember(config) { mutableStateOf(config.baseUrl) }
-    var model by remember(config) { mutableStateOf(config.model) }
+    var providerId by rememberSaveable(config.providerId, config.baseUrl, config.model) { mutableStateOf(config.providerId) }
+    var baseUrl by rememberSaveable(config.providerId, config.baseUrl, config.model) { mutableStateOf(config.baseUrl) }
+    var model by rememberSaveable(config.providerId, config.baseUrl, config.model) { mutableStateOf(config.model) }
     var apiKey by remember(config) { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
     var providerMenuExpanded by remember { mutableStateOf(false) }
-    var modelsList by remember { mutableStateOf<List<String>>(emptyList()) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf(if (config.hasKey) "已安全保存密钥" else "未配置密钥") }
+    val modelsList = slotState.models
+    val statusText = slotState.statusText ?: if (config.hasKey) "已安全保存密钥" else "未配置密钥"
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -737,29 +883,14 @@ private fun ApiConfigCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            statusText = "正在拉取模型列表…"
-                            runCatching {
-                                val fetched = AppContainer.settings.fetchModels(draftConfig)
-                                modelsList = fetched
-                                statusText = "已拉取 ${fetched.size} 个模型，点上方模型框可下拉选择"
-                            }.onFailure { err ->
-                                statusText = "拉取失败：${err.message ?: "请检查接口地址与密钥"}"
-                            }
-                        }
-                    },
+                    onClick = { onFetchModels(draftConfig) },
+                    enabled = !slotState.isBusy,
                     modifier = Modifier.weight(1f),
                 ) { Text("拉取模型") }
 
                 OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            statusText = "正在测试连通性…"
-                            val res = AppContainer.settings.testConnection(draftConfig)
-                            statusText = res.message
-                        }
-                    },
+                    onClick = { onTestConnection(draftConfig) },
+                    enabled = !slotState.isBusy,
                     modifier = Modifier.weight(1f),
                 ) { Text("测速连通") }
             }
@@ -773,7 +904,6 @@ private fun ApiConfigCard(
                 TextButton(onClick = {
                     onSaveConfig(draftConfig)
                     apiKey = ""
-                    onFeedback("配置已更新")
                 }) {
                     Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))

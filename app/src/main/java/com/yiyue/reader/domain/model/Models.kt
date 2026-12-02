@@ -181,6 +181,32 @@ data class ChapterPreReadResult(
     val isEmpty: Boolean get() = terms.isEmpty() && worldviewDelta.isBlank()
 }
 
+/** 全书统一改译名预览结果：仅统计原文确实命中该外文词的安全段落 */
+data class RenamePreview(
+    val bookId: String,
+    val original: String,
+    val oldTranslation: String,
+    val newTranslation: String,
+    val matchedBlockCount: Int,
+    val matchedChapterTitleCount: Int,
+    val worldviewMatched: Boolean,
+    val skippedNonOriginalCount: Int,
+    val sampleSnippets: List<String> = emptyList(),
+) {
+    val totalHits: Int get() = matchedBlockCount + matchedChapterTitleCount + if (worldviewMatched) 1 else 0
+}
+
+/** 全书统一改译名执行结果（含 undoId 支持一键撤销） */
+data class RenameApplyResult(
+    val undoId: String?,
+    val replacedBlocks: Int,
+    val replacedTitles: Int,
+    val worldviewUpdated: Boolean,
+    val skippedNonOriginalCount: Int,
+) {
+    val totalReplaced: Int get() = replacedBlocks + replacedTitles + if (worldviewUpdated) 1 else 0
+}
+
 enum class BatchStatus(val label: String) {
     QUEUED("排队中"), RUNNING("翻译中"), PAUSED("已暂停"), DONE("已完成"), FAILED("有失败"), CANCELLED("已取消")
 }

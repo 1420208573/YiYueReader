@@ -8,6 +8,7 @@ package com.yiyue.reader.ui.theme
 object ChineseTypesetter {
 
     private const val FULL_WIDTH_INDENT = "\u3000\u3000"
+    private val ellipsisRegex = Regex("""\.{3,}|。{3,}""")
 
     fun format(
         text: String,
@@ -30,8 +31,8 @@ object ChineseTypesetter {
     }
 
     fun beautifyPunctuation(input: String): String {
-        var s = input
-            .replace(Regex("""\.{3,}"""), "……")
+        val s = input
+            .replace(ellipsisRegex, "……")
             .replace("--", "——")
 
         val out = StringBuilder(s.length)
@@ -46,15 +47,21 @@ object ChineseTypesetter {
                     doubleOpen = !doubleOpen
                 }
                 '\'' -> {
-                    // 保留英文缩写撇号（例如 don't / it's），只转换对称单引号
+                    // 保留英文缩写撇号（例如 don't / it's），并识别英文复数所有格（例如 students' books），
+                    // 仅对对称单引号执行开闭配对转换
                     val prev = s.getOrNull(i - 1)
                     val next = s.getOrNull(i + 1)
                     val isContraction = prev != null && next != null && prev.isLetter() && next.isLetter()
-                    if (isContraction) {
-                        out.append('\'')
-                    } else {
-                        out.append(if (singleOpen) '‘' else '’')
-                        singleOpen = !singleOpen
+                    val isPluralPossessive = singleOpen &&
+                        (prev == 's' || prev == 'S') &&
+                        (next == null || next.isWhitespace() || !next.isLetterOrDigit())
+                    when {
+                        isContraction -> out.append('\'')
+                        isPluralPossessive -> out.append('’')
+                        else -> {
+                            out.append(if (singleOpen) '‘' else '’')
+                            singleOpen = !singleOpen
+                        }
                     }
                 }
                 else -> out.append(ch)
