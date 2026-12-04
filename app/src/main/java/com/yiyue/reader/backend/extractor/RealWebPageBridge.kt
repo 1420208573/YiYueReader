@@ -165,7 +165,7 @@ class RealWebPageBridge(
     """.trimIndent()
 
     private suspend fun ensureInjected(url: String, js: JsEvaluator): Boolean {
-        val ready = unquoteJs(js.evaluate("typeof window.__YiYue === 'object' && window.__YiYue.__version === '1.4'"))
+        val ready = unquoteJs(js.evaluate("typeof window.__YiYue === 'object' && window.__YiYue.__version === '1.5'"))
         if (ready != "true") {
             js.evaluate(loadBridgeScript())
             js.evaluate("window.__YiYue && window.__YiYue.setBuiltinRules(${JSONObject.quote(SiteRules.builtinRulesJson())});")

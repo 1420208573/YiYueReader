@@ -16,8 +16,8 @@ android {
         applicationId = "com.yiyue.reader"
         minSdk = 26
         targetSdk = 35 // Android 15
-        versionCode = 14
-        versionName = "1.7.0"
+        versionCode = 15
+        versionName = "1.7.1"
         vectorDrawables { useSupportLibrary = true }
     }
 

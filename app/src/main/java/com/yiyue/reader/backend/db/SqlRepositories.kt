@@ -37,6 +37,18 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
         Result.failure(t)
     }
 
+internal fun isChapterCacheInvalid(cached: ChapterContent?): Boolean {
+    if (cached == null || cached.blocks.isEmpty()) return true
+    val hasSubstantiveContent = cached.blocks.any { blk ->
+        when (blk) {
+            is ContentBlock.Image -> true
+            is ContentBlock.Text -> blk.kind != TextKind.DIVIDER && blk.original.isNotBlank()
+        }
+    }
+    if (!hasSubstantiveContent) return true
+    return cached.blocks.any { it is ContentBlock.Text && SiteRules.isAgeGateOrErrorText(it.original) }
+}
+
 class SqlBookshelfRepository(
     private val db: YiYueDatabase,
     private val settingsProvider: () -> SettingsRepository,
@@ -222,8 +234,7 @@ class SqlReaderRepository(
 
             val meta = db.getChapterFetchMeta(bookId, targetIdx)
             val cached = db.loadChapterContent(bookId, targetIdx)
-            val cachedLooksInvalid = cached == null || cached.blocks.isEmpty() ||
-                cached.blocks.any { it is ContentBlock.Text && SiteRules.isAgeGateOrErrorText(it.original) }
+            val cachedLooksInvalid = isChapterCacheInvalid(cached)
 
             if (meta != null && meta.url.startsWith("http") && (!meta.fetched || cachedLooksInvalid)) {
                 runCatchingCancellable {

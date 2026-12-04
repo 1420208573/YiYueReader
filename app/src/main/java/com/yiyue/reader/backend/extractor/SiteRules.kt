@@ -1,12 +1,95 @@
 package com.yiyue.reader.backend.extractor
 
 import android.content.Context
-import android.net.Uri
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.db.optNullableString
 import com.yiyue.reader.domain.model.BookLanguage
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import org.json.JSONArray
 import org.json.JSONObject
+
+internal data class ParsedUrl(
+    val scheme: String,
+    val host: String,
+    val port: Int,
+    val rawPath: String,
+    val rawQuery: String?,
+)
+
+internal fun parseHttpUrl(rawUrl: String): ParsedUrl? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    return runCatching {
+        val url = URL(trimmed)
+        val scheme = url.protocol.orEmpty().lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val host = url.host.orEmpty().lowercase()
+        if (host.isEmpty()) return null
+        ParsedUrl(
+            scheme = scheme,
+            host = host,
+            port = url.port,
+            rawPath = url.path.orEmpty(),
+            rawQuery = url.query,
+        )
+    }.getOrNull()
+}
+
+internal fun ParsedUrl.origin(): String {
+    val omitPort = port == -1 || (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+    return if (omitPort) "$scheme://$host" else "$scheme://$host:$port"
+}
+
+private fun decodeQueryComponent(raw: String): String =
+    runCatching { URLDecoder.decode(raw, Charsets.UTF_8.name()) }.getOrDefault(raw)
+
+private fun decodeUrlPath(rawPath: String): String {
+    if (!rawPath.contains('%')) return rawPath
+    return runCatching {
+        URLDecoder.decode(rawPath.replace("+", "%2B"), Charsets.UTF_8.name())
+    }.getOrDefault(rawPath.replace("%40", "@"))
+}
+
+internal fun ParsedUrl.queryParameters(): List<Pair<String, String>> {
+    val query = rawQuery
+    if (query.isNullOrEmpty()) return emptyList()
+    return buildList {
+        for (part in query.split('&')) {
+            if (part.isEmpty()) continue
+            val eqIdx = part.indexOf('=')
+            val rawKey = if (eqIdx >= 0) part.substring(0, eqIdx) else part
+            val rawVal = if (eqIdx >= 0) part.substring(eqIdx + 1) else ""
+            val key = decodeQueryComponent(rawKey)
+            if (key.isEmpty()) continue
+            val value = decodeQueryComponent(rawVal)
+            add(key to value)
+        }
+    }
+}
+
+internal fun ParsedUrl.queryParameter(name: String): String? =
+    queryParameters().firstOrNull { it.first == name }?.second
+
+internal fun ParsedUrl.buildUrl(
+    path: String = rawPath,
+    queryParams: List<Pair<String, String>>? = null,
+): String {
+    val normalizedPath = when {
+        path.isEmpty() -> ""
+        path.startsWith("/") -> path
+        else -> "/$path"
+    }
+    val base = origin() + normalizedPath
+    if (queryParams.isNullOrEmpty()) return base
+    val encodedQuery = queryParams.joinToString("&") { (key, value) ->
+        val encodedKey = URLEncoder.encode(key, "UTF-8").replace("+", "%20")
+        val encodedValue = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+        "$encodedKey=$encodedValue"
+    }
+    return "$base?$encodedQuery"
+}
 
 data class SiteRule(
     val id: String,
@@ -66,7 +149,7 @@ object SiteRules {
             bookTitleSelector = ".chapter-overview > header h1, .story-overview h1, meta[property=\"og:title\"]",
             titleSelector = ".chapter-overview > header h2, .chapter-title, .chapter-overview > header h1",
             authorSelector = "meta[name=\"author\"], .chapter-overview > header h3 a, .chapter-overview a.author, .story-overview a.author",
-            contentSelector = "section#chapter-content, #chapter-content, .chapter-prose, .chapter-content",
+            contentSelector = "section#chapter-content, #chapter-content, .chapter-prose:not(.author-note), .chapter-content",
             nextChapterSelector = ".chapter-navigation-next a, nav.chapter-navigation a[rel=\"next\"]",
             prevChapterSelector = ".chapter-navigation-previous a, nav.chapter-navigation a[rel=\"prev\"]",
             guessNextChapter = true,
@@ -256,7 +339,7 @@ object SiteRules {
 
     val contentSelectorHints = listOf(
         "article", "[role=\"article\"]", "main", "[role=\"main\"]",
-        "#chapter-content", ".chapter-content", ".chapter-inner", "#chp_raw",
+        "#chapter-content", ".chapter-prose:not(.author-note)", ".chapter-content", ".chapter-inner", "#chp_raw",
         "#storytext", ".storytext", ".story-text", ".story-body", ".b-story-body-x", ".aa_ht",
         "#novel_honbun", ".p-novel__body", ".widget-episodeBody",
         ".entry-content", ".post-content", ".read-content", "#nr1", "#booktxt", "#txtcontent",
@@ -276,9 +359,14 @@ object SiteRules {
         """\.(?:jpg|jpeg|png|gif|webp|svg|ico|css|js|mjs|json|xml|pdf|zip|rar|7z|epub|mobi|mp3|mp4|webm)$""",
         RegexOption.IGNORE_CASE,
     )
+    private val trackingQueryParamRegex = Regex(
+        """^(?:utm_\w+|aa_ht|fbclid|gclid|igshid|spm|from|ref|source|_t|confirm_adult|view_adult)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val readonlyMindPathRegex = Regex("""^/@[^/]+/[^/]+(?:/\d+)?$""")
 
     fun match(url: String, db: YiYueDatabase? = null): SiteRule? {
-        val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+        val host = parseHttpUrl(url)?.host.orEmpty()
         if (host.isEmpty()) return null
         val base = builtinRules.firstOrNull { it.hostRegex.containsMatchIn(host) }
         val patch = db?.getSitePatch(host) ?: return base
@@ -306,55 +394,52 @@ object SiteRules {
     }
 
     fun cleanUrl(rawUrl: String): String {
-        return runCatching {
-            val normalizedInput = rawUrl.trim().replace("%40", "@")
-            val uri = Uri.parse(normalizedInput)
-            val rawEncodedPath = uri.encodedPath?.replace("%40", "@") ?: ""
-            val normPath = when {
-                rawEncodedPath.isEmpty() -> ""
-                rawEncodedPath.length > 1 && rawEncodedPath.endsWith("/") -> rawEncodedPath.trimEnd('/')
-                else -> rawEncodedPath
-            }
-            val builder = uri.buildUpon().encodedPath(normPath).fragment(null).clearQuery()
-            for (name in uri.queryParameterNames.sorted()) {
-                if (!Regex("""^(?:utm_\w+|aa_ht|fbclid|gclid|igshid|spm|from|ref|source|_t|confirm_adult|view_adult)$""", RegexOption.IGNORE_CASE).matches(name)) {
-                    uri.getQueryParameters(name).forEach { builder.appendQueryParameter(name, it) }
-                }
-            }
-            builder.build().toString()
-        }.getOrDefault(rawUrl)
+        val normalizedInput = rawUrl.trim().replace("%40", "@")
+        val parsed = parseHttpUrl(normalizedInput) ?: return rawUrl
+        val rawEncodedPath = parsed.rawPath.replace("%40", "@")
+        val normPath = when {
+            rawEncodedPath.isEmpty() -> ""
+            rawEncodedPath.length > 1 && rawEncodedPath.endsWith("/") -> rawEncodedPath.trimEnd('/')
+            else -> rawEncodedPath
+        }
+        val keptParams = parsed.queryParameters()
+            .filterNot { (name, _) -> trackingQueryParamRegex.matches(name) }
+            .sortedBy { it.first }
+        return parsed.buildUrl(path = normPath, queryParams = keptParams)
     }
 
     /** 生成用于后台 HTTP 抓取的 URL：保留 @ 路径并为需要的站点补齐规范后缀/参数 */
     fun toFetchUrl(rawUrl: String): String {
         val cleaned = cleanUrl(rawUrl)
-        return runCatching {
-            val uri = Uri.parse(cleaned)
-            val host = uri.host.orEmpty().lowercase()
-            when {
-                host.endsWith("readonlymind.com") -> {
-                    val path = uri.encodedPath.orEmpty().replace("%40", "@")
-                    if (Regex("""^/@[^/]+/[^/]+(?:/\d+)?$""").matches(path) && !path.endsWith("/")) {
-                        uri.buildUpon().encodedPath("$path/").build().toString()
-                    } else {
-                        cleaned
-                    }
+        val parsed = parseHttpUrl(cleaned) ?: return cleaned
+        return when {
+            parsed.host.endsWith("readonlymind.com") -> {
+                val path = parsed.rawPath.replace("%40", "@")
+                if (readonlyMindPathRegex.matches(path) && !path.endsWith("/")) {
+                    parsed.buildUrl(path = "$path/", queryParams = parsed.queryParameters())
+                } else {
+                    cleaned
                 }
-                host.endsWith("archiveofourown.org") -> {
-                    if (uri.getQueryParameter("view_adult") == null) {
-                        uri.buildUpon().appendQueryParameter("view_adult", "true").build().toString()
-                    } else cleaned
-                }
-                else -> cleaned
             }
-        }.getOrDefault(cleaned)
+            parsed.host.endsWith("archiveofourown.org") -> {
+                if (parsed.queryParameter("view_adult") == null) {
+                    parsed.buildUrl(
+                        path = parsed.rawPath.replace("%40", "@"),
+                        queryParams = parsed.queryParameters() + ("view_adult" to "true"),
+                    )
+                } else {
+                    cleaned
+                }
+            }
+            else -> cleaned
+        }
     }
 
     fun chapterStoryKey(rawUrl: String): String {
-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
-        val origin = "${uri.scheme ?: "https"}://${uri.host ?: ""}"
-        val path = (uri.path ?: "/").trimEnd('/').ifEmpty { "/" }
-        val host = (uri.host ?: "").lowercase()
+        val parsed = parseHttpUrl(rawUrl) ?: return rawUrl
+        val origin = parsed.origin()
+        val path = decodeUrlPath(parsed.rawPath).trimEnd('/').ifEmpty { "/" }
+        val host = parsed.host
 
         // 通用 /@author/story(/chapter) 结构（兼容 Fediverse / WriteFreely / ReadOnlyMind 等各类创作站）
         Regex("""^(/@[^/]+/[^/]+)(?:/\d+.*)?$""").find(path)?.let {
@@ -387,13 +472,13 @@ object SiteRules {
     }
 
     fun isSameStoryUrl(candidate: String, originUrl: String, storyKey: String = chapterStoryKey(originUrl)): Boolean {
-        val candUri = runCatching { Uri.parse(candidate) }.getOrNull() ?: return false
-        val origUri = runCatching { Uri.parse(originUrl) }.getOrNull() ?: return false
-        if (!candUri.host.equals(origUri.host, ignoreCase = true)) return false
-        val path = (candUri.path ?: "").trimEnd('/')
+        val candUrl = parseHttpUrl(candidate) ?: return false
+        val origUrl = parseHttpUrl(originUrl) ?: return false
+        if (candUrl.host != origUrl.host) return false
+        val path = decodeUrlPath(candUrl.rawPath).trimEnd('/')
         if (staticExtRegex.containsMatchIn(path) || nonChapterPathRegex.containsMatchIn(path)) return false
-        val host = (candUri.host ?: "").lowercase()
-        val origPath = (origUri.path ?: "").trimEnd('/')
+        val host = candUrl.host
+        val origPath = decodeUrlPath(origUrl.rawPath).trimEnd('/')
         if (Regex("""^/@[^/]+/[^/]+(?:/.*)?$""").matches(origPath)) {
             return Regex("""^/@[^/]+/[^/]+/\d+$""").matches(path) && chapterStoryKey(candidate) == storyKey
         }
@@ -415,8 +500,8 @@ object SiteRules {
     }
 
     fun humanizeSlugFromUrl(rawUrl: String): String? {
-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return null
-        val segments = (uri.path ?: "").trim('/').split('/').filter { it.isNotBlank() }
+        val parsed = parseHttpUrl(rawUrl) ?: return null
+        val segments = decodeUrlPath(parsed.rawPath).trim('/').split('/').filter { it.isNotBlank() }
         val candidate = when {
             segments.size >= 2 && segments.last().all { it.isDigit() } -> segments[segments.size - 2]
             segments.size >= 2 && segments.first().startsWith("@") -> segments[1]

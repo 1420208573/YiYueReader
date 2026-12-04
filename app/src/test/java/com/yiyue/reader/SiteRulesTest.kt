@@ -4,9 +4,12 @@ import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.net.SharedHttpClient
 import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.model.BookLanguage
+import java.io.File
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -342,5 +345,183 @@ class SiteRulesTest {
         val noteParts = SiteRules.splitGluedParagraphs(shortNote)
         assertEquals(1, noteParts.size)
         assertEquals(shortNote, noteParts[0])
+    }
+
+    @Test
+    fun builtinRulesAsset_matchesFallbackRulesFieldByField() {
+        val assetFile = listOf(
+            File("src/main/assets/rules/builtin_sites.json"),
+            File("app/src/main/assets/rules/builtin_sites.json"),
+        ).firstOrNull { it.isFile }
+        assertNotNull("Expected builtin_sites.json asset file to exist", assetFile)
+
+        val assetArr = JSONArray(assetFile!!.readText(Charsets.UTF_8))
+        val fallbackArr = JSONArray(SiteRules.builtinRulesJson())
+
+        assertEquals(13, assetArr.length())
+        assertEquals(13, fallbackArr.length())
+
+        val stringFields = listOf("id", "hostPattern", "defaultLanguage")
+        val nullableStringFields = listOf(
+            "bookTitleSelector",
+            "titleSelector",
+            "authorSelector",
+            "contentSelector",
+            "nextPageSelector",
+            "nextChapterSelector",
+            "prevChapterSelector",
+            "choiceSelector",
+        )
+        val booleanFields = listOf(
+            "bodyParagraphs",
+            "metaFilter",
+            "strictVisibility",
+            "multiPageChapter",
+            "unwrapPre",
+            "metaContent",
+            "guessNextChapter",
+        )
+        val expectedKeys = (stringFields + nullableStringFields + booleanFields).toSet()
+
+        for (i in 0 until assetArr.length()) {
+            val assetObj = assetArr.getJSONObject(i)
+            val fallbackObj = fallbackArr.getJSONObject(i)
+            val ruleId = assetObj.getString("id")
+
+            assertEquals(
+                "Unexpected keys in asset rule $ruleId",
+                expectedKeys,
+                assetObj.keys().asSequence().toSet(),
+            )
+            assertEquals(
+                "Unexpected keys in fallback rule $ruleId",
+                expectedKeys,
+                fallbackObj.keys().asSequence().toSet(),
+            )
+
+            for (field in stringFields) {
+                assertEquals(
+                    "Mismatch for rule=$ruleId field=$field",
+                    assetObj.getString(field),
+                    fallbackObj.getString(field),
+                )
+            }
+            for (field in nullableStringFields) {
+                val assetVal = if (assetObj.isNull(field)) null else assetObj.getString(field)
+                val fallbackVal = if (fallbackObj.isNull(field)) null else fallbackObj.getString(field)
+                assertEquals(
+                    "Mismatch for rule=$ruleId field=$field",
+                    assetVal,
+                    fallbackVal,
+                )
+            }
+            for (field in booleanFields) {
+                assertEquals(
+                    "Mismatch for rule=$ruleId field=$field",
+                    assetObj.getBoolean(field),
+                    fallbackObj.getBoolean(field),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun readonlymindContentSelector_isValidStandardCssAndNotOverbroad() {
+        val rule = SiteRules.builtinRules.firstOrNull { it.id == "readonlymind" }
+        assertNotNull("readonlymind builtin rule should exist", rule)
+        val selector = rule!!.contentSelector
+        assertNotNull("readonlymind contentSelector should not be null", selector)
+        assertTrue(
+            "readonlymind contentSelector should exclude .author-note",
+            selector!!.contains(".chapter-prose:not(.author-note)"),
+        )
+        assertTrue(SiteRules.isStandardBrowserCssSelector(selector))
+        assertFalse(SiteRules.isOverbroadContentSelector(selector))
+        assertTrue(SiteRules.isStandardBrowserCssSelector(".chapter-prose:not(.author-note)"))
+        assertFalse(SiteRules.isOverbroadContentSelector(".chapter-prose:not(.author-note)"))
+    }
+
+    @Test
+    fun pureJvmUrlHelpers_handleReadOnlyMindAo3AndTrackingParams() {
+        // match
+        assertEquals("readonlymind", SiteRules.match("https://readonlymind.com/@traveler/ClockworkCompass/")?.id)
+        assertEquals("ao3", SiteRules.match("https://archiveofourown.org/works/12345/chapters/67890")?.id)
+        assertEquals("wattpad", SiteRules.match("https://www.wattpad.com/12345-ch1")?.id)
+        assertNull(SiteRules.match("https://unknown-fiction.example/story/42"))
+        assertNull(SiteRules.match("not-a-valid-url"))
+
+        // cleanUrl: 保留 @、%40 转 @、去尾部 /、去 #fragment、过滤追踪参数并排序剩余参数
+        assertEquals(
+            "https://readonlymind.com/@traveler/ClockworkCompass",
+            SiteRules.cleanUrl("https://readonlymind.com/@traveler/ClockworkCompass/"),
+        )
+        assertEquals(
+            "https://readonlymind.com/@traveler/ClockworkCompass/2?a=1&m=mid&z=9",
+            SiteRules.cleanUrl(
+                "https://readonlymind.com/%40traveler/ClockworkCompass/2/?z=9&utm_source=share&fbclid=xyz&view_adult=true&a=1&gclid=abc&m=mid&ref=home#chapter-bottom",
+            ),
+        )
+        assertEquals(
+            "https://readonlymind.com/",
+            SiteRules.cleanUrl("https://readonlymind.com/#top"),
+        )
+
+        // toFetchUrl: ReadOnlyMind 自动补尾部 /，AO3 自动补 view_adult=true
+        assertEquals(
+            "https://readonlymind.com/@author/Story/",
+            SiteRules.toFetchUrl("https://readonlymind.com/@author/Story"),
+        )
+        assertEquals(
+            "https://readonlymind.com/@author/Story/3/",
+            SiteRules.toFetchUrl("https://readonlymind.com/%40author/Story/3?utm_medium=social#top"),
+        )
+        assertEquals(
+            "https://archiveofourown.org/works/123?view_adult=true",
+            SiteRules.toFetchUrl("https://archiveofourown.org/works/123"),
+        )
+        assertEquals(
+            "https://archiveofourown.org/works/123?page=2&view_adult=true",
+            SiteRules.toFetchUrl("https://archiveofourown.org/works/123?view_adult=true&page=2&utm_campaign=feed"),
+        )
+
+        // chapterStoryKey
+        assertEquals(
+            "https://readonlymind.com/@traveler/ClockworkCompass",
+            SiteRules.chapterStoryKey("https://readonlymind.com/@traveler/ClockworkCompass/4/"),
+        )
+        assertEquals(
+            "https://readonlymind.com/@traveler/ClockworkCompass",
+            SiteRules.chapterStoryKey("https://readonlymind.com/%40traveler/ClockworkCompass/4"),
+        )
+        assertEquals(
+            "https://archiveofourown.org/works/123",
+            SiteRules.chapterStoryKey("https://archiveofourown.org/works/123/chapters/456"),
+        )
+
+        // isSameStoryUrl
+        val romCh1 = "https://readonlymind.com/@traveler/ClockworkCompass/1"
+        assertTrue(SiteRules.isSameStoryUrl("https://readonlymind.com/@traveler/ClockworkCompass/2", romCh1))
+        assertFalse(SiteRules.isSameStoryUrl("https://readonlymind.com/@traveler/AnotherTale/2", romCh1))
+        assertFalse(SiteRules.isSameStoryUrl("https://readonlymind.com/@traveler/ClockworkCompass/comments", romCh1))
+        assertFalse(SiteRules.isSameStoryUrl("https://other.example/@traveler/ClockworkCompass/2", romCh1))
+
+        val ao3Ch1 = "https://archiveofourown.org/works/123/chapters/100"
+        assertTrue(SiteRules.isSameStoryUrl("https://archiveofourown.org/works/123/chapters/200", ao3Ch1))
+        assertFalse(SiteRules.isSameStoryUrl("https://archiveofourown.org/works/999/chapters/200", ao3Ch1))
+
+        // humanizeSlugFromUrl
+        assertEquals(
+            "Clockwork Compass",
+            SiteRules.humanizeSlugFromUrl("https://readonlymind.com/@traveler/ClockworkCompass/3"),
+        )
+        assertEquals(
+            "the silver lantern",
+            SiteRules.humanizeSlugFromUrl("https://readonlymind.com/@traveler/the-silver_lantern/"),
+        )
+        assertEquals(
+            "iron harbor",
+            SiteRules.humanizeSlugFromUrl("https://example.com/stories/iron-harbor/12"),
+        )
+        assertNull(SiteRules.humanizeSlugFromUrl("https://example.com/12345"))
     }
 }

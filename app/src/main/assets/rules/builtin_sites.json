@@ -45,7 +45,7 @@
     "bookTitleSelector": ".chapter-overview > header h1, .story-overview h1, meta[property=\"og:title\"]",
     "titleSelector": ".chapter-overview > header h2, .chapter-title, .chapter-overview > header h1",
     "authorSelector": "meta[name=\"author\"], .chapter-overview > header h3 a, .chapter-overview a.author, .story-overview a.author",
-    "contentSelector": "section#chapter-content, #chapter-content, .chapter-prose, .chapter-content",
+    "contentSelector": "section#chapter-content, #chapter-content, .chapter-prose:not(.author-note), .chapter-content",
     "nextPageSelector": null,
     "nextChapterSelector": ".chapter-navigation-next a, nav.chapter-navigation a[rel=\"next\"]",
     "prevChapterSelector": ".chapter-navigation-previous a, nav.chapter-navigation a[rel=\"prev\"]",
