@@ -20,6 +20,7 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -323,14 +324,23 @@ class ReaderViewModel(
         translationJob = null
         preReadJob?.cancel()
         preReadJob = viewModelScope.launch {
+            val deferIndicator = autoStartAfter && !forceRefresh
             _uiState.update {
                 it.copy(
-                    isPreReading = true,
+                    isPreReading = !deferIndicator,
                     isTranslating = singleRetranslateJob?.isActive == true,
                     pendingTranslateStartPara = startParagraph,
                     autoStartAfterPreRead = autoStartAfter,
                     preReadResult = null,
                 )
+            }
+            val indicatorJob = if (deferIndicator) {
+                launch {
+                    delay(150)
+                    _uiState.update { it.copy(isPreReading = true) }
+                }
+            } else {
+                null
             }
             try {
                 val found = AppContainer.glossary.preReadChapter(
@@ -338,6 +348,7 @@ class ReaderViewModel(
                     chapterIndex = ch.chapterIndex,
                     forceRefresh = forceRefresh,
                 )
+                indicatorJob?.cancel()
                 if (!found.isEmpty) {
                     _uiState.update {
                         it.copy(
@@ -359,8 +370,10 @@ class ReaderViewModel(
                     }
                 }
             } catch (ce: CancellationException) {
+                indicatorJob?.cancel()
                 throw ce
             } catch (err: Exception) {
+                indicatorJob?.cancel()
                 _uiState.update {
                     it.copy(
                         isPreReading = false,
@@ -371,6 +384,8 @@ class ReaderViewModel(
                 if (autoStartAfter) {
                     startChapterTranslation(startParagraph = startParagraph, onlyMissing = true)
                 }
+            } finally {
+                indicatorJob?.cancel()
             }
         }
     }

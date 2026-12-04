@@ -1234,6 +1234,25 @@ class NovelExtractorService(
         root.select("rt, rp").remove()
     }
 
+    private val preWhiteSpaceStyleRegex = Regex("""white-space\s*:\s*pre(?:-(?:wrap|line))?\b""", RegexOption.IGNORE_CASE)
+    private val normalWhiteSpaceStyleRegex = Regex("""white-space\s*:\s*(?:normal|nowrap)\b""", RegexOption.IGNORE_CASE)
+
+    private fun preservesWhitespace(el: Element): Boolean {
+        if (el.tagName().equals("pre", ignoreCase = true)) return true
+        var cur: Element? = el
+        var depth = 0
+        while (cur != null && depth < 5) {
+            val style = cur.attr("style")
+            if (style.isNotBlank()) {
+                if (preWhiteSpaceStyleRegex.containsMatchIn(style)) return true
+                if (normalWhiteSpaceStyleRegex.containsMatchIn(style)) return false
+            }
+            cur = cur.parent()
+            depth++
+        }
+        return false
+    }
+
     private fun normalizeTextWithBreaks(raw: String): String =
         raw.replace('\u00a0', ' ')
             .replace(Regex("""[\u200b-\u200d\ufeff]"""), "")
@@ -1244,16 +1263,40 @@ class NovelExtractorService(
             .joinToString("\n")
 
     /**
-     * 提取单个块级元素文本：保留 <br> 换行、保留日轻义训/双关 <ruby> 并剥离普通振假名。
+     * 提取单个块级元素文本：精准保留 `<br>` 单换行与 `<br><br>` / `pre-wrap` 双换行空行，
+     * 同时保留日轻义训/双关 `<ruby>` 并剥离普通振假名。
      */
     private fun extractElementTextWithBreaks(el: Element): String {
         val clone = el.clone()
         clone.select("script, style, noscript, button, select").remove()
         applySmartRuby(clone)
-        clone.select("br").forEach { br ->
-            if (br.parent() != null) br.replaceWith(TextNode("\n"))
+
+        if (preservesWhitespace(el)) {
+            clone.select("br").forEach { br ->
+                if (br.parent() != null) br.replaceWith(TextNode("\n"))
+            }
+            return clone.wholeText()
+                .replace('\u00a0', ' ')
+                .replace(Regex("""[\u200b-\u200d\ufeff]"""), "")
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .split('\n')
+                .joinToString("\n") { it.replace(Regex("""[ \t]+"""), " ").trim() }
+                .replace(Regex("""\n{3,}"""), "\n\n")
+                .trim()
         }
-        return normalizeTextWithBreaks(clone.wholeText())
+
+        clone.select("br").forEach { br ->
+            if (br.parent() != null) br.replaceWith(TextNode("\uE000"))
+        }
+        val raw = clone.wholeText()
+            .replace('\u00a0', ' ')
+            .replace(Regex("""[\u200b-\u200d\ufeff]"""), "")
+            .replace(Regex("""[\r\n\t ]+"""), " ")
+        return raw.split('\uE000')
+            .joinToString("\n") { it.trim() }
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
     }
 
     private fun extractImageUrl(el: Element, baseUrl: String): String? {
@@ -1326,13 +1369,17 @@ class NovelExtractorService(
 
             val text = extractElementTextWithBreaks(el)
             if (text.isEmpty()) continue
-
-            val kind = when {
-                SiteRules.sceneBreakRegex.matches(text) -> TextKind.DIVIDER
-                tag in setOf("H1", "H2", "H3", "H4", "H5", "H6", "CENTER") -> TextKind.HEADING
-                else -> TextKind.BODY
+            val parts = SiteRules.splitGluedParagraphs(text)
+            if (parts.isEmpty()) continue
+            val isHeadingTag = tag in setOf("H1", "H2", "H3", "H4", "H5", "H6", "CENTER")
+            for (part in parts) {
+                val kind = when {
+                    SiteRules.sceneBreakRegex.matches(part) -> TextKind.DIVIDER
+                    isHeadingTag && parts.size == 1 -> TextKind.HEADING
+                    else -> TextKind.BODY
+                }
+                out.add(ContentBlock.Text(out.size, part, if (kind == TextKind.DIVIDER) part else null, kind))
             }
-            out.add(ContentBlock.Text(out.size, text, if (kind == TextKind.DIVIDER) text else null, kind))
         }
 
         // 兼容用 <div> 单段包裹而无 <p> 的小说站（通用叶子 div 提取）
@@ -1342,8 +1389,11 @@ class NovelExtractorService(
                 if (div.select("div, p, section, article, blockquote, pre, ul, ol, table").any { it !== div }) continue
                 val text = extractElementTextWithBreaks(div)
                 if (text.isEmpty()) continue
-                val kind = if (SiteRules.sceneBreakRegex.matches(text)) TextKind.DIVIDER else TextKind.BODY
-                out.add(ContentBlock.Text(out.size, text, if (kind == TextKind.DIVIDER) text else null, kind))
+                val parts = SiteRules.splitGluedParagraphs(text)
+                for (part in parts) {
+                    val kind = if (SiteRules.sceneBreakRegex.matches(part)) TextKind.DIVIDER else TextKind.BODY
+                    out.add(ContentBlock.Text(out.size, part, if (kind == TextKind.DIVIDER) part else null, kind))
+                }
             }
         }
 

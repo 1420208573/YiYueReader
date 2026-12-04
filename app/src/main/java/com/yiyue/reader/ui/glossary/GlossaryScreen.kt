@@ -156,6 +156,8 @@ fun GlossaryScreen(
                 .padding(innerPadding),
         ) {
             // 省心操作行：AI 扫描前几章 / 一键粘贴导入 / 复制整套词典
+            val hasWorldview = !book?.worldviewNote.isNullOrBlank()
+            val hasInitialSetup = entries.isNotEmpty() && hasWorldview
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -168,9 +170,16 @@ fun GlossaryScreen(
                         scope.launch {
                             isScanning = true
                             try {
+                                val hadWorldviewBefore = !AppContainer.bookshelf.getBookSnapshot(bookId)?.worldviewNote.isNullOrBlank()
                                 val found = AppContainer.glossary.scanCandidates(bookId, 3)
+                                val hasWorldviewAfter = !AppContainer.bookshelf.getBookSnapshot(bookId)?.worldviewNote.isNullOrBlank()
                                 if (found.isEmpty()) {
-                                    snackbarHostState.showSnackbar("未发现新的角色或专有名词（可能已全部在词典中）")
+                                    val emptyMsg = if (!hadWorldviewBefore && hasWorldviewAfter) {
+                                        "已建立本书世界观设定，未发现新的未入库词条"
+                                    } else {
+                                        "未发现新的角色或专有名词（可能已全部在词典中）"
+                                    }
+                                    snackbarHostState.showSnackbar(emptyMsg)
                                 } else {
                                     scannedCandidates = found
                                 }
@@ -195,11 +204,11 @@ fun GlossaryScreen(
                             color = palette.onAccent,
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("AI 正在扫描前几章人物与世界观…")
+                        Text(if (hasInitialSetup) "AI 正在补充扫描新角色与黑话…" else "AI 正在扫描前几章角色与世界观…")
                     } else {
                         Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("AI 扫描前几章提取角色译名与世界观")
+                        Text(if (hasInitialSetup) "AI 补充扫描新角色与黑话" else "AI 一键扫描前几章角色与世界观")
                     }
                 }
 
@@ -496,7 +505,7 @@ fun GlossaryScreen(
             onConfirm = { accepted ->
                 scope.launch {
                     AppContainer.glossary.acceptCandidates(bookId, accepted)
-                    snackbarHostState.showSnackbar("已锁定 ${accepted.size} 个角色/专有名词译名")
+                    snackbarHostState.showSnackbar("已锁定 ${accepted.size} 项角色/词条（前几章已同步免重复预读，进书可直接开翻）")
                 }
                 scannedCandidates = null
             },

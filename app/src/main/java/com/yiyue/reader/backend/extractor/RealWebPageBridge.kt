@@ -650,7 +650,21 @@ class RealWebPageBridge(
                     val text = b.optString("text", "").trim()
                     if (text.isNotEmpty()) {
                         val kind = runCatching { TextKind.valueOf(b.optString("kind", "BODY")) }.getOrDefault(TextKind.BODY)
-                        add(ContentBlock.Text(size, text, if (kind == TextKind.DIVIDER) text else null, kind))
+                        if (kind == TextKind.DIVIDER) {
+                            add(ContentBlock.Text(size, text, text, TextKind.DIVIDER))
+                        } else {
+                            val parts = SiteRules.splitGluedParagraphs(text)
+                            if (parts.size <= 1) {
+                                val single = parts.firstOrNull() ?: text
+                                val resolvedKind = if (SiteRules.sceneBreakRegex.matches(single)) TextKind.DIVIDER else kind
+                                add(ContentBlock.Text(size, single, if (resolvedKind == TextKind.DIVIDER) single else null, resolvedKind))
+                            } else {
+                                for (part in parts) {
+                                    val resolvedKind = if (SiteRules.sceneBreakRegex.matches(part)) TextKind.DIVIDER else TextKind.BODY
+                                    add(ContentBlock.Text(size, part, if (resolvedKind == TextKind.DIVIDER) part else null, resolvedKind))
+                                }
+                            }
+                        }
                     }
                 }
             }

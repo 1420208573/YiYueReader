@@ -232,7 +232,7 @@ class SqlReaderRepository(
                     return@withContext fetched
                 }.onFailure { err ->
                     if (cached != null && cached.blocks.isNotEmpty() && !cachedLooksInvalid) {
-                        return@withContext cached
+                        return@withContext healGluedBlocksIfNeeded(cached)
                     }
                     return@withContext ChapterContent(
                         bookId = bookId,
@@ -254,7 +254,7 @@ class SqlReaderRepository(
                 }
             }
 
-            val content = db.loadChapterContent(bookId, targetIdx)
+            val loaded = db.loadChapterContent(bookId, targetIdx)
                 ?: return@withContext ChapterContent(
                     bookId = bookId,
                     chapterIndex = targetIdx,
@@ -267,6 +267,8 @@ class SqlReaderRepository(
                     hasPrev = targetIdx > 0,
                     hasNext = false,
                 )
+
+            val content = healGluedBlocksIfNeeded(loaded)
 
             // 如果当前已在末尾章节且尚未探测过下一章，自动后台探测一次目录/nextUrl 以确保「下一章」可点
             if (!content.hasNext && content.url.startsWith("http")) {
@@ -283,6 +285,48 @@ class SqlReaderRepository(
 
             content
         }
+
+    /** 老缓存无缝自愈：自动拆开旧版本抓成的未翻译粘连段落块，同时 100% 保留已有译文不动 */
+    private fun healGluedBlocksIfNeeded(content: ChapterContent): ChapterContent {
+        val hasGluedUntranslated = content.blocks.any { blk ->
+            blk is ContentBlock.Text &&
+                blk.kind == TextKind.BODY &&
+                blk.translation.isNullOrBlank() &&
+                SiteRules.splitGluedParagraphs(blk.original).size > 1
+        }
+        if (!hasGluedUntranslated) return content
+
+        val healedBlocks = buildList {
+            for (blk in content.blocks) {
+                when (blk) {
+                    is ContentBlock.Image -> add(blk.copy(index = size))
+                    is ContentBlock.Text -> {
+                        if (blk.kind == TextKind.BODY && blk.translation.isNullOrBlank()) {
+                            val parts = SiteRules.splitGluedParagraphs(blk.original)
+                            if (parts.size > 1) {
+                                for (part in parts) {
+                                    val kind = if (SiteRules.sceneBreakRegex.matches(part)) TextKind.DIVIDER else TextKind.BODY
+                                    add(
+                                        ContentBlock.Text(
+                                            index = size,
+                                            original = part,
+                                            translation = if (kind == TextKind.DIVIDER) part else null,
+                                            kind = kind,
+                                        ),
+                                    )
+                                }
+                                continue
+                            }
+                        }
+                        add(blk.copy(index = size))
+                    }
+                }
+            }
+        }
+        val healed = content.copy(blocks = healedBlocks)
+        db.saveChapterContent(healed, preserveExistingTranslations = true)
+        return healed
+    }
 
     override suspend fun refetchChapter(bookId: String, chapterIndex: Int): ChapterContent =
         withContext(Dispatchers.IO) {

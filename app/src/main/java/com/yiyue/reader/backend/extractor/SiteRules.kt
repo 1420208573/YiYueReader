@@ -435,12 +435,55 @@ object SiteRules {
         return if (hasHiraganaOrKatakana) BookLanguage.JAPANESE else fallback
     }
 
+    private val invisibleCharsRegex = Regex("""[\u200b-\u200d\ufeff]""")
+    private val blankLineSplitRegex = Regex("""\n\s*\n+""")
+    private val trailingLineSpacesRegex = Regex("""[ \t]+\n""")
+
     fun normalizeParagraph(text: String): String =
         text.replace('\u00a0', ' ')
-            .replace(Regex("""[\u200b-\u200d\ufeff]"""), "")
+            .replace(invisibleCharsRegex, "")
             .replace("\r", "")
-            .replace(Regex("""[ \t]+\n"""), "\n")
+            .replace(trailingLineSpacesRegex, "\n")
             .trim()
+
+    /**
+     * 共享智能拆段：将单节点内用 `<br><br>` / `pre-wrap` 空行 / 超长单 `<br>` 正文墙粘连的多段内容拆分为独立段落，
+     * 同时保护短诗歌、短书信等少于 4 行或短行片段不被误拆。
+     */
+    fun splitGluedParagraphs(text: String): List<String> {
+        val normalized = text
+            .replace('\u00a0', ' ')
+            .replace(invisibleCharsRegex, "")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .trim()
+        if (normalized.isEmpty()) return emptyList()
+
+        val segments = normalized
+            .split(blankLineSplitRegex)
+            .map { seg -> seg.replace(trailingLineSpacesRegex, "\n").trim() }
+            .filter { it.isNotEmpty() }
+
+        val out = ArrayList<String>(segments.size)
+        for (seg in segments) {
+            if (!seg.contains('\n')) {
+                out.add(seg)
+                continue
+            }
+            val lines = seg.split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (lines.isEmpty()) continue
+            val avgLen = lines.sumOf { it.length }.toDouble() / lines.size
+            val isLongSingleBrWall = lines.size >= 4 && (seg.length >= 420 || lines.size >= 8 || avgLen >= 45.0)
+            if (isLongSingleBrWall) {
+                out.addAll(lines)
+            } else {
+                out.add(lines.joinToString("\n"))
+            }
+        }
+        return out
+    }
 
     fun unwrapHardWrappedText(raw: String): List<String> {
         val normalized = raw.replace('\u00a0', ' ').replace("\r", "")

@@ -776,7 +776,7 @@ private fun BookInfoCard(
                             onClick = { menuExpanded = false; onOpenDetail() },
                         )
                         DropdownMenuItem(
-                            text = { Text("角色与专有名词词典") },
+                            text = { Text("世界观与专属词典") },
                             onClick = { menuExpanded = false; onOpenGlossary() },
                         )
                         DropdownMenuItem(

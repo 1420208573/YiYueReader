@@ -302,4 +302,45 @@ class SiteRulesTest {
         assertTrue(sanitized.contains("[REDACTED]"))
         assertTrue(sanitized.contains("LlmHttpClient.kt:246"))
     }
+
+    @Test
+    fun splitGluedParagraphs_splitsBlankLinesAndLongSingleNewlineWallsWhileProtectingShortPoems() {
+        // 空输入返回空列表
+        assertTrue(SiteRules.splitGluedParagraphs("   \r\n\t  ").isEmpty())
+
+        // 1. 模拟单节点内 5 段 \n\n 空行粘连文本（含 \r\n 和空行空格） -> 精准拆分为 5 段
+        val gluedFive = listOf(
+            "The morning mist drifted softly over the silent courtyard as Elena unlatched the wooden gate.",
+            "\"You shouldn't be out here alone,\" Marcus warned, stepping out from beneath the stone archway.",
+            "She glanced back with a faint smile and tightened her cloak against the chilly autumn wind.",
+            "Neither of them noticed the dark silhouette watching quietly from the bell tower above.",
+            "Far beyond the city walls, the first brass horn echoed across the valley.",
+        ).joinToString("\r\n  \r\n")
+        val fiveParts = SiteRules.splitGluedParagraphs(gluedFive)
+        assertEquals(5, fiveParts.size)
+        assertTrue(fiveParts[0].startsWith("The morning mist"))
+        assertTrue(fiveParts[1].startsWith("\"You shouldn't"))
+        assertTrue(fiveParts[4].endsWith("across the valley."))
+
+        // 2. 模拟单 \n 拼成的 10 段超长正文墙 -> 精准拆分为 10 段
+        val longSingleBrWall = (1..10).joinToString("\n") { idx ->
+            "Paragraph $idx: The lantern flickered nervously as they hurried down the narrow stone corridor toward the library."
+        }
+        val tenParts = SiteRules.splitGluedParagraphs(longSingleBrWall)
+        assertEquals(10, tenParts.size)
+        assertTrue(tenParts.first().startsWith("Paragraph 1:"))
+        assertTrue(tenParts.last().startsWith("Paragraph 10:"))
+
+        // 3. 模拟 3 行短诗歌（单 \n） -> 保持为 1 段并保留内部换行，不误拆
+        val shortPoem = "Roses are red,\nViolets are blue,\nWinter fades away."
+        val poemParts = SiteRules.splitGluedParagraphs(shortPoem)
+        assertEquals(1, poemParts.size)
+        assertEquals(shortPoem, poemParts[0])
+
+        // 4. 4 行短书信署名（短行、总长 < 420、行数 < 8、均值 < 45） -> 保持为 1 段不误拆
+        val shortNote = "Dear Arthur,\nMeet me at dusk.\nBring the silver key.\n— Clara"
+        val noteParts = SiteRules.splitGluedParagraphs(shortNote)
+        assertEquals(1, noteParts.size)
+        assertEquals(shortNote, noteParts[0])
+    }
 }

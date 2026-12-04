@@ -56,6 +56,11 @@ class RealGlossaryRepository(
         db.deleteGlossary(entryId)
     }
 
+    private data class ScanParseResult(
+        val worldview: String?,
+        val candidates: List<GlossaryCandidate>,
+    )
+
     override suspend fun scanCandidates(bookId: String, chapterCount: Int): List<GlossaryCandidate> =
         withContext(Dispatchers.IO) {
             val prefs = settingsRepo.settings.value.translation
@@ -64,20 +69,28 @@ class RealGlossaryRepository(
             }
 
             val book = db.getBook(bookId) ?: return@withContext emptyList()
-            val allParagraphs = collectBookSampleParagraphs(bookId, chapterCount, maxChars = 7000)
+            val (allParagraphs, scannedIndices) = collectBookSampleParagraphs(bookId, chapterCount, maxChars = 7000)
             if (allParagraphs.isEmpty()) {
                 throw IllegalStateException("未读取到正文章节内容，请先打开任意一章加载正文后再试")
             }
 
             val existingOriginals = db.listGlossary(bookId).map { it.original.lowercase() }.toSet()
+            val needWorldview = book.worldviewNote.isNullOrBlank()
             val sampleSb = StringBuilder()
             for (p in allParagraphs) {
-                sampleSb.appendLine(p)
-                if (sampleSb.length >= 5500) break
+                sampleSb.append(p).append('\n')
+                if (sampleSb.length >= 8000) break
             }
 
-            val sysPrompt = "你是一个精准的小说专有名词与人名提取助手。只输出合法的 JSON 数组，不要输出任何代码块标记或多余文字。"
-            val fullPrompt = buildScanPrompt(existingOriginals, sampleSb.toString().trim())
+            val arraySysPrompt = "你是一个精准的小说专有名词、人名与语境黑话提取助手。只输出合法的 JSON 数组，不要输出任何代码块标记或多余文字。"
+            val mergedSysPrompt = "你是一个精准的小说译审专家与专有名词提取助手。只输出合法的 JSON 对象，不要输出任何 Markdown 代码块标记或多余解释。"
+            val sysPrompt = if (needWorldview) mergedSysPrompt else arraySysPrompt
+            val fullPrompt = buildScanPrompt(
+                existingOriginals = existingOriginals,
+                textBody = sampleSb.toString().trim(),
+                includeWorldview = needWorldview,
+                bookTitle = book.displayTitle,
+            )
 
             val raw = try {
                 llmClient.completeJsonWithFailover(
@@ -93,25 +106,54 @@ class RealGlossaryRepository(
                 if (sanitizedDigest.isBlank()) throw refusal
                 llmClient.completeJsonWithFailover(
                     prefs = prefs,
-                    systemPrompt = sysPrompt,
-                    userPrompt = buildScanPrompt(existingOriginals, sanitizedDigest),
+                    systemPrompt = arraySysPrompt,
+                    userPrompt = buildScanPrompt(
+                        existingOriginals = existingOriginals,
+                        textBody = sanitizedDigest,
+                        includeWorldview = false,
+                        bookTitle = book.displayTitle,
+                    ),
                 )
             }
 
-            // 如果本书尚无世界观设定集，趁着扫描前几章时在后台顺便初始化一份精炼的世界观与人物口吻设定集（失败不阻塞词条结果）
-            if (book.worldviewNote.isNullOrBlank()) {
-                runCatching { generateOrRefreshWorldview(bookId, chapterCount) }
+            val parsed = parseScanResponse(raw, existingOriginals)
+
+            // 当本书原本无世界观时，优先直接落库本次单次合并扫描出的世界观；若 AI 仅返回数组导致世界观仍为空，再兜底生成
+            if (needWorldview) {
+                val parsedWorldview = parsed.worldview
+                if (!parsedWorldview.isNullOrBlank()) {
+                    db.updateBookWorldview(bookId, parsedWorldview)
+                    invalidatePreReadWorldviewCache(bookId)
+                } else if (db.getBook(bookId)?.worldviewNote.isNullOrBlank()) {
+                    try {
+                        generateOrRefreshWorldview(bookId, chapterCount)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // 兜底生成世界观失败时不阻塞词条结果
+                    }
+                }
             }
 
-            parseCandidatesJson(raw, existingOriginals)
+            // 标记本次实际已扫描的章节为预读已覆盖，避免用户确认词典后进书立刻重复预读同一批章节
+            val coveredMarker = ChapterPreReadResult()
+            for (chIdx in scannedIndices) {
+                val existingCached = db.getPreReadCache(bookId, chIdx)
+                if (existingCached == null || existingCached.isEmpty) {
+                    putPreReadMemCache("$bookId:$chIdx", coveredMarker)
+                    db.savePreReadCache(bookId, chIdx, coveredMarker)
+                }
+            }
+
+            parsed.candidates
         }
 
     private suspend fun collectBookSampleParagraphs(
         bookId: String,
         chapterCount: Int,
         maxChars: Int,
-    ): List<String> {
-        val book = db.getBook(bookId) ?: return emptyList()
+    ): Pair<List<String>, List<Int>> {
+        val book = db.getBook(bookId) ?: return emptyList<String>() to emptyList()
         val chapters = db.listChapters(bookId)
         val totalAvailable = chapters.size.coerceAtLeast(book.totalChapters).coerceAtLeast(1)
         val indicesToTry = linkedSetOf<Int>().apply {
@@ -120,32 +162,83 @@ class RealGlossaryRepository(
         }
 
         val allParagraphs = mutableListOf<String>()
+        val scannedIndices = mutableListOf<Int>()
+        var charTotal = 0
         for (idx in indicesToTry) {
             val meta = db.getChapterFetchMeta(bookId, idx)
             if (meta != null && !meta.fetched && meta.url.startsWith("http")) {
                 runCatching { extractorProvider().fetchAndSaveChapter(bookId, idx, meta.url) }
             }
             val ch = db.loadChapterContent(bookId, idx) ?: continue
+            var addedFromChapter = false
             for (b in ch.blocks) {
                 if (b is ContentBlock.Text && b.kind != TextKind.DIVIDER && b.original.isNotBlank()) {
                     allParagraphs.add(b.original)
+                    charTotal += b.original.length + 1
+                    addedFromChapter = true
                 }
             }
-            if (allParagraphs.sumOf { it.length } >= maxChars) break
+            if (addedFromChapter) {
+                scannedIndices.add(idx)
+            }
+            if (charTotal >= maxChars) break
         }
-        return allParagraphs
+        return allParagraphs to scannedIndices
     }
 
-    private fun buildScanPrompt(existingOriginals: Set<String>, textBody: String): String = """
-        请从下面的小说文本或专有名词上下文摘要中，提取重要的人物名字、关键地名、特殊技能或组织名称，并给出推荐的简体中文译名与性别判断。
-        要求只输出 JSON 数组，不要 Markdown 代码块，不要解释文字。若未发现则返回 []。
-        每个元素的格式：
-        {"original":"外文原名","suggestedTranslation":"中文译名","category":"CHARACTER|PLACE|SKILL|ORGANIZATION|ITEM|OTHER","gender":"MALE|FEMALE|UNKNOWN","occurrences":5,"evidence":"简短身份、性格或说话口吻说明"}
-        已有词典请勿重复：${existingOriginals.joinToString(", ").ifBlank { "无" }}
+    private fun buildScanPrompt(
+        existingOriginals: Set<String>,
+        textBody: String,
+        includeWorldview: Boolean,
+        bookTitle: String = "",
+    ): String {
+        val existingList = existingOriginals.take(160).joinToString(", ").ifBlank { "无" }
+        return if (includeWorldview) {
+            """
+            请仔细阅读以下小说${if (bookTitle.isNotBlank()) "《$bookTitle》" else ""}的前几章文本，在同一次回复中完成两项译前准备任务，并严格输出为一个 JSON 对象（不要 Markdown 代码块，不要解释文字）：
 
-        待分析内容：
-        $textBody
-    """.trimIndent()
+            【任务 A：建立本书《世界观与人物口吻设定集》（填入 worldview 字段）】
+            请提炼用于辅助后续 AI 翻译的精炼设定集，总字数严格控制在 400~620 个中文字以内，固定按以下三段组织（使用 \n 分段）：
+            1. 世界观背景：故事发生的时代、核心背景、社会结构或特殊力量/科技规则。
+            2. 人物口吻：主要出场人物的名字（与下方 terms 译名保持一致）、性格特征与说话腔调。
+            3. 行文基调：整体叙事氛围与推荐译文文风（如冷峻疏离、压抑悬疑、轻松幽默或细腻古典）。
+
+            【任务 B：提取重要角色译名、专有名词与非字面黑话/俚语（填入 terms 数组）】
+            1. 提取重要人物名字、关键地名、特殊技能、组织势力、关键物品；
+            2. 同时提取文中如果按字面直译会翻错或产生机翻感的非字面俚语/双关语（category 填 IDIOM）或特定世界观黑话/设定词（category 填 WORLDVIEW）；
+            3. 普通日常单词不要提取；已有词典请勿重复：$existingList。若未发现新词条则 terms 填 []。
+
+            严格只输出如下结构的 JSON 对象：
+            {
+              "worldview": "1. 世界观背景：...\n2. 人物口吻：...\n3. 行文基调：...",
+              "terms": [
+                {
+                  "original": "外文原名或黑话短语",
+                  "suggestedTranslation": "中文译名或语境准确译意",
+                  "category": "CHARACTER|PLACE|SKILL|ORGANIZATION|ITEM|IDIOM|WORLDVIEW|OTHER",
+                  "gender": "MALE|FEMALE|UNKNOWN",
+                  "occurrences": 5,
+                  "evidence": "简短身份、性格口吻或语境说明（黑话可注明勿直译）"
+                }
+              ]
+            }
+
+            待分析内容：
+            $textBody
+            """.trimIndent()
+        } else {
+            """
+            请从下面的小说文本或专有名词上下文摘要中，提取尚未入库的重要人物名字、关键地名、特殊技能、组织势力、关键物品，以及如果按字面直译会翻错的非字面俚语/双关语（IDIOM）或特定世界观黑话/设定词（WORLDVIEW），给出推荐的简体中文译名与性别判断。
+            要求只输出 JSON 数组，不要 Markdown 代码块，不要解释文字。若未发现新词条则返回 []。
+            每个元素的格式：
+            {"original":"外文原名或黑话短语","suggestedTranslation":"中文译名或语境译意","category":"CHARACTER|PLACE|SKILL|ORGANIZATION|ITEM|IDIOM|WORLDVIEW|OTHER","gender":"MALE|FEMALE|UNKNOWN","occurrences":5,"evidence":"简短身份、性格口吻或语境说明"}
+            已有词典请勿重复：$existingList
+
+            待分析内容：
+            $textBody
+            """.trimIndent()
+        }
+    }
 
     /**
      * 本地脱敏名词摘要：统计句中大写专有名词及日文常见片假名/人名候选，仅截取词汇与中性统计信息，彻底规避成人段落触发审查导致的空回复。
@@ -197,6 +290,67 @@ class RealGlossaryRepository(
         }
     }
 
+    private fun parseScanResponse(raw: String, existingOriginals: Set<String>): ScanParseResult {
+        val cleaned = stripCodeFence(raw)
+        val objStart = cleaned.indexOf('{')
+        val arrStart = cleaned.indexOf('[')
+
+        // 优先解析合并扫描 JSON 对象 {"worldview": "...", "terms": [...]}
+        if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) {
+            val objEnd = cleaned.lastIndexOf('}')
+            if (objEnd > objStart) {
+                val root = runCatching { JSONObject(cleaned.substring(objStart, objEnd + 1)) }.getOrNull()
+                if (root != null) {
+                    val wv = extractWorldviewField(root)
+                    val arr = root.optJSONArray("terms")
+                        ?: root.optJSONArray("candidates")
+                        ?: root.optJSONArray("glossary")
+                        ?: root.optJSONArray("entries")
+                    val candidates = if (arr != null) {
+                        parseCandidatesArray(arr, existingOriginals)
+                    } else {
+                        emptyList()
+                    }
+                    return ScanParseResult(worldview = wv, candidates = candidates)
+                }
+            }
+        }
+
+        // 向后兼容：模型直接返回 JSON 数组 [...]
+        return ScanParseResult(
+            worldview = null,
+            candidates = parseCandidatesJson(cleaned, existingOriginals),
+        )
+    }
+
+    private fun extractWorldviewField(root: JSONObject): String? {
+        val rawVal = root.opt("worldview") ?: root.opt("worldviewNote") ?: return null
+        val text = when (rawVal) {
+            JSONObject.NULL -> ""
+            is String -> rawVal
+            is JSONObject -> buildList {
+                val keys = rawVal.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = rawVal.optString(k, "").trim()
+                    if (v.isNotEmpty()) add("$k：$v")
+                }
+            }.joinToString("\n")
+            else -> rawVal.toString()
+        }
+        return stripCodeFence(text)
+            .trim()
+            .takeIf {
+                it.isNotEmpty() &&
+                    !it.equals("null", ignoreCase = true) &&
+                    !it.equals("none", ignoreCase = true) &&
+                    it != "无"
+            }
+            ?.take(MAX_WORLDVIEW_CHARS)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
     private fun parseCandidatesJson(raw: String, existingOriginals: Set<String>): List<GlossaryCandidate> {
         val cleaned = stripCodeFence(raw)
         val start = cleaned.indexOf('[')
@@ -206,18 +360,30 @@ class RealGlossaryRepository(
         val arr = runCatching { JSONArray(cleaned.substring(start, end + 1)) }.getOrNull()
             ?: return emptyList()
 
+        return parseCandidatesArray(arr, existingOriginals)
+    }
+
+    private fun parseCandidatesArray(arr: JSONArray, existingOriginals: Set<String>): List<GlossaryCandidate> {
+        val seen = mutableSetOf<String>()
         return buildList {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val orig = obj.optString("original", "").trim()
-                val trans = obj.optString("suggestedTranslation", "").trim()
-                if (orig.isEmpty() || trans.isEmpty() || orig.lowercase() in existingOriginals) continue
+                val orig = obj.optString("original", "").trim().trim('"', '“', '”', '\'')
+                val trans = obj.optString("suggestedTranslation", "")
+                    .ifBlank { obj.optString("contextualMeaning", "") }
+                    .ifBlank { obj.optString("translation", "") }
+                    .trim()
+                val lower = orig.lowercase()
+                if (orig.isEmpty() || trans.isEmpty() || lower in existingOriginals || !seen.add(lower)) continue
                 val cat = runCatching {
                     GlossaryCategory.valueOf(obj.optString("category", "CHARACTER").uppercase())
                 }.getOrDefault(GlossaryCategory.CHARACTER)
                 val gender = obj.optNullableString("gender")?.let { g ->
                     runCatching { Gender.valueOf(g.uppercase()) }.getOrNull()
                 }
+                val evidence = obj.optString("evidence", "")
+                    .ifBlank { obj.optString("explanation", "") }
+                    .trim()
                 add(
                     GlossaryCandidate(
                         original = orig,
@@ -225,7 +391,7 @@ class RealGlossaryRepository(
                         category = cat,
                         gender = gender,
                         occurrences = obj.optInt("occurrences", 1).coerceAtLeast(1),
-                        evidence = obj.optString("evidence", ""),
+                        evidence = evidence,
                     ),
                 )
             }
@@ -587,7 +753,7 @@ class RealGlossaryRepository(
             }
 
             val book = db.getBook(bookId) ?: throw IllegalStateException("未找到该书籍")
-            val allParagraphs = collectBookSampleParagraphs(bookId, chapterCount, maxChars = 9500)
+            val (allParagraphs, _) = collectBookSampleParagraphs(bookId, chapterCount, maxChars = 9500)
             if (allParagraphs.isEmpty()) {
                 throw IllegalStateException("未读取到正文章节内容，请先打开任意一章加载正文后再试")
             }

@@ -148,18 +148,45 @@
     root.querySelectorAll('rt, rp').forEach(function (n) { n.remove(); });
   }
 
-  function cleanTextWithoutRuby(el) {
+  function isPreWhiteSpace(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (tag === 'PRE') return true;
+    var inlineStyle = el.getAttribute ? (el.getAttribute('style') || '') : '';
+    if (/white-space\s*:\s*pre(?:-(?:wrap|line))?\b/i.test(inlineStyle)) return true;
+    try {
+      var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      if (win && typeof win.getComputedStyle === 'function') {
+        var ws = String(win.getComputedStyle(el).whiteSpace || '').toLowerCase().trim();
+        if (ws === 'pre' || ws === 'pre-wrap' || ws === 'pre-line') return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function cleanTextWithoutRuby(el, forcePreWs) {
     if (!el) return '';
     var tag = el.tagName ? el.tagName.toUpperCase() : '';
     if (tag === 'META') {
       return norm(el.getAttribute('content') || '');
     }
+    var preserveWs = !!forcePreWs || isPreWhiteSpace(el);
     var clone = el.cloneNode(true);
     clone.querySelectorAll('script, style, noscript, button, select').forEach(function (n) { n.remove(); });
     processRubies(clone);
-    if (tag === 'PRE') {
+    if (preserveWs) {
       clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\n'); });
-      return norm(clone.textContent || '');
+      var preRaw = String(clone.textContent || '')
+        .replace(/\u00a0/g, ' ')
+        .replace(/[\u200b-\u200d\ufeff]/g, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n');
+      return preRaw
+        .split('\n')
+        .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
+        .join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
     }
     // 用私用区占位符保留 <br> 显式换行，同时规范化源码缩进换行与多余行内空白
     clone.querySelectorAll('br').forEach(function (br) { br.replaceWith('\uE000'); });
@@ -169,6 +196,46 @@
       .replace(/[\r\n\t ]+/g, ' ');
     var lines = raw.split('\uE000').map(function (line) { return line.trim(); });
     return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // 与 Kotlin SiteRules.splitGluedParagraphs 100% 一致的智能拆段逻辑
+  function splitGluedParagraphs(text) {
+    var normalized = String(text || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200b-\u200d\ufeff]/g, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .trim();
+    if (!normalized) return [];
+
+    var segments = normalized
+      .split(/\n\s*\n+/)
+      .map(function (seg) { return seg.replace(/[ \t]+\n/g, '\n').trim(); })
+      .filter(Boolean);
+
+    var out = [];
+    for (var i = 0; i < segments.length; i++) {
+      var seg = segments[i];
+      if (seg.indexOf('\n') === -1) {
+        out.push(seg);
+        continue;
+      }
+      var lines = seg
+        .split('\n')
+        .map(function (l) { return l.trim(); })
+        .filter(Boolean);
+      if (!lines.length) continue;
+      var totalLen = 0;
+      for (var j = 0; j < lines.length; j++) totalLen += lines[j].length;
+      var avgLen = totalLen / lines.length;
+      var isLongSingleBrWall = lines.length >= 4 && (seg.length >= 420 || lines.length >= 8 || avgLen >= 45);
+      if (isLongSingleBrWall) {
+        for (var k = 0; k < lines.length; k++) out.push(lines[k]);
+      } else {
+        out.push(lines.join('\n'));
+      }
+    }
+    return out;
   }
 
   function sanitizeCustomRule(raw) {
@@ -889,15 +956,19 @@
     DEL: true, INS: true, WBR: true, ABBR: true, CITE: true, CODE: true, Q: true
   };
 
-  // 安全探测并（在 attachInlineIds=true 时）包裹纯 <br> 分隔的段落，避免“显示能直译却 0 段报错”
+  // 安全探测并（在 attachInlineIds=true 时）包裹纯 <br> 或 white-space: pre/pre-wrap/pre-line 分隔的段落
   function extractBrSegments(container, attachInlineIds) {
     if (!container || container === document.body || container === document.documentElement) return null;
-    if (container.querySelectorAll('br').length < 1) return null;
+    var isPreWs = isPreWhiteSpace(container);
+    var hasBr = container.querySelectorAll('br').length >= 1;
+    var hasNl = isPreWs && /[\r\n]/.test(container.textContent || '');
+    if (!hasBr && !hasNl) return null;
+
     var doc = container.ownerDocument || document;
-    var children = Array.prototype.slice.call(container.childNodes);
+    var rawChildren = Array.prototype.slice.call(container.childNodes);
     // 仅在直接子节点全部为纯行内/文本/<br>/<hr> 节点时安全包裹
-    for (var i = 0; i < children.length; i++) {
-      var n = children[i];
+    for (var i = 0; i < rawChildren.length; i++) {
+      var n = rawChildren[i];
       if (n.nodeType === 3 || n.nodeType === 8) continue;
       if (n.nodeType === 1) {
         var tn = n.tagName.toUpperCase();
@@ -906,15 +977,45 @@
       return null;
     }
 
+    // 兼容 pre/pre-wrap/pre-line 文本节点多段：仅 attachInlineIds=true 时拆分真实 DOM，分析/精读在克隆节点试算不改 DOM
+    var workContainer = (isPreWs && !attachInlineIds) ? container.cloneNode(true) : container;
+    var didSplitLiveText = false;
+    if (isPreWs) {
+      var preNodes = Array.prototype.slice.call(workContainer.childNodes);
+      for (var ti = 0; ti < preNodes.length; ti++) {
+        var textNode = preNodes[ti];
+        if (textNode.nodeType === 3 && textNode.nodeValue && /[\r\n]/.test(textNode.nodeValue)) {
+          var pieces = textNode.nodeValue.split(/(\r?\n|\r)/);
+          if (pieces.length > 1) {
+            var frag = doc.createDocumentFragment();
+            for (var pi = 0; pi < pieces.length; pi++) {
+              if (pieces[pi]) frag.appendChild(doc.createTextNode(pieces[pi]));
+            }
+            textNode.parentNode.replaceChild(frag, textNode);
+            if (attachInlineIds) didSplitLiveText = true;
+          }
+        }
+      }
+    }
+    var children = Array.prototype.slice.call(workContainer.childNodes);
+
+    var isLineBreakNode = function (node) {
+      if (!node) return false;
+      if (node.nodeType === 1 && node.tagName.toUpperCase() === 'BR') return true;
+      if (isPreWs && node.nodeType === 3 && /^(?:\r?\n|\r)$/.test(node.nodeValue || '')) return true;
+      return false;
+    };
+
     var measureRunText = function (nodes) {
       var tmp = doc.createElement('div');
       for (var k = 0; k < nodes.length; k++) tmp.appendChild(nodes[k].cloneNode(true));
-      return cleanTextWithoutRuby(tmp);
+      return cleanTextWithoutRuby(tmp, isPreWs);
     };
 
-    var buildRuns = function (splitOnSingleBr) {
+    var buildRunsFromList = function (nodeList, splitOnSingleBr) {
       var runs = [];
       var cur = [];
+      var pendingAfterBr = [];
       var brStreak = 0;
       var flush = function () {
         if (!cur.length) return;
@@ -924,34 +1025,41 @@
         }
         cur = [];
       };
-      for (var idx = 0; idx < children.length; idx++) {
-        var node = children[idx];
+      for (var idx = 0; idx < nodeList.length; idx++) {
+        var node = nodeList[idx];
         if (node.nodeType === 8) continue;
         if (node.nodeType === 1 && node.tagName.toUpperCase() === 'HR') {
           flush();
+          pendingAfterBr = [];
           brStreak = 0;
           runs.push({ type: 'TEXT', text: '✦  ✦  ✦', kind: 'DIVIDER', nodes: null });
           continue;
         }
-        if (node.nodeType === 1 && node.tagName.toUpperCase() === 'BR') {
+        if (isLineBreakNode(node)) {
           brStreak++;
           if (splitOnSingleBr || brStreak >= 2) {
             flush();
+            pendingAfterBr = [];
+          } else {
+            pendingAfterBr.push(node);
           }
           continue;
         }
         if (node.nodeType === 3 && !String(node.nodeValue || '').trim()) {
-          if (brStreak > 0) continue;
+          if (brStreak > 0) {
+            if (brStreak === 1 && !splitOnSingleBr) pendingAfterBr.push(node);
+            continue;
+          }
           if (cur.length) cur.push(node);
           continue;
         }
-        if (brStreak === 1 && !splitOnSingleBr && cur.length) {
-          // 保留段内单 <br>
-          var prev = children[idx - 1];
-          if (prev && prev.nodeType === 1 && prev.tagName.toUpperCase() === 'BR') {
-            cur.push(prev);
+        if (brStreak === 1 && !splitOnSingleBr && cur.length && pendingAfterBr.length) {
+          // 保留段内单 <br> / 单换行
+          for (var p = 0; p < pendingAfterBr.length; p++) {
+            cur.push(pendingAfterBr[p]);
           }
         }
+        pendingAfterBr = [];
         brStreak = 0;
         cur.push(node);
       }
@@ -959,19 +1067,39 @@
       return runs;
     };
 
-    var chosen = buildRuns(false);
+    var chosen = buildRunsFromList(children, false);
+    // 若双换行拆分后的某个子段本身仍是超长单换行正文墙，仅对该子段继续按单换行拆开
+    var refined = [];
+    for (var ri = 0; ri < chosen.length; ri++) {
+      var run = chosen[ri];
+      if (run.nodes && run.kind !== 'DIVIDER' && splitGluedParagraphs(run.text).length >= 2) {
+        var subRuns = buildRunsFromList(run.nodes, true);
+        if (subRuns.length >= 2) {
+          for (var sri = 0; sri < subRuns.length; sri++) refined.push(subRuns[sri]);
+          continue;
+        }
+      }
+      refined.push(run);
+    }
+    chosen = refined;
+
     var nonDivCount = chosen.filter(function (r) { return r.kind !== 'DIVIDER'; }).length;
     if (nonDivCount < 2) {
-      chosen = buildRuns(true);
+      chosen = buildRunsFromList(children, true);
       nonDivCount = chosen.filter(function (r) { return r.kind !== 'DIVIDER'; }).length;
     }
-    if (nonDivCount < 2) return null;
+    if (nonDivCount < 2) {
+      if (didSplitLiveText && typeof container.normalize === 'function') {
+        try { container.normalize(); } catch (e) {}
+      }
+      return null;
+    }
 
     return chosen.map(function (r) {
       return {
         block: { type: 'TEXT', text: r.text, kind: r.kind, mountable: !!(r.nodes && r.kind !== 'DIVIDER') },
         hostEl: null,
-        wrapNodes: (r.nodes && r.kind !== 'DIVIDER') ? r.nodes : null
+        wrapNodes: (attachInlineIds && r.nodes && r.kind !== 'DIVIDER') ? r.nodes : null
       };
     });
   }
@@ -980,6 +1108,65 @@
     var strict = !!(rule && rule.strictVisibility);
     var entries = [];
     var usedLeafDivs = false;
+
+    var pushElementEntries = function (el, tag, allowHeading) {
+      var text = cleanTextWithoutRuby(el);
+      if (!text) return 0;
+      var parts = splitGluedParagraphs(text);
+      if (!parts.length) return 0;
+
+      if (parts.length >= 2) {
+        var segs = extractBrSegments(el, attachInlineIds);
+        if (!segs) {
+          var sigChildren = [];
+          for (var sc = 0; sc < el.childNodes.length; sc++) {
+            var cn = el.childNodes[sc];
+            if (cn.nodeType === 8) continue;
+            if (cn.nodeType === 3 && !String(cn.nodeValue || '').trim()) continue;
+            sigChildren.push(cn);
+          }
+          if (sigChildren.length === 1 && sigChildren[0].nodeType === 1) {
+            var onlyTag = sigChildren[0].tagName.toUpperCase();
+            if (PHRASING_TAGS[onlyTag] && onlyTag !== 'RUBY' && onlyTag !== 'A') {
+              segs = extractBrSegments(sigChildren[0], attachInlineIds);
+            }
+          }
+        }
+        if (segs && segs.length >= 2) {
+          for (var si = 0; si < segs.length; si++) {
+            entries.push(segs[si]);
+          }
+          return segs.length;
+        }
+        if (!attachInlineIds) {
+          for (var pi = 0; pi < parts.length; pi++) {
+            var pt = parts[pi];
+            var pk = SCENE_BREAK_RE.test(pt) ? 'DIVIDER' : 'BODY';
+            entries.push({
+              block: { type: 'TEXT', text: pt, kind: pk, mountable: false },
+              hostEl: null
+            });
+          }
+          return parts.length;
+        }
+        var fbKind = SCENE_BREAK_RE.test(text) ? 'DIVIDER' : 'BODY';
+        entries.push({
+          block: { type: 'TEXT', text: text, kind: fbKind, mountable: fbKind !== 'DIVIDER' },
+          hostEl: fbKind !== 'DIVIDER' ? el : null
+        });
+        return 1;
+      }
+
+      var singleText = parts[0];
+      var kind = SCENE_BREAK_RE.test(singleText)
+        ? 'DIVIDER'
+        : (allowHeading && /^H[1-6]|CENTER$/.test(tag) ? 'HEADING' : 'BODY');
+      entries.push({
+        block: { type: 'TEXT', text: singleText, kind: kind, mountable: kind !== 'DIVIDER' },
+        hostEl: kind !== 'DIVIDER' ? el : null
+      });
+      return 1;
+    };
 
     var nodeSel = 'p, center, blockquote, pre, li, hr, img, h1, h2, h3, h4, h5, h6';
     var els = Array.prototype.slice.call(container.querySelectorAll(nodeSel));
@@ -1033,16 +1220,10 @@
         if (el.querySelector('p, blockquote, pre, h1, h2, h3, h4, h5, h6')) continue;
       } catch (e) {}
 
-      var text = cleanTextWithoutRuby(el);
-      if (!text) continue;
-      var kind = SCENE_BREAK_RE.test(text) ? 'DIVIDER' : (/^H[1-6]|CENTER$/.test(tag) ? 'HEADING' : 'BODY');
-      entries.push({
-        block: { type: 'TEXT', text: text, kind: kind, mountable: kind !== 'DIVIDER' },
-        hostEl: kind !== 'DIVIDER' ? el : null
-      });
+      pushElementEntries(el, tag, true);
     }
 
-    // 兼容用叶子 <div> 作为段落的网站（同时支持原地直译挂载）
+    // 兼容用叶子 <div> 作为段落的网站（同时支持原地直译挂载与单 div 多段拆解）
     if (entries.filter(function (e) { return e.block.type === 'TEXT'; }).length < 2) {
       var divs = Array.prototype.slice.call(container.querySelectorAll('div'));
       var divAdded = 0;
@@ -1051,14 +1232,7 @@
         if (divEl === container || divEl.closest('.yiyue-inline-trans')) continue;
         if (isSiteChrome(divEl, container) || !isVisible(divEl, strict)) continue;
         if (divEl.querySelector('div, p, section, article, blockquote, pre, ul, ol, table')) continue;
-        var dt = cleanTextWithoutRuby(divEl);
-        if (!dt) continue;
-        var dk = SCENE_BREAK_RE.test(dt) ? 'DIVIDER' : 'BODY';
-        entries.push({
-          block: { type: 'TEXT', text: dt, kind: dk, mountable: dk !== 'DIVIDER' },
-          hostEl: dk !== 'DIVIDER' ? divEl : null
-        });
-        divAdded++;
+        divAdded += pushElementEntries(divEl, 'DIV', false);
       }
       if (divAdded >= 2) usedLeafDivs = true;
     }
@@ -1114,7 +1288,7 @@
           var firstNode = ent.wrapNodes[0];
           if (firstNode && firstNode.parentNode) {
             var wrapSpan = doc.createElement('span');
-            wrapSpan.className = 'yiyue-br-wrap';
+            wrapSpan.className = 'yiyue-br-wrap yiyue-br-seg';
             firstNode.parentNode.insertBefore(wrapSpan, firstNode);
             for (var wn = 0; wn < ent.wrapNodes.length; wn++) {
               if (ent.wrapNodes[wn].parentNode === wrapSpan.parentNode) {
@@ -1252,12 +1426,21 @@
     try {
       root.querySelectorAll('.yiyue-inline-trans').forEach(function (el) { el.remove(); });
       root.querySelectorAll('[data-yiyue-idx]').forEach(function (el) { el.removeAttribute('data-yiyue-idx'); });
-      root.querySelectorAll('.yiyue-br-wrap').forEach(function (wrap) {
+      var parentsToNormalize = [];
+      root.querySelectorAll('.yiyue-br-wrap, .yiyue-br-seg').forEach(function (wrap) {
         var p = wrap.parentNode;
         if (!p) return;
         while (wrap.firstChild) p.insertBefore(wrap.firstChild, wrap);
         p.removeChild(wrap);
+        if (parentsToNormalize.indexOf(p) === -1) parentsToNormalize.push(p);
       });
+      for (var i = 0; i < parentsToNormalize.length; i++) {
+        try {
+          if (typeof parentsToNormalize[i].normalize === 'function') {
+            parentsToNormalize[i].normalize();
+          }
+        } catch (e) {}
+      }
     } catch (e) {}
   }
 
@@ -1531,7 +1714,7 @@
           if (el.hasAttribute('data-yiyue-idx')) continue;
           if (el.classList && el.classList.contains('yiyue-inline-trans')) continue;
           if (el.closest('.yiyue-inline-trans')) continue;
-          if (el.querySelector('.yiyue-inline-trans')) continue;
+          if (el.querySelector('.yiyue-inline-trans, [data-yiyue-idx], .yiyue-br-wrap, .yiyue-br-seg')) continue;
           if (isSiteChrome(el, _inlineContainer) || !isVisible(el, strict)) continue;
           try {
             if (isLeafDivMode) {
