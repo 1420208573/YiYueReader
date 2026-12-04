@@ -15,9 +15,20 @@ android {
         applicationId = "com.yiyue.reader"
         minSdk = 26
         targetSdk = 35 // Android 15
-        versionCode = 12
-        versionName = "1.6.1"
+        versionCode = 13
+        versionName = "1.6.2"
         vectorDrawables { useSupportLibrary = true }
+    }
+
+    androidResources {
+        // 仅保留中文与英文界面资源，裁剪 AndroidX / Material 自带的 70+ 无用多语言包
+        localeFilters += listOf("zh", "en")
+    }
+
+    bundle {
+        language { enableSplit = true }
+        density { enableSplit = true }
+        abi { enableSplit = true }
     }
 
     signingConfigs {
@@ -69,7 +80,19 @@ android {
         unitTests.isReturnDefaultValues = true
     }
     packaging {
-        resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.version",
+                "/META-INF/proguard/*",
+                "/META-INF/com.android.tools/**",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+            )
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# 《译阅》R8 精准混淆与保留规则
+# 《译阅》R8 Full Mode 精准混淆与保留规则
 
 # 保留源文件名与行号属性，便于结合 mapping.txt 还原线上崩溃栈
 -keepattributes SourceFile,LineNumberTable
@@ -12,8 +12,12 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
-# 领域模型数据类与枚举（枚举 name / valueOf() 被 SQLite 与 JSON 持久化读写）
--keep class com.yiyue.reader.domain.model.** { *; }
+# ViewModel 构造器在 R8 Full Mode 下显式保留，防止 viewModel() 反射创建失败
+-keep class * extends androidx.lifecycle.ViewModel {
+    public <init>(...);
+}
+
+# 领域模型仅保留枚举（枚举 name / valueOf() 被 SQLite 与 JSON 持久化读写），普通数据类全面放开给 R8 Full Mode 优化合并
 -keep enum com.yiyue.reader.domain.model.** { *; }
 -keepclassmembers enum com.yiyue.reader.domain.model.** {
     public static **[] values();
@@ -24,7 +28,7 @@
 -keep class androidx.biometric.** { *; }
 -dontwarn androidx.biometric.**
 
-# OkHttp / Okio / Jsoup 精准告警屏蔽（不再粗暴全保留，充分释放 R8 瘦身空间）
+# OkHttp / Okio / Jsoup 精准告警屏蔽（充分释放 R8 Full Mode 瘦身空间）
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn org.jsoup.**

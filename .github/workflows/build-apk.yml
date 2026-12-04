@@ -106,17 +106,21 @@ jobs:
       - name: Run Unit Tests
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build Release APK
-        run: gradle assembleRelease --no-daemon --stacktrace
+      - name: Build Signed Release APK & AAB (R8 Full Mode + Joint Resource Shrinking)
+        run: gradle assembleRelease bundleRelease --no-daemon --stacktrace
 
-      - name: Prepare Output APK
+      - name: Prepare Output APK & AAB
         run: |
           APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          AAB_PATH=$(find app/build/outputs/bundle/release -name "*.aab" | head -n 1)
           echo "Built APK: $APK_PATH"
+          echo "Built AAB: $AAB_PATH"
           cp "$APK_PATH" YiYue-Android15.apk
+          cp "$AAB_PATH" YiYue-Android15.aab
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
             cp "$APK_PATH" "YiYue-Android15-${TAG_NAME}.apk"
+            cp "$AAB_PATH" "YiYue-Android15-${TAG_NAME}.aab"
           fi
 
       - name: Upload APK Artifact
@@ -124,6 +128,13 @@ jobs:
         with:
           name: YiYue-Android15-APK
           path: YiYue-Android15.apk
+          retention-days: 30
+
+      - name: Upload AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YiYue-Android15-AAB
+          path: YiYue-Android15.aab
           retention-days: 30
 
       - name: Upload R8 Mapping Artifact
@@ -138,5 +149,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: YiYue-Android15-*.apk
+          files: |
+            YiYue-Android15-*.apk
+            YiYue-Android15-*.aab
           generate_release_notes: true
