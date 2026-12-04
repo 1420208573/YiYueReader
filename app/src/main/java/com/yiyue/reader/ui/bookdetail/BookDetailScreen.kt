@@ -24,15 +24,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Book
-import androidx.compose.material.icons.rounded.Checklist
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,7 +51,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.ChapterInfo
@@ -82,6 +76,7 @@ import com.yiyue.reader.domain.model.ExportFormat
 import com.yiyue.reader.domain.model.ExportOptions
 import com.yiyue.reader.ui.bookshelf.BookTitleEditorDialog
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import kotlinx.coroutines.launch
 
 private enum class DetailHeaderSection {
@@ -98,7 +93,7 @@ fun BookDetailScreen(
     onOpenGlossary: (bookId: String) -> Unit,
 ) {
     val vm: BookDetailViewModel = viewModel(key = "detail_$bookId")
-    val uiState by vm.uiState.collectAsState()
+    val uiState by vm.uiState.collectAsStateWithLifecycle()
 
     val palette = LocalYiYuePalette.current
     val context = LocalContext.current
@@ -106,8 +101,8 @@ fun BookDetailScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val chapterListState = rememberLazyListState()
 
-    val book by AppContainer.bookshelf.observeBook(bookId).collectAsState(initial = null)
-    val chapters by AppContainer.bookshelf.observeChapters(bookId).collectAsState(initial = emptyList())
+    val book by AppContainer.bookshelf.observeBook(bookId).collectAsStateWithLifecycle(initialValue = null)
+    val chapters by AppContainer.bookshelf.observeChapters(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
 
     var showExportDialog by rememberSaveable(bookId) { mutableStateOf(false) }
     var showRenameDialog by rememberSaveable(bookId) { mutableStateOf(false) }
@@ -322,7 +317,7 @@ fun BookDetailScreen(
                                             onClick = { onOpenGlossary(currentBook.id) },
                                             modifier = Modifier.weight(1f),
                                         ) {
-                                            Icon(Icons.Rounded.Book, null, modifier = Modifier.size(16.dp))
+                                            Icon(YiYueIcons.Book, null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
                                             Text("词典")
                                         }
@@ -336,7 +331,7 @@ fun BookDetailScreen(
                                         onClick = { vm.toggleBatchMode(chapters) },
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        Icon(Icons.Rounded.Checklist, null, modifier = Modifier.size(16.dp))
+                                        Icon(YiYueIcons.Checklist, null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text("批量翻译")
                                     }
@@ -350,7 +345,7 @@ fun BookDetailScreen(
                                             Spacer(Modifier.width(5.dp))
                                             Text("打包中…")
                                         } else {
-                                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                                            Icon(YiYueIcons.Download, null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
                                             Text("导出电子书")
                                         }
@@ -390,7 +385,7 @@ fun BookDetailScreen(
                                     },
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                 ) {
-                                    Icon(Icons.Rounded.MyLocation, null, modifier = Modifier.size(15.dp))
+                                    Icon(YiYueIcons.MyLocation, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(3.dp))
                                     Text("定位当前", fontSize = 12.sp)
                                 }
@@ -398,7 +393,7 @@ fun BookDetailScreen(
                                     onClick = { vm.toggleReverseOrder() },
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                 ) {
-                                    Icon(Icons.Rounded.SwapVert, null, modifier = Modifier.size(15.dp))
+                                    Icon(YiYueIcons.SwapVert, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(2.dp))
                                     Text(if (uiState.reverseOrder) "倒序" else "正序", fontSize = 12.sp)
                                 }
@@ -483,7 +478,7 @@ private fun ChapterRowCard(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (isCurrentReading) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                            imageVector = YiYueIcons.MenuBook,
                             contentDescription = "正在读",
                             tint = palette.accent,
                             modifier = Modifier.size(15.dp),

@@ -1,5 +1,8 @@
 package com.yiyue.reader.ui.glossary
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,10 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,7 +53,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,12 +61,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yiyue.reader.backend.glossary.RealGlossaryRepository
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.Gender
@@ -77,6 +75,7 @@ import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import java.util.UUID
 import kotlinx.coroutines.launch
 
@@ -87,12 +86,15 @@ fun GlossaryScreen(
     onBack: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
+    val clipboard = remember(context) {
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val book by AppContainer.bookshelf.observeBook(bookId).collectAsState(initial = null)
-    val entries by AppContainer.glossary.observeEntries(bookId).collectAsState(initial = emptyList())
+    val book by AppContainer.bookshelf.observeBook(bookId).collectAsStateWithLifecycle(initialValue = null)
+    val entries by AppContainer.glossary.observeEntries(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
 
     var selectedCategory by remember { mutableStateOf<GlossaryCategory?>(null) }
     var isScanning by remember { mutableStateOf(false) }
@@ -206,7 +208,7 @@ fun GlossaryScreen(
                         Spacer(Modifier.width(8.dp))
                         Text(if (hasInitialSetup) "AI 正在补充扫描新角色与黑话…" else "AI 正在扫描前几章角色与世界观…")
                     } else {
-                        Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(18.dp))
+                        Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(if (hasInitialSetup) "AI 补充扫描新角色与黑话" else "AI 一键扫描前几章角色与世界观")
                     }
@@ -220,7 +222,7 @@ fun GlossaryScreen(
                         onClick = { showImportDialog = true },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(16.dp))
+                        Icon(YiYueIcons.ContentPaste, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("粘贴导入")
                     }
@@ -231,14 +233,14 @@ fun GlossaryScreen(
                                 if (text.isBlank()) {
                                     snackbarHostState.showSnackbar("当前设定与词典为空")
                                 } else {
-                                    clipboard.setText(AnnotatedString(text))
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("yiyue_glossary", text))
                                     snackbarHostState.showSnackbar("已复制本书世界观与词典（共 ${entries.size} 条词条）")
                                 }
                             }
                         },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp))
+                        Icon(YiYueIcons.ContentCopy, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("复制全表")
                     }
@@ -373,7 +375,7 @@ fun GlossaryScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text("提炼中…", fontSize = 12.5.sp)
                                     } else {
-                                        Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
+                                        Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
                                         Spacer(Modifier.width(4.dp))
                                         Text(if (wvText.isEmpty()) "AI 自动提取设定" else "AI 刷新设定", fontSize = 12.5.sp)
                                     }
@@ -470,7 +472,7 @@ fun GlossaryScreen(
                                     scope.launch { AppContainer.glossary.delete(entry.id) }
                                 }) {
                                     Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        imageVector = YiYueIcons.DeleteOutline,
                                         contentDescription = "删除词条",
                                         tint = palette.textSecondary,
                                     )

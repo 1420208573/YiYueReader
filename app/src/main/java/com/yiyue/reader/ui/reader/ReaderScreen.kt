@@ -1,8 +1,9 @@
 package com.yiyue.reader.ui.reader
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Typeface as AndroidTypeface
 import android.net.Uri
 import android.os.BatteryManager
@@ -22,8 +23,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,7 +33,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,7 +42,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -57,47 +54,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.List
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Book
-import androidx.compose.material.icons.rounded.BookmarkAdd
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FontDownload
-import androidx.compose.material.icons.rounded.MenuBook
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Translate
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -112,54 +86,40 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextMeasurer
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.ChapterContent
-import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.DisplayMode
-import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PageMode
-import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.ReaderFont
-import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
-import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.ui.theme.ChineseTypesetter
 import com.yiyue.reader.ui.theme.LocalReaderFontFamily
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -177,7 +137,6 @@ class VolumeKeyDispatcher {
 
 val LocalVolumeKeyDispatcher = compositionLocalOf { VolumeKeyDispatcher() }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(
     bookId: String,
@@ -190,15 +149,14 @@ fun ReaderScreen(
         key = bookId,
         factory = ReaderViewModel.Factory(bookId, initialChapterIndex),
     )
-    val uiState by vm.uiState.collectAsState()
-    val settings by AppContainer.settings.settings.collectAsState(initial = AppSettings())
+    val uiState by vm.uiState.collectAsStateWithLifecycle()
+    val settings by AppContainer.settings.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
     val readingPrefs = settings.reading
 
     val palette = LocalYiYuePalette.current
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     val volumeDispatcher = LocalVolumeKeyDispatcher.current
 
@@ -816,18 +774,18 @@ fun ReaderScreen(
                     }
                     IconButton(onClick = { vm.toggleTranslate(currentProgress.first) }) {
                         Icon(
-                            imageVector = if (uiState.isTranslating) Icons.Rounded.Pause else Icons.Rounded.Translate,
+                            imageVector = if (uiState.isTranslating) YiYueIcons.Pause else YiYueIcons.Translate,
                             contentDescription = if (uiState.isTranslating) "暂停翻译" else "翻译本章",
                             tint = palette.accent,
                         )
                     }
                     if (uiState.book?.inShelf == false) {
                         IconButton(onClick = { vm.addBookToShelf() }) {
-                            Icon(Icons.Rounded.BookmarkAdd, "收入书架", tint = palette.accent)
+                            Icon(YiYueIcons.BookmarkAdd, "收入书架", tint = palette.accent)
                         }
                     }
                     IconButton(onClick = { showControls = false; onOpenGlossary(bookId) }) {
-                        Icon(Icons.Rounded.Book, "角色词典", tint = palette.textPrimary)
+                        Icon(YiYueIcons.Book, "角色词典", tint = palette.textPrimary)
                     }
                     IconButton(onClick = { showControls = false; onOpenDetail(bookId) }) {
                         Icon(Icons.AutoMirrored.Rounded.List, "章节目录", tint = palette.textPrimary)
@@ -920,459 +878,112 @@ fun ReaderScreen(
 
     // 长按段落底部操作表
     actionTargetBlock?.let { block ->
-        ModalBottomSheet(
-            onDismissRequest = { actionTargetBlock = null },
-            containerColor = palette.surface,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 24.dp),
-            ) {
-                Text(
-                    text = "段落操作",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-                )
-                if (!block.translatedBy.isNullOrBlank()) {
-                    Text(
-                        text = buildString {
-                            append("当前模型：${block.translatedBy}")
-                            if (block.viaBackup) append("（由备用兜底接口补译）")
-                            if (block.manuallyEdited) append(" · 已手动微调")
-                        },
-                        fontSize = 12.sp,
-                        color = palette.textSecondary,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                    )
+        ParagraphActionSheet(
+            block = block,
+            onDismiss = { actionTargetBlock = null },
+            onRetranslate = {
+                actionTargetBlock = null
+                vm.retranslateSingle(block.index, forceBackup = false)
+            },
+            onRetranslateBackup = {
+                actionTargetBlock = null
+                vm.retranslateSingle(block.index, forceBackup = true)
+            },
+            onEdit = {
+                editingBlock = block
+                actionTargetBlock = null
+            },
+            onRename = {
+                renamingBlock = block
+                actionTargetBlock = null
+            },
+            onCopy = {
+                val txt = buildString {
+                    if (!block.translation.isNullOrBlank()) appendLine(block.translation)
+                    append(block.original)
                 }
-                Spacer(Modifier.height(6.dp))
-                ListItem(
-                    leadingContent = { Icon(Icons.Rounded.Refresh, null, tint = palette.accent) },
-                    headlineContent = { Text("单独重翻这一段") },
-                    supportingContent = { Text("不重新翻整章，仅刷新本段") },
-                    modifier = Modifier.clickable {
-                        actionTargetBlock = null
-                        vm.retranslateSingle(block.index, forceBackup = false)
-                    },
-                )
-                ListItem(
-                    leadingContent = { Icon(Icons.Rounded.AutoAwesome, null, tint = palette.quoteBar) },
-                    headlineContent = { Text("强制使用备用接口补翻此段") },
-                    supportingContent = { Text("适合主力接口拒翻、漏细节或语句僵硬时") },
-                    modifier = Modifier.clickable {
-                        actionTargetBlock = null
-                        vm.retranslateSingle(block.index, forceBackup = true)
-                    },
-                )
-                ListItem(
-                    leadingContent = { Icon(Icons.Rounded.Edit, null, tint = palette.textPrimary) },
-                    headlineContent = { Text("手动微调这句译文") },
-                    modifier = Modifier.clickable {
-                        editingBlock = block
-                        actionTargetBlock = null
-                    },
-                )
-                ListItem(
-                    leadingContent = { Icon(Icons.Rounded.MenuBook, null, tint = palette.textPrimary) },
-                    headlineContent = { Text("修改角色/名词译名并全书统一") },
-                    supportingContent = { Text("改完后自动记入本书词典并同步更新已译章节") },
-                    modifier = Modifier.clickable {
-                        renamingBlock = block
-                        actionTargetBlock = null
-                    },
-                )
-                ListItem(
-                    leadingContent = { Icon(Icons.Rounded.ContentCopy, null, tint = palette.textSecondary) },
-                    headlineContent = { Text("复制译文与原文") },
-                    modifier = Modifier.clickable {
-                        val txt = buildString {
-                            if (!block.translation.isNullOrBlank()) appendLine(block.translation)
-                            append(block.original)
-                        }
-                        clipboard.setText(AnnotatedString(txt))
-                        actionTargetBlock = null
-                        scope.launch { snackbarHostState.showSnackbar("已复制到剪贴板") }
-                    },
-                )
-            }
-        }
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("yiyue", txt))
+                actionTargetBlock = null
+                scope.launch { snackbarHostState.showSnackbar("已复制到剪贴板") }
+            },
+        )
     }
 
     // 手动微调译文弹窗
     editingBlock?.let { block ->
-        var text by remember(block) { mutableStateOf(block.translation ?: block.original) }
-        AlertDialog(
-            onDismissRequest = { editingBlock = null },
-            title = { Text("微调本段译文") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = block.original,
-                        fontSize = 12.5.sp,
-                        color = palette.textSecondary,
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        minLines = 3,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+        EditTranslationDialog(
+            block = block,
+            onSave = { editedText ->
+                vm.saveManualEdit(block.index, editedText)
+                editingBlock = null
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.saveManualEdit(block.index, text.trim())
-                    editingBlock = null
-                }) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingBlock = null }) { Text("取消") }
-            },
+            onDismiss = { editingBlock = null },
         )
     }
 
     // 全书统一修改角色译名弹窗（支持安全预览、旧译名自动带出/手填、例句核对与一键撤销）
     renamingBlock?.let { block ->
-        val candidates = remember(block.original, uiState.glossaryEntries) {
-            extractTermCandidatesFromParagraph(block.original, uiState.glossaryEntries)
-        }
-        var originalTerm by remember(block) { mutableStateOf(candidates.firstOrNull()?.first ?: "") }
-        var oldTranslation by remember(block) { mutableStateOf(candidates.firstOrNull()?.second ?: "") }
-        var newTranslation by remember(block) { mutableStateOf("") }
-        var isPreviewLoading by remember(block) { mutableStateOf(false) }
-        var previewResult by remember(block) { mutableStateOf<RenamePreview?>(null) }
-        var previewError by remember(block) { mutableStateOf<String?>(null) }
-
-        val matchedGlossary = remember(originalTerm, uiState.glossaryEntries) {
-            val clean = originalTerm.trim()
-            if (clean.isEmpty()) null else uiState.glossaryEntries.firstOrNull { it.original.equals(clean, ignoreCase = true) }
-        }
-
-        AlertDialog(
-            onDismissRequest = { renamingBlock = null },
-            title = { Text("全书统一角色 / 名词译名") },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "原文参考：${block.original.take(110)}",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary,
-                    )
-                    if (!block.translation.isNullOrBlank()) {
-                        Text(
-                            text = "当前译文：${block.translation.take(110)}",
-                            fontSize = 12.sp,
-                            color = palette.textSecondary,
-                        )
-                    }
-                    if (candidates.isNotEmpty()) {
-                        Text(
-                            text = "点选句中人名/名词快速填入：",
-                            fontSize = 11.5.sp,
-                            color = palette.accent,
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(candidates) { (orig, existingZh) ->
-                                FilterChip(
-                                    selected = originalTerm.equals(orig, ignoreCase = true),
-                                    onClick = {
-                                        originalTerm = orig
-                                        oldTranslation = existingZh
-                                        previewResult = null
-                                        previewError = null
-                                    },
-                                    label = {
-                                        Text(
-                                            text = if (existingZh.isNotBlank()) "$orig → $existingZh" else orig,
-                                            fontSize = 12.sp,
-                                        )
-                                    },
-                                )
+        SafeRenameAcrossBookDialog(
+            block = block,
+            glossaryEntries = uiState.glossaryEntries,
+            onPreviewRename = { orig, oldZh, newZh ->
+                vm.previewRename(
+                    original = orig,
+                    oldTranslation = oldZh,
+                    newTranslation = newZh,
+                )
+            },
+            onConfirmRename = { orig, oldZh, newZh ->
+                renamingBlock = null
+                vm.applySafeRename(
+                    original = orig,
+                    oldTranslation = oldZh,
+                    newTranslation = newZh,
+                ) { result ->
+                    scope.launch {
+                        val summary = buildString {
+                            append("已将「$orig」统一为「$newZh」")
+                            if (result.totalReplaced > 0) {
+                                append("（同步 ${result.totalReplaced} 处")
+                                if (result.skippedNonOriginalCount > 0) {
+                                    append("，跳过 ${result.skippedNonOriginalCount} 处无关段")
+                                }
+                                append("）")
+                            } else {
+                                append("（已记入本书词典）")
                             }
                         }
-                    }
-                    OutlinedTextField(
-                        value = originalTerm,
-                        onValueChange = {
-                            originalTerm = it
-                            val hit = uiState.glossaryEntries.firstOrNull { g -> g.original.equals(it.trim(), ignoreCase = true) }
-                            if (hit != null) {
-                                oldTranslation = hit.translation
-                            }
-                            previewResult = null
-                            previewError = null
-                        },
-                        label = { Text("外文原名（例如 Kael）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = oldTranslation,
-                        onValueChange = {
-                            oldTranslation = it
-                            previewResult = null
-                            previewError = null
-                        },
-                        label = { Text("旧译名（当前译文中要替换的写法）") },
-                        supportingText = {
-                            Text(
-                                text = if (matchedGlossary != null) {
-                                    "已自动带出词典原译名「${matchedGlossary.translation}」，也可按需修改"
-                                } else {
-                                    "新候选词请填入本段当前译文里的旧称呼，以安全替换已译章节"
-                                },
-                                fontSize = 11.sp,
+                        val undoId = result.undoId
+                        if (!undoId.isNullOrBlank() && result.totalReplaced > 0) {
+                            val action = snackbarHostState.showSnackbar(
+                                message = summary,
+                                actionLabel = "撤销",
+                                duration = SnackbarDuration.Long,
                             )
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = newTranslation,
-                        onValueChange = {
-                            newTranslation = it
-                            previewResult = null
-                            previewError = null
-                        },
-                        label = { Text("统一改成的中文译名") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (isPreviewLoading) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = palette.accent,
-                            )
-                            Text("正在扫描全书已译章节与安全匹配…", fontSize = 12.sp, color = palette.textSecondary)
-                        }
-                    }
-
-                    previewError?.let { err ->
-                        Text(text = err, fontSize = 12.sp, color = palette.quoteBar)
-                    }
-
-                    previewResult?.let { preview ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.surfaceVariant.copy(alpha = 0.72f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = buildString {
-                                        append("预览结果：命中 ${preview.matchedBlockCount} 处正文段落")
-                                        if (preview.matchedChapterTitleCount > 0) {
-                                            append(" · ${preview.matchedChapterTitleCount} 个章节标题")
-                                        }
-                                        if (preview.worldviewMatched) {
-                                            append(" · 世界观设定集")
-                                        }
-                                    },
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary,
-                                )
-                                if (preview.skippedNonOriginalCount > 0) {
-                                    Text(
-                                        text = "已安全跳过 ${preview.skippedNonOriginalCount} 处原文不含「${preview.original}」的无关段落，防止误替",
-                                        fontSize = 11.5.sp,
-                                        color = palette.accent,
-                                    )
-                                }
-                                if (preview.totalHits == 0) {
-                                    Text(
-                                        text = if (oldTranslation.isBlank() && preview.oldTranslation.isBlank()) {
-                                            "未填写旧译名，确认后仅会存入本书词典；如需替换已译章节请先填写上方「旧译名」。"
-                                        } else {
-                                            "未在已译章节中命中需替换的段落（确认后仍会更新本书词典，后续新译自动生效）。"
-                                        },
-                                        fontSize = 11.5.sp,
-                                        color = palette.textSecondary,
-                                    )
-                                }
-                                if (preview.sampleSnippets.isNotEmpty()) {
-                                    HorizontalDivider(color = palette.divider)
-                                    Text(
-                                        text = "替换前后例句预览：",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = palette.textSecondary,
-                                    )
-                                    preview.sampleSnippets.take(3).forEach { snippet ->
-                                        Text(
-                                            text = "• $snippet",
-                                            fontSize = 11.5.sp,
-                                            lineHeight = 16.sp,
-                                            color = palette.textPrimary,
-                                        )
+                            if (action == SnackbarResult.ActionPerformed) {
+                                vm.undoRename(undoId) { restored ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("已撤销本次统一改名（恢复 $restored 处）")
                                     }
                                 }
                             }
+                        } else {
+                            snackbarHostState.showSnackbar(summary)
                         }
                     }
                 }
             },
-            confirmButton = {
-                val preview = previewResult
-                if (preview == null) {
-                    TextButton(
-                        onClick = {
-                            isPreviewLoading = true
-                            previewError = null
-                            scope.launch {
-                                runCatching {
-                                    vm.previewRename(
-                                        original = originalTerm.trim(),
-                                        oldTranslation = oldTranslation.trim().ifBlank { null },
-                                        newTranslation = newTranslation.trim(),
-                                    )
-                                }.onSuccess { res ->
-                                    previewResult = res
-                                    if (oldTranslation.isBlank() && res.oldTranslation.isNotBlank()) {
-                                        oldTranslation = res.oldTranslation
-                                    }
-                                }.onFailure { err ->
-                                    previewError = "预览失败：${err.message ?: "未知错误"}"
-                                }
-                                isPreviewLoading = false
-                            }
-                        },
-                        enabled = originalTerm.isNotBlank() && newTranslation.isNotBlank() && !isPreviewLoading,
-                    ) { Text("预览并统一") }
-                } else {
-                    Button(
-                        onClick = {
-                            val orig = originalTerm.trim()
-                            val oldZh = oldTranslation.trim().ifBlank { null }
-                            val newZh = newTranslation.trim()
-                            renamingBlock = null
-                            vm.applySafeRename(
-                                original = orig,
-                                oldTranslation = oldZh,
-                                newTranslation = newZh,
-                            ) { result ->
-                                scope.launch {
-                                    val summary = buildString {
-                                        append("已将「$orig」统一为「$newZh」")
-                                        if (result.totalReplaced > 0) {
-                                            append("（同步 ${result.totalReplaced} 处")
-                                            if (result.skippedNonOriginalCount > 0) {
-                                                append("，跳过 ${result.skippedNonOriginalCount} 处无关段")
-                                            }
-                                            append("）")
-                                        } else {
-                                            append("（已记入本书词典）")
-                                        }
-                                    }
-                                    val undoId = result.undoId
-                                    if (!undoId.isNullOrBlank() && result.totalReplaced > 0) {
-                                        val action = snackbarHostState.showSnackbar(
-                                            message = summary,
-                                            actionLabel = "撤销",
-                                            duration = SnackbarDuration.Long,
-                                        )
-                                        if (action == SnackbarResult.ActionPerformed) {
-                                            vm.undoRename(undoId) { restored ->
-                                                scope.launch {
-                                                    snackbarHostState.showSnackbar("已撤销本次统一改名（恢复 $restored 处）")
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        snackbarHostState.showSnackbar(summary)
-                                    }
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accent,
-                            contentColor = palette.onAccent,
-                        ),
-                    ) {
-                        Text(if (preview.totalHits > 0) "确认统一 (${preview.totalHits}处)" else "确认存入词典")
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingBlock = null }) { Text("取消") }
-            },
+            onDismiss = { renamingBlock = null },
         )
     }
 
     // 插画点击全屏缩放查看
     zoomedImage?.let { img ->
-        var scale by remember { mutableFloatStateOf(1f) }
-        var offset by remember { mutableStateOf(Offset.Zero) }
-        val transformState = rememberTransformableState { zoomChange, offsetChange, _ ->
-            scale = (scale * zoomChange).coerceIn(1f, 4f)
-            offset = if (scale > 1f) offset + offsetChange else Offset.Zero
-        }
-        Dialog(
-            onDismissRequest = { zoomedImage = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.94f))
-                    .clickable { zoomedImage = null },
-                contentAlignment = Alignment.Center,
-            ) {
-                AsyncImage(
-                    model = img.url,
-                    contentDescription = img.caption,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .transformable(transformState)
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = offset.x,
-                            translationY = offset.y,
-                        ),
-                )
-                IconButton(
-                    onClick = { zoomedImage = null },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(16.dp)
-                        .background(Color.Black.copy(alpha = 0.5f), CircleShape),
-                ) {
-                    Icon(Icons.Rounded.Close, "关闭图片", tint = Color.White)
-                }
-                img.caption?.let { cap ->
-                    Text(
-                        text = cap,
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(20.dp),
-                    )
-                }
-            }
-        }
+        ZoomedImageDialog(
+            image = img,
+            onDismiss = { zoomedImage = null },
+        )
     }
 
     // 新章开翻前「第一步：黑话/俚语/双关语与世界观生长增量」审校确认弹窗
@@ -1744,533 +1355,6 @@ private fun ChapterFooterSection(
     }
 }
 
-@Composable
-private fun ReaderControlSheet(
-    chapter: ChapterContent,
-    readingPrefs: ReadingPrefs,
-    progressFraction: Float,
-    isTranslating: Boolean,
-    isPreReading: Boolean,
-    preReadEnabled: Boolean,
-    isRepairingSite: Boolean,
-    doneCount: Int,
-    totalCount: Int,
-    onSeekProgress: (Float) -> Unit,
-    onUpdateReading: ((ReadingPrefs) -> ReadingPrefs) -> Unit,
-    onPickCustomFont: () -> Unit,
-    onPrevChapter: () -> Unit,
-    onNextChapter: () -> Unit,
-    onToggleTranslate: () -> Unit,
-    onTriggerPreRead: () -> Unit,
-    onTogglePreReadPref: (Boolean) -> Unit,
-    onAiRepair: () -> Unit,
-    onRefetchChapter: () -> Unit,
-    onResetSiteRule: () -> Unit,
-) {
-    val palette = LocalYiYuePalette.current
-    val navPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-
-    Surface(
-        color = palette.surface.copy(alpha = 0.98f),
-        shadowElevation = 12.dp,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 14.dp)
-                .padding(bottom = navPad),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // 本章阅读进度快速拖动滑杆
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "进度 ${(progressFraction * 100).toInt()}%",
-                    fontSize = 12.sp,
-                    color = palette.textSecondary,
-                    modifier = Modifier.width(64.dp),
-                )
-                Slider(
-                    value = progressFraction.coerceIn(0f, 1f),
-                    onValueChange = onSeekProgress,
-                    valueRange = 0f..1f,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            // 章节切换与翻译动作
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onPrevChapter,
-                    enabled = chapter.hasPrev,
-                    modifier = Modifier.weight(1f),
-                ) { Text("上一章") }
-                Button(
-                    onClick = onToggleTranslate,
-                    modifier = Modifier.weight(1.3f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accent,
-                        contentColor = palette.onAccent,
-                    ),
-                ) {
-                    Text(if (isTranslating) "暂停 $doneCount/$totalCount" else "译/补译本章")
-                }
-                OutlinedButton(
-                    onClick = onNextChapter,
-                    enabled = chapter.hasNext,
-                    modifier = Modifier.weight(1f),
-                ) { Text("下一章") }
-            }
-
-            // 第一步语境预读快捷栏：手动预读本章黑话俚语/世界观增量 + 新章自动预读开关
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onTriggerPreRead,
-                    enabled = !isPreReading,
-                    modifier = Modifier.weight(1.35f),
-                ) {
-                    Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (isPreReading) "预读提取中…" else "预读本章黑话与设定",
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                    )
-                }
-                FilterChip(
-                    selected = preReadEnabled,
-                    onClick = { onTogglePreReadPref(!preReadEnabled) },
-                    label = { Text("新章自动预读", fontSize = 12.sp, maxLines = 1) },
-                    modifier = Modifier.weight(1f),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.accent,
-                        selectedLabelColor = palette.onAccent,
-                    ),
-                )
-            }
-
-            // 显示模式：纯净中文 / 上下双语 / 仅原文
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DisplayMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = readingPrefs.displayMode == mode,
-                        onClick = { onUpdateReading { it.copy(displayMode = mode) } },
-                        label = { Text(mode.label, fontSize = 12.5.sp) },
-                        modifier = Modifier.weight(1f),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = palette.accent,
-                            selectedLabelColor = palette.onAccent,
-                        ),
-                    )
-                }
-            }
-
-            // 五套护眼主题
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ReaderThemeMode.entries.forEach { mode ->
-                    val shortName = when (mode) {
-                        ReaderThemeMode.AUTO -> "自动"
-                        ReaderThemeMode.LIGHT -> "浅色"
-                        ReaderThemeMode.SEPIA -> "羊皮纸"
-                        ReaderThemeMode.DARK -> "深灰"
-                        ReaderThemeMode.OLED -> "纯黑"
-                    }
-                    FilterChip(
-                        selected = readingPrefs.theme == mode,
-                        onClick = { onUpdateReading { it.copy(theme = mode) } },
-                        label = { Text(shortName, fontSize = 11.5.sp, maxLines = 1) },
-                        modifier = Modifier.weight(1f),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = palette.accent,
-                            selectedLabelColor = palette.onAccent,
-                        ),
-                    )
-                }
-            }
-
-            // 字体切换（黑体 / 宋体 / 导入手机字体）
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FilterChip(
-                    selected = readingPrefs.font == ReaderFont.SANS,
-                    onClick = { onUpdateReading { it.copy(font = ReaderFont.SANS) } },
-                    label = { Text("清晰黑体", fontSize = 12.sp) },
-                    modifier = Modifier.weight(1f),
-                )
-                FilterChip(
-                    selected = readingPrefs.font == ReaderFont.SERIF,
-                    onClick = { onUpdateReading { it.copy(font = ReaderFont.SERIF) } },
-                    label = { Text("书卷宋体", fontSize = 12.sp) },
-                    modifier = Modifier.weight(1f),
-                )
-                FilterChip(
-                    selected = readingPrefs.font == ReaderFont.CUSTOM,
-                    onClick = {
-                        if (readingPrefs.customFontPath != null) {
-                            onUpdateReading { it.copy(font = ReaderFont.CUSTOM) }
-                        } else {
-                            onPickCustomFont()
-                        }
-                    },
-                    label = {
-                        Text(
-                            text = readingPrefs.customFontName?.take(6) ?: "导入字体",
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                        )
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = onPickCustomFont, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.FontDownload, "从手机导入字体文件", tint = palette.accent, modifier = Modifier.size(18.dp))
-                }
-            }
-
-            // 字号与行距滑块（拖动仅本地预览标签，松手 onValueChangeFinished 才加密写盘防卡顿）
-            var localFontSize by remember(readingPrefs.fontSizeSp) { mutableFloatStateOf(readingPrefs.fontSizeSp) }
-            var localLineHeight by remember(readingPrefs.lineHeight) { mutableFloatStateOf(readingPrefs.lineHeight) }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("字号 ${localFontSize.toInt()}", fontSize = 12.5.sp, color = palette.textSecondary, modifier = Modifier.width(64.dp))
-                Slider(
-                    value = localFontSize,
-                    onValueChange = { localFontSize = it },
-                    onValueChangeFinished = {
-                        val committed = localFontSize
-                        onUpdateReading { it.copy(fontSizeSp = committed) }
-                    },
-                    valueRange = 14f..32f,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("行距 ${String.format(Locale.US, "%.1f", localLineHeight)}", fontSize = 12.5.sp, color = palette.textSecondary, modifier = Modifier.width(64.dp))
-                Slider(
-                    value = localLineHeight,
-                    onValueChange = { localLineHeight = it },
-                    onValueChangeFinished = {
-                        val committed = localLineHeight
-                        onUpdateReading { it.copy(lineHeight = committed) }
-                    },
-                    valueRange = 1.4f..2.4f,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            // 翻页方式 & 中文实体书排版开关
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                PageMode.entries.forEach { pm ->
-                    FilterChip(
-                        selected = readingPrefs.pageMode == pm,
-                        onClick = { onUpdateReading { it.copy(pageMode = pm) } },
-                        label = { Text(pm.label, fontSize = 12.5.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("段首空两格", fontSize = 13.sp, color = palette.textPrimary)
-                    Spacer(Modifier.width(6.dp))
-                    Switch(
-                        checked = readingPrefs.indentFirstLine,
-                        onCheckedChange = { onUpdateReading { r -> r.copy(indentFirstLine = it) } },
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("弯引号美化", fontSize = 13.sp, color = palette.textPrimary)
-                    Spacer(Modifier.width(6.dp))
-                    Switch(
-                        checked = readingPrefs.smartPunctuation,
-                        onCheckedChange = { onUpdateReading { r -> r.copy(smartPunctuation = it) } },
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("音量键上下翻页", fontSize = 13.sp, color = palette.textPrimary)
-                Switch(
-                    checked = readingPrefs.volumeKeyPaging,
-                    onCheckedChange = { onUpdateReading { r -> r.copy(volumeKeyPaging = it) } },
-                )
-            }
-
-            HorizontalDivider(color = palette.divider)
-            Text("正文提取优化（遇到错抓 / 缺段时使用）", fontSize = 12.sp, color = palette.textSecondary)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Button(
-                    onClick = onAiRepair,
-                    enabled = !isRepairingSite,
-                    modifier = Modifier.weight(1.25f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.surfaceVariant,
-                        contentColor = palette.textPrimary,
-                    ),
-                ) {
-                    if (isRepairingSite) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text("优化中", fontSize = 12.sp)
-                    } else {
-                        Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
-                        Spacer(Modifier.width(4.dp))
-                        Text("AI优化提取", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-                OutlinedButton(
-                    onClick = onRefetchChapter,
-                    enabled = !isRepairingSite,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("重抓本章", fontSize = 12.sp, maxLines = 1)
-                }
-                TextButton(
-                    onClick = onResetSiteRule,
-                    enabled = !isRepairingSite,
-                ) {
-                    Text("恢复默认", fontSize = 12.sp, maxLines = 1)
-                }
-            }
-        }
-    }
-}
-
-private data class MeasuredPage(
-    val blocks: List<ContentBlock>,
-    val needsVerticalScroll: Boolean = false,
-)
-
-private fun findPageForBlockIndex(
-    pages: List<MeasuredPage>,
-    blockIndex: Int,
-    pageCount: Int,
-): Int {
-    if (pages.isEmpty() || pageCount <= 0) return 0
-    val found = pages.indexOfFirst { page ->
-        page.blocks.any { it.index >= blockIndex }
-    }
-    val resolved = if (found >= 0) found else (pages.size - 1).coerceAtLeast(0)
-    return resolved.coerceIn(0, pageCount - 1)
-}
-
-/** 基于 TextMeasurer 真实高度测量对章节进行分页（用于左右翻页模式） */
-private fun paginateChapterMeasured(
-    chapter: ChapterContent,
-    textMeasurer: TextMeasurer,
-    contentWidthPx: Int,
-    availableHeightPx: Int,
-    density: Density,
-    fontFamily: FontFamily,
-    readingPrefs: ReadingPrefs,
-): List<MeasuredPage> {
-    if (chapter.blocks.isEmpty()) return emptyList()
-
-    val safeWidthPx = contentWidthPx.coerceAtLeast(100)
-    val safeHeightPx = availableHeightPx.coerceAtLeast(160)
-    val paragraphSpacingPx = with(density) { readingPrefs.paragraphSpacingDp.dp.toPx().toInt() }
-    val dividerPadPx = with(density) { 20.dp.toPx().toInt() }
-    val bilingualSpacerPx = with(density) { 6.dp.toPx().toInt() }
-    val backupDotPx = with(density) { 10.dp.toPx().toInt() }
-    val quoteBarPx = with(density) { 13.dp.toPx().toInt() }
-
-    val bodyStyle = TextStyle(
-        fontFamily = fontFamily,
-        fontSize = readingPrefs.fontSizeSp.sp,
-        lineHeight = (readingPrefs.fontSizeSp * readingPrefs.lineHeight).sp,
-        fontWeight = FontWeight.Normal,
-        textAlign = TextAlign.Start,
-    )
-    val headingStyle = TextStyle(
-        fontFamily = fontFamily,
-        fontSize = (readingPrefs.fontSizeSp + 3f).sp,
-        lineHeight = ((readingPrefs.fontSizeSp + 3f) * 1.45f).sp,
-        fontWeight = FontWeight.Bold,
-        textAlign = TextAlign.Center,
-    )
-    val origFontSp = (readingPrefs.fontSizeSp - 2f).coerceAtLeast(13f)
-    val origLineHeightSp = origFontSp * 1.6f
-    val bilingualOrigBodyStyle = TextStyle(
-        fontFamily = fontFamily,
-        fontSize = origFontSp.sp,
-        lineHeight = origLineHeightSp.sp,
-        fontWeight = FontWeight.Normal,
-        textAlign = TextAlign.Start,
-    )
-    val bilingualOrigHeadingStyle = TextStyle(
-        fontFamily = fontFamily,
-        fontSize = origFontSp.sp,
-        lineHeight = origLineHeightSp.sp,
-        fontWeight = FontWeight.SemiBold,
-        textAlign = TextAlign.Center,
-    )
-    val dividerHeightPx = textMeasurer.measure(
-        text = "✦   ✦   ✦",
-        style = TextStyle(fontSize = 14.sp, textAlign = TextAlign.Center),
-        constraints = Constraints(maxWidth = safeWidthPx),
-    ).size.height + dividerPadPx
-
-    fun measureTextHeight(text: String, style: TextStyle, widthPx: Int): Int {
-        if (text.isEmpty()) return 0
-        return textMeasurer.measure(
-            text = text,
-            style = style,
-            constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)),
-        ).size.height
-    }
-
-    val pages = mutableListOf<MeasuredPage>()
-    var current = mutableListOf<ContentBlock>()
-    var usedHeightPx = 0
-
-    for (block in chapter.blocks) {
-        when (block) {
-            is ContentBlock.Image -> {
-                if (current.isNotEmpty()) {
-                    pages.add(MeasuredPage(current, needsVerticalScroll = false))
-                    current = mutableListOf()
-                    usedHeightPx = 0
-                }
-                pages.add(MeasuredPage(listOf(block), needsVerticalScroll = true))
-            }
-
-            is ContentBlock.Text -> {
-                val blockHeightPx = if (block.kind == TextKind.DIVIDER) {
-                    dividerHeightPx
-                } else {
-                    val isHeading = block.kind == TextKind.HEADING
-                    val mainStyle = if (isHeading) headingStyle else bodyStyle
-                    val formattedZh = block.translation?.let {
-                        ChineseTypesetter.format(
-                            text = it,
-                            indentFirstLine = readingPrefs.indentFirstLine,
-                            smartPunctuation = readingPrefs.smartPunctuation,
-                            isBody = !isHeading,
-                        )
-                    }
-                    when (readingPrefs.displayMode) {
-                        DisplayMode.ORIGINAL -> {
-                            measureTextHeight(block.original, mainStyle, safeWidthPx)
-                        }
-                        DisplayMode.TRANSLATED -> {
-                            val shown = formattedZh ?: block.original
-                            val textW = if (formattedZh != null && block.viaBackup) {
-                                (safeWidthPx - backupDotPx).coerceAtLeast(80)
-                            } else {
-                                safeWidthPx
-                            }
-                            measureTextHeight(shown, mainStyle, textW)
-                        }
-                        DisplayMode.BILINGUAL -> {
-                            val origStyle = if (isHeading) bilingualOrigHeadingStyle else bilingualOrigBodyStyle
-                            val origH = measureTextHeight(block.original, origStyle, safeWidthPx)
-                            if (formattedZh != null) {
-                                val zhW = if (!isHeading) {
-                                    (safeWidthPx - quoteBarPx).coerceAtLeast(80)
-                                } else {
-                                    safeWidthPx
-                                }
-                                val zhH = measureTextHeight(formattedZh, mainStyle, zhW)
-                                origH + bilingualSpacerPx + zhH
-                            } else {
-                                origH
-                            }
-                        }
-                    }
-                }
-
-                val spacingNeeded = if (current.isEmpty()) 0 else paragraphSpacingPx
-                if (current.isNotEmpty() && usedHeightPx + spacingNeeded + blockHeightPx > safeHeightPx) {
-                    pages.add(MeasuredPage(current, needsVerticalScroll = false))
-                    current = mutableListOf()
-                    usedHeightPx = 0
-                }
-
-                val addedSpacing = if (current.isEmpty()) 0 else paragraphSpacingPx
-                current.add(block)
-                usedHeightPx += addedSpacing + blockHeightPx
-
-                // 极端超长单段独自超出整屏高度时：单独成页并仅对该页开启纵向滚动
-                if (current.size == 1 && blockHeightPx > safeHeightPx) {
-                    pages.add(MeasuredPage(current, needsVerticalScroll = true))
-                    current = mutableListOf()
-                    usedHeightPx = 0
-                }
-            }
-        }
-    }
-    if (current.isNotEmpty()) {
-        pages.add(MeasuredPage(current, needsVerticalScroll = false))
-    }
-    return pages
-}
-
-/** 从当前段落提取已有词典匹配项及首字母大写/片假名专有名词候选，方便手机端一键点选改名 */
-private fun extractTermCandidatesFromParagraph(
-    paragraph: String,
-    glossary: List<GlossaryEntry>,
-): List<Pair<String, String>> {
-    val out = linkedMapOf<String, Pair<String, String>>()
-    for (g in glossary) {
-        if (paragraph.contains(g.original, ignoreCase = true)) {
-            out[g.original.lowercase()] = g.original to g.translation
-        }
-    }
-    val stopWords = setOf(
-        "the", "and", "but", "for", "with", "that", "this", "from", "have", "what", "when", "where",
-        "which", "while", "there", "their", "they", "them", "then", "than", "into", "onto", "upon",
-        "just", "only", "even", "still", "also", "very", "she", "her", "him", "his", "you", "your",
-        "yes", "yeah", "okay", "sure", "maybe", "never", "always", "after", "before", "about",
-    )
-    for (m in Regex("""\b([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18})?)\b""").findAll(paragraph)) {
-        val w = m.groupValues[1].trim()
-        val key = w.lowercase()
-        if (key !in stopWords && key !in out) {
-            out[key] = w to ""
-        }
-    }
-    for (km in Regex("""[\u30A0-\u30FFー]{2,14}""").findAll(paragraph)) {
-        val kw = km.value
-        if (kw !in out) out[kw] = kw to ""
-    }
-    return out.values.take(10).toList()
-}
-
 private val clockFormatterThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
     override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 }
@@ -2372,228 +1456,4 @@ private suspend fun copyFontToPrivateDir(context: Context, uri: Uri): Pair<Strin
         tempFile?.delete()
         null
     }
-}
-
-@Composable
-private fun PreReadConfirmDialog(
-    result: ChapterPreReadResult,
-    hasExistingWorldview: Boolean,
-    onConfirm: (
-        selectedTerms: List<PreReadTermCandidate>,
-        saveToBookGlossary: Boolean,
-        applyWorldviewDelta: Boolean,
-        editedWorldviewDelta: String,
-    ) -> Unit,
-    onSkip: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val palette = LocalYiYuePalette.current
-    var itemsState by remember(result.terms) {
-        mutableStateOf(result.terms.map { it to true })
-    }
-    var saveToBookGlossary by remember { mutableStateOf(true) }
-    var applyDelta by remember(result.worldviewDelta) {
-        mutableStateOf(result.worldviewDelta.isNotBlank())
-    }
-    var editedDelta by remember(result.worldviewDelta) {
-        mutableStateOf(result.worldviewDelta)
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text("开翻前语境与黑话预读", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = "扫一眼勾选认可的词条与设定，AI 将严格按此语境精翻本章",
-                    fontSize = 11.5.sp,
-                    color = palette.textSecondary,
-                )
-            }
-        },
-        text = {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(370.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (result.worldviewDelta.isNotBlank()) {
-                    item(key = "preread_worldview_delta") {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = palette.surfaceVariant.copy(alpha = 0.72f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(
-                                        checked = applyDelta,
-                                        onCheckedChange = { applyDelta = it },
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (hasExistingWorldview) "🌱 发现新设定 / 新角色口吻" else "🌍 初始化本书世界观与口吻设定",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.textPrimary,
-                                        )
-                                        Text(
-                                            text = if (hasExistingWorldview) "将浓缩合并进本书设定集（自动控长 ≤650字）" else "翻译每段时自动置顶参考",
-                                            fontSize = 11.sp,
-                                            color = palette.textSecondary,
-                                        )
-                                    }
-                                }
-                                OutlinedTextField(
-                                    value = editedDelta,
-                                    onValueChange = { editedDelta = it },
-                                    minLines = 2,
-                                    maxLines = 5,
-                                    label = { Text("世界观 / 角色口吻内容（可微调）", fontSize = 11.5.sp) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (itemsState.isNotEmpty()) {
-                    item(key = "preread_scope_row") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilterChip(
-                                selected = saveToBookGlossary,
-                                onClick = { saveToBookGlossary = true },
-                                label = { Text("存入本书词典", fontSize = 12.sp) },
-                                modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = palette.accent,
-                                    selectedLabelColor = palette.onAccent,
-                                ),
-                            )
-                            FilterChip(
-                                selected = !saveToBookGlossary,
-                                onClick = { saveToBookGlossary = false },
-                                label = { Text("仅本章临时生效", fontSize = 12.sp) },
-                                modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = palette.accent,
-                                    selectedLabelColor = palette.onAccent,
-                                ),
-                            )
-                        }
-                    }
-
-                    items(itemsState.size) { idx ->
-                        val (cand, checked) = itemsState[idx]
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.surface,
-                            tonalElevation = 1.dp,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = { c ->
-                                            itemsState = itemsState.toMutableList().apply {
-                                                this[idx] = cand to c
-                                            }
-                                        },
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Text(
-                                                text = cand.original,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = palette.textPrimary,
-                                            )
-                                            Surface(
-                                                shape = RoundedCornerShape(5.dp),
-                                                color = palette.surfaceVariant,
-                                            ) {
-                                                Text(
-                                                    text = cand.category.label,
-                                                    fontSize = 10.5.sp,
-                                                    color = palette.textSecondary,
-                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                                )
-                                            }
-                                        }
-                                        if (cand.literalTrap.isNotBlank()) {
-                                            Text(
-                                                text = "勿直译为：${cand.literalTrap}",
-                                                fontSize = 11.5.sp,
-                                                color = palette.quoteBar,
-                                            )
-                                        }
-                                    }
-                                }
-                                OutlinedTextField(
-                                    value = cand.contextualMeaning,
-                                    onValueChange = { newMeaning ->
-                                        itemsState = itemsState.toMutableList().apply {
-                                            this[idx] = cand.copy(contextualMeaning = newMeaning) to checked
-                                        }
-                                    },
-                                    label = { Text("本章准确意思（可改）", fontSize = 11.5.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                if (cand.explanation.isNotBlank()) {
-                                    Text(
-                                        text = cand.explanation,
-                                        fontSize = 11.5.sp,
-                                        color = palette.textSecondary,
-                                    )
-                                }
-                                if (cand.sampleQuote.isNotBlank()) {
-                                    Text(
-                                        text = "原句：${cand.sampleQuote}",
-                                        fontSize = 11.sp,
-                                        color = palette.textSecondary.copy(alpha = 0.8f),
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val chosen = itemsState.filter { it.second && it.first.contextualMeaning.isNotBlank() }.map { it.first }
-                    onConfirm(chosen, saveToBookGlossary, applyDelta, editedDelta.trim())
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.onAccent,
-                ),
-            ) {
-                Text("采纳并开始精翻")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onSkip) {
-                Text("跳过直翻")
-            }
-        },
-    )
 }

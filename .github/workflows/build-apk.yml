@@ -27,22 +27,13 @@ jobs:
         run: |
           if [ -f "YiYueReader-source.zip" ]; then
             unzip -o YiYueReader-source.zip -d .
-            rm -f YiYueReader-source.zip app/yiyue-release.jks
+            rm -f YiYueReader-source.zip app/yiyue-release.jks .clean_public_history
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            if [ -f ".clean_public_history" ]; then
-              rm -f .clean_public_history
-              git checkout --orphan clean-public-main
-              git rm -rf --cached . >/dev/null 2>&1 || true
-              git add -A
-              git commit -m "feat: open-source YiYueReader v1.2.0 [skip ci]"
-              git push -f origin clean-public-main:main
-            else
-              git add -A
-              if ! git diff --cached --quiet; then
-                git commit -m "chore: sync source files [skip ci]"
-                git push origin HEAD:main
-              fi
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: sync source files [skip ci]"
+              git push origin HEAD:main
             fi
           fi
 
@@ -56,10 +47,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Gradle 8.14.3
+      - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.14.3"
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
 
       - name: Prepare Release Signing Keystore
         env:
@@ -103,11 +95,11 @@ jobs:
             echo "SIGNING_KEY_PASSWORD=android-ci-temp" >> "$GITHUB_ENV"
           fi
 
-      - name: Run Unit Tests
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
+      - name: Run Unit Tests & Release Vital Lint
+        run: ./gradlew testDebugUnitTest lintVitalRelease --no-daemon --stacktrace
 
       - name: Build Signed Release APK & AAB (R8 Full Mode + Joint Resource Shrinking)
-        run: gradle assembleRelease bundleRelease --no-daemon --stacktrace
+        run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Prepare Output APK & AAB
         run: |

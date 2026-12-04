@@ -20,18 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Backup
-import androidx.compose.material.icons.rounded.Cancel
-import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,7 +46,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,12 +62,12 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ApiProviders
-import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
 import com.yiyue.reader.domain.model.BookUsage
@@ -86,6 +75,7 @@ import com.yiyue.reader.domain.model.CacheStats
 import com.yiyue.reader.domain.model.TranslationStyle
 import com.yiyue.reader.domain.model.UsageStats
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -94,20 +84,20 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SettingsScreen() {
     val vm: SettingsViewModel = viewModel()
-    val uiState by vm.uiState.collectAsState()
+    val uiState by vm.uiState.collectAsStateWithLifecycle()
 
     val palette = LocalYiYuePalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val settings by AppContainer.settings.settings.collectAsState(initial = AppSettings())
-    val allBooks by AppContainer.bookshelf.observeBooks().collectAsState(initial = emptyList())
-    val jobs by AppContainer.batch.observeJobs().collectAsState(initial = emptyList())
-    val usage by AppContainer.settings.observeUsage().collectAsState(
-        initial = UsageStats(0, 0, 0, 0, 0.0, emptyList(), 0L),
+    val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
+    val allBooks by AppContainer.bookshelf.observeBooks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val jobs by AppContainer.batch.observeJobs().collectAsStateWithLifecycle(initialValue = emptyList())
+    val usage by AppContainer.settings.observeUsage().collectAsStateWithLifecycle(
+        initialValue = UsageStats(0, 0, 0, 0, 0.0, emptyList(), 0L),
     )
-    val cacheStats by AppContainer.settings.observeCacheStats().collectAsState(initial = CacheStats())
+    val cacheStats by AppContainer.settings.observeCacheStats().collectAsStateWithLifecycle(initialValue = CacheStats())
 
     var lastCrashLog by remember { mutableStateOf<String?>(null) }
 
@@ -349,7 +339,7 @@ fun SettingsScreen() {
                                 Spacer(Modifier.width(6.dp))
                                 Text("正在清理缓存…")
                             } else {
-                                Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(17.dp))
+                                Icon(YiYueIcons.CleaningServices, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("一键清理未入书架的翻译缓存")
                             }
@@ -576,7 +566,7 @@ fun SettingsScreen() {
                                 enabled = !uiState.isBusyBackup,
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Icon(Icons.Rounded.Backup, null, modifier = Modifier.size(17.dp))
+                                Icon(YiYueIcons.Backup, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("完整备份")
                             }
@@ -585,7 +575,7 @@ fun SettingsScreen() {
                                 enabled = !uiState.isBusyBackup,
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Icon(Icons.Rounded.Restore, null, modifier = Modifier.size(17.dp))
+                                Icon(YiYueIcons.Restore, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("恢复备份")
                             }
@@ -648,7 +638,7 @@ fun SettingsScreen() {
                                     },
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                    Icon(YiYueIcons.ContentCopy, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(5.dp))
                                     Text("复制脱敏诊断日志", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
@@ -663,7 +653,7 @@ fun SettingsScreen() {
                                         }
                                     },
                                 ) {
-                                    Icon(Icons.Rounded.DeleteOutline, null, modifier = Modifier.size(16.dp))
+                                    Icon(YiYueIcons.DeleteOutline, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(3.dp))
                                     Text("清除")
                                 }
@@ -733,7 +723,7 @@ private fun BatchJobCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (job.status == BatchStatus.RUNNING) {
                 TextButton(onClick = onPause) {
-                    Icon(Icons.Rounded.Pause, null, modifier = Modifier.size(16.dp))
+                    Icon(YiYueIcons.Pause, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("暂停")
                 }
@@ -745,7 +735,7 @@ private fun BatchJobCard(
                 }
             }
             TextButton(onClick = onCancel) {
-                Icon(Icons.Rounded.Cancel, null, modifier = Modifier.size(16.dp))
+                Icon(YiYueIcons.Cancel, null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("移除")
             }
@@ -832,7 +822,7 @@ private fun ApiConfigCard(
                 trailingIcon = {
                     IconButton(onClick = { showKey = !showKey }) {
                         Icon(
-                            imageVector = if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            imageVector = if (showKey) YiYueIcons.VisibilityOff else YiYueIcons.Visibility,
                             contentDescription = "显示/隐藏密钥",
                         )
                     }
@@ -905,7 +895,7 @@ private fun ApiConfigCard(
                     onSaveConfig(draftConfig)
                     apiKey = ""
                 }) {
-                    Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                    Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("保存配置")
                 }

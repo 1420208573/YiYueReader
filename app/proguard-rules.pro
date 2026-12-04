@@ -24,8 +24,13 @@
     public static ** valueOf(java.lang.String);
 }
 
-# AndroidX Biometric 生物识别认证（私密书架指纹/锁屏密码）
--keep class androidx.biometric.** { *; }
+# Navigation Compose 类型安全路由（@Serializable）在 R8 Full Mode 下保留序列化器与路由类
+-keep,includedescriptorclasses class com.yiyue.reader.ui.YiYueRoute** { *; }
+-keepclassmembers class com.yiyue.reader.ui.YiYueRoute** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+# AndroidX Biometric 自带官方 consumer proguard 规则，无需全包 -keep，仅保留告警屏蔽
 -dontwarn androidx.biometric.**
 
 # OkHttp / Okio / Jsoup 精准告警屏蔽（充分释放 R8 Full Mode 瘦身空间）

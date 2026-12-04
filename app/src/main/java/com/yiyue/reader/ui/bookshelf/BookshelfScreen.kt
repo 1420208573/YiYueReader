@@ -27,15 +27,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.LocalOffer
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,7 +56,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,11 +81,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.ui.privacy.authenticatePrivateShelf
 import com.yiyue.reader.ui.privacy.findFragmentActivity
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -110,8 +106,8 @@ fun BookshelfScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
 
-    val allBooks by AppContainer.bookshelf.observeBooks().collectAsState(initial = emptyList())
-    val allTags by AppContainer.bookshelf.observeTags().collectAsState(initial = emptyList())
+    val allBooks by AppContainer.bookshelf.observeBooks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val allTags by AppContainer.bookshelf.observeTags().collectAsStateWithLifecycle(initialValue = emptyList())
 
     var isSecondFloorOpen by remember { mutableStateOf(false) }
     var selectedTag by remember { mutableStateOf<String?>(null) }
@@ -343,7 +339,7 @@ fun BookshelfScreen(
 
                 IconButton(onClick = { showTagManager = true }) {
                     Icon(
-                        imageVector = Icons.Rounded.LocalOffer,
+                        imageVector = YiYueIcons.LocalOffer,
                         contentDescription = "管理标签",
                         tint = palette.textSecondary,
                     )
@@ -432,7 +428,7 @@ fun BookshelfScreen(
                             }
                             pullOffsetPx >= stage2Px && !isSecondFloorOpen -> {
                                 Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    imageVector = YiYueIcons.AutoAwesome,
                                     contentDescription = null,
                                     tint = palette.accent,
                                     modifier = Modifier.size(18.dp),
@@ -459,7 +455,7 @@ fun BookshelfScreen(
                             }
                             else -> {
                                 Icon(
-                                    imageVector = Icons.Rounded.ExpandMore,
+                                    imageVector = YiYueIcons.ExpandMore,
                                     contentDescription = null,
                                     tint = palette.textSecondary,
                                     modifier = Modifier.size(17.dp),
@@ -650,7 +646,7 @@ fun BookTitleEditorDialog(
                         Spacer(Modifier.width(8.dp))
                         Text("AI 正在识别书名…")
                     } else {
-                        Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                        Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("AI 自动识别书名并汉化")
                     }
@@ -788,13 +784,13 @@ private fun BookInfoCard(
                             onClick = { menuExpanded = false; onEditTags() },
                         )
                         DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.VisibilityOff, null, modifier = Modifier.size(18.dp)) },
+                            leadingIcon = { Icon(YiYueIcons.VisibilityOff, null, modifier = Modifier.size(18.dp)) },
                             text = { Text(if (book.isPrivate) "移回一楼书架" else "移入二楼私密书架") },
                             onClick = { menuExpanded = false; onTogglePrivate() },
                         )
                         HorizontalDivider()
                         DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, modifier = Modifier.size(18.dp)) },
+                            leadingIcon = { Icon(YiYueIcons.DeleteOutline, null, modifier = Modifier.size(18.dp)) },
                             text = { Text("删除书籍") },
                             onClick = { menuExpanded = false; onDelete() },
                         )
@@ -904,7 +900,7 @@ private fun TagManagerDialog(
                     ) {
                         Text(tag, fontSize = 14.sp)
                         IconButton(onClick = { onDeleteTag(tag) }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(18.dp))
+                            Icon(YiYueIcons.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(18.dp))
                         }
                     }
                 }

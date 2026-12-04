@@ -38,20 +38,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.AutoStories
-import androidx.compose.material.icons.rounded.BookmarkAdd
-import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.MenuBook
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,7 +65,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -97,14 +86,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.JsEvaluator
-import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.Bookmark
 import com.yiyue.reader.domain.model.PageAnalysis
 import com.yiyue.reader.domain.model.TranslationEvent
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import java.io.ByteArrayInputStream
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
@@ -201,8 +191,8 @@ fun BrowserScreen(
     val focusManager = LocalFocusManager.current
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val settings by AppContainer.settings.settings.collectAsState(initial = AppSettings())
-    val bookmarks by AppContainer.bookmarks.observeBookmarks().collectAsState(initial = emptyList())
+    val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
+    val bookmarks by AppContainer.bookmarks.observeBookmarks().collectAsStateWithLifecycle(initialValue = emptyList())
 
     var showAddBookmarkDialog by remember { mutableStateOf(false) }
     var showAiRepairDialog by remember { mutableStateOf(false) }
@@ -380,7 +370,8 @@ fun BrowserScreen(
                                     this.settings.apply {
                                         javaScriptEnabled = true
                                         domStorageEnabled = true
-                                        databaseEnabled = true
+                                        @Suppress("DEPRECATION")
+                                        setDatabaseEnabled(true)
                                         allowFileAccess = false
                                         allowContentAccess = false
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -600,7 +591,7 @@ fun BrowserScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             BottomActionPill(
-                                icon = Icons.Rounded.MenuBook,
+                                icon = YiYueIcons.MenuBook,
                                 label = "精读",
                                 containerColor = readChipBg,
                                 contentColor = readChipFg,
@@ -627,7 +618,7 @@ fun BrowserScreen(
                             )
 
                             BottomActionPill(
-                                icon = Icons.Rounded.Translate,
+                                icon = YiYueIcons.Translate,
                                 label = if (session.isInlineActive) "收起直译" else "直译",
                                 containerColor = if (session.isInlineActive) palette.accent.copy(alpha = 0.16f) else palette.surfaceVariant,
                                 contentColor = if (session.isInlineActive) palette.accent else palette.textPrimary,
@@ -704,7 +695,7 @@ fun BrowserScreen(
                                 modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    imageVector = YiYueIcons.AutoAwesome,
                                     contentDescription = "AI 修复提取",
                                     tint = if (session.pageAnalysis?.hasCustomPatch == true || !isChapter) palette.accent else palette.textSecondary,
                                     modifier = Modifier.size(20.dp),
@@ -722,7 +713,7 @@ fun BrowserScreen(
                                 modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DarkMode,
+                                    imageVector = YiYueIcons.DarkMode,
                                     contentDescription = "网页柔光暗色",
                                     tint = if (settings.browser.nightMode) palette.accent else palette.textSecondary,
                                     modifier = Modifier.size(20.dp),
@@ -747,7 +738,7 @@ fun BrowserScreen(
                                 modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
-                                    imageVector = if (isBookmarked) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd,
+                                    imageVector = if (isBookmarked) YiYueIcons.BookmarkAdded else YiYueIcons.BookmarkAdd,
                                     contentDescription = "书签",
                                     tint = if (isBookmarked) palette.accent else palette.textSecondary,
                                     modifier = Modifier.size(20.dp),
@@ -810,7 +801,7 @@ fun BrowserScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Public,
+                                    imageVector = YiYueIcons.Public,
                                     contentDescription = null,
                                     tint = palette.textSecondary,
                                     modifier = Modifier.size(16.dp),
@@ -962,7 +953,7 @@ fun BrowserScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("AI 诊断分析中…")
                         } else {
-                            Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                            Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("AI 自动识别并优化此站提取")
                         }
@@ -1076,7 +1067,7 @@ private fun CleanBrowserHome(
                             contentColor = palette.onAccent,
                         ),
                     ) {
-                        Icon(Icons.Rounded.Language, null, modifier = Modifier.size(18.dp))
+                        Icon(YiYueIcons.Language, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("打开网页")
                     }
@@ -1117,7 +1108,7 @@ private fun CleanBrowserHome(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.AutoStories,
+                            imageVector = YiYueIcons.AutoStories,
                             contentDescription = null,
                             tint = palette.textSecondary,
                             modifier = Modifier.size(32.dp),
@@ -1174,7 +1165,7 @@ private fun CleanBrowserHome(
                         }
                         IconButton(onClick = { onDeleteBookmark(bm) }) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
+                                imageVector = YiYueIcons.DeleteOutline,
                                 contentDescription = "删除书签",
                                 tint = palette.textSecondary,
                             )

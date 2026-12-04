@@ -1,14 +1,9 @@
 package com.yiyue.reader.ui
 
-import android.net.Uri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoStories
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -20,20 +15,20 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
-import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
+import androidx.navigation.toRoute
 import com.yiyue.reader.domain.contract.AppContainer
-import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.BatchStatus
 import com.yiyue.reader.ui.bookdetail.BookDetailScreen
 import com.yiyue.reader.ui.bookshelf.BookshelfScreen
@@ -45,19 +40,32 @@ import com.yiyue.reader.ui.reader.ReaderScreen
 import com.yiyue.reader.ui.reader.VolumeKeyDispatcher
 import com.yiyue.reader.ui.settings.SettingsScreen
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
+import com.yiyue.reader.ui.theme.YiYueIcons
 import com.yiyue.reader.ui.theme.YiYueTheme
+import kotlinx.serialization.Serializable
 
-private object Routes {
-    const val BOOKSHELF = "bookshelf"
-    const val BROWSER = "browser"
-    const val SETTINGS = "settings"
-    const val READER = "reader/{bookId}/{chapterIndex}"
-    const val DETAIL = "book/{bookId}"
-    const val GLOSSARY = "glossary/{bookId}"
+/**
+ * Navigation Compose 2.8+ 类型安全路由定义，消除手写字符串模板与 URI 编解码错误。
+ */
+@Serializable
+sealed interface YiYueRoute {
+    @Serializable
+    data object Bookshelf : YiYueRoute
 
-    fun reader(bookId: String, chapterIndex: Int) = "reader/${Uri.encode(bookId)}/$chapterIndex"
-    fun detail(bookId: String) = "book/${Uri.encode(bookId)}"
-    fun glossary(bookId: String) = "glossary/${Uri.encode(bookId)}"
+    @Serializable
+    data object Browser : YiYueRoute
+
+    @Serializable
+    data object Settings : YiYueRoute
+
+    @Serializable
+    data class Reader(val bookId: String, val chapterIndex: Int) : YiYueRoute
+
+    @Serializable
+    data class BookDetail(val bookId: String) : YiYueRoute
+
+    @Serializable
+    data class Glossary(val bookId: String) : YiYueRoute
 }
 
 @Composable
@@ -68,7 +76,7 @@ fun YiYueRoot(
 ) {
     val rootVm: RootViewModel = viewModel()
     val browserSession = rootVm.browserSession
-    val settings by AppContainer.settings.settings.collectAsState(initial = AppSettings())
+    val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
 
     YiYueTheme(readingPrefs = settings.reading) {
         val palette = LocalYiYuePalette.current
@@ -76,18 +84,17 @@ fun YiYueRoot(
             PrivacyShieldContainer(blurInRecents = settings.privacy.blurInRecents) {
                 val navController = rememberNavController()
                 val backStackEntry by navController.currentBackStackEntryAsState()
-                val currentRoute = backStackEntry?.destination?.route
+                val currentDestination = backStackEntry?.destination
 
-                val showBottomBar = currentRoute in setOf(
-                    Routes.BOOKSHELF,
-                    Routes.BROWSER,
-                    Routes.SETTINGS,
-                )
+                val isBookshelf = currentDestination?.hierarchy?.any { it.hasRoute<YiYueRoute.Bookshelf>() } == true
+                val isBrowser = currentDestination?.hierarchy?.any { it.hasRoute<YiYueRoute.Browser>() } == true
+                val isSettings = currentDestination?.hierarchy?.any { it.hasRoute<YiYueRoute.Settings>() } == true
+                val showBottomBar = isBookshelf || isBrowser || isSettings
 
                 // 外部浏览器「系统分享」网址进来时，无论当前在阅读器还是目录页都直接切到逛书页打开
                 LaunchedEffect(incomingSharedUrl) {
                     if (!incomingSharedUrl.isNullOrBlank()) {
-                        navController.navigate(Routes.BROWSER) {
+                        navController.navigate(YiYueRoute.Browser) {
                             popUpTo(navController.graph.findStartDestination().id) {
                                 saveState = false
                             }
@@ -107,15 +114,15 @@ fun YiYueRoot(
                                 tonalElevation = 2.dp,
                             ) {
                                 NavigationBarItem(
-                                    selected = currentRoute == Routes.BOOKSHELF,
+                                    selected = isBookshelf,
                                     onClick = {
-                                        navController.navigate(Routes.BOOKSHELF) {
+                                        navController.navigate(YiYueRoute.Bookshelf) {
                                             popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                                             launchSingleTop = true
                                             restoreState = true
                                         }
                                     },
-                                    icon = { Icon(Icons.Rounded.AutoStories, "书架") },
+                                    icon = { Icon(YiYueIcons.AutoStories, "书架") },
                                     label = { Text("书架") },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = palette.accent,
@@ -125,15 +132,15 @@ fun YiYueRoot(
                                 )
 
                                 NavigationBarItem(
-                                    selected = currentRoute == Routes.BROWSER,
+                                    selected = isBrowser,
                                     onClick = {
-                                        navController.navigate(Routes.BROWSER) {
+                                        navController.navigate(YiYueRoute.Browser) {
                                             popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                                             launchSingleTop = true
                                             restoreState = true
                                         }
                                     },
-                                    icon = { Icon(Icons.Rounded.Public, "逛书") },
+                                    icon = { Icon(YiYueIcons.Public, "逛书") },
                                     label = { Text("逛书") },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = palette.accent,
@@ -143,9 +150,9 @@ fun YiYueRoot(
                                 )
 
                                 NavigationBarItem(
-                                    selected = currentRoute == Routes.SETTINGS,
+                                    selected = isSettings,
                                     onClick = {
-                                        navController.navigate(Routes.SETTINGS) {
+                                        navController.navigate(YiYueRoute.Settings) {
                                             popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                                             launchSingleTop = true
                                             restoreState = true
@@ -170,91 +177,78 @@ fun YiYueRoot(
                     ) {
                         NavHost(
                             navController = navController,
-                            startDestination = Routes.BOOKSHELF,
+                            startDestination = YiYueRoute.Bookshelf,
                         ) {
-                            composable(Routes.BOOKSHELF) {
+                            composable<YiYueRoute.Bookshelf> {
                                 BookshelfScreen(
-                                    onOpenReader = { id, ch -> navController.navigate(Routes.reader(id, ch)) },
-                                    onOpenDetail = { id -> navController.navigate(Routes.detail(id)) },
-                                    onOpenGlossary = { id -> navController.navigate(Routes.glossary(id)) },
+                                    onOpenReader = { id, ch -> navController.navigate(YiYueRoute.Reader(id, ch)) },
+                                    onOpenDetail = { id -> navController.navigate(YiYueRoute.BookDetail(id)) },
+                                    onOpenGlossary = { id -> navController.navigate(YiYueRoute.Glossary(id)) },
                                 )
                             }
 
-                            composable(Routes.BROWSER) {
+                            composable<YiYueRoute.Browser> {
                                 BrowserScreen(
                                     session = browserSession,
                                     incomingSharedUrl = incomingSharedUrl,
                                     onConsumeSharedUrl = onConsumeSharedUrl,
-                                    onOpenReader = { id, ch -> navController.navigate(Routes.reader(id, ch)) },
+                                    onOpenReader = { id, ch -> navController.navigate(YiYueRoute.Reader(id, ch)) },
                                 )
                             }
 
-                            composable(Routes.SETTINGS) {
+                            composable<YiYueRoute.Settings> {
                                 SettingsScreen()
                             }
 
-                            composable(
-                                route = Routes.READER,
-                                arguments = listOf(
-                                    navArgument("bookId") { type = NavType.StringType },
-                                    navArgument("chapterIndex") { type = NavType.IntType },
-                                ),
-                            ) { entry ->
-                                val bookId = entry.arguments?.getString("bookId").orEmpty()
-                                val chapterIndex = entry.arguments?.getInt("chapterIndex") ?: 0
+                            composable<YiYueRoute.Reader> { entry ->
+                                val route = entry.toRoute<YiYueRoute.Reader>()
                                 ReaderScreen(
-                                    bookId = bookId,
-                                    initialChapterIndex = chapterIndex,
+                                    bookId = route.bookId,
+                                    initialChapterIndex = route.chapterIndex,
                                     onBack = { navController.popBackStack() },
                                     onOpenDetail = { id ->
-                                        if (navController.previousBackStackEntry?.destination?.route == Routes.DETAIL) {
+                                        if (navController.previousBackStackEntry?.destination?.hasRoute<YiYueRoute.BookDetail>() == true) {
                                             navController.popBackStack()
                                         } else {
-                                            navController.navigate(Routes.detail(id)) {
+                                            navController.navigate(YiYueRoute.BookDetail(id)) {
                                                 launchSingleTop = true
                                             }
                                         }
                                     },
                                     onOpenGlossary = { id ->
-                                        navController.navigate(Routes.glossary(id)) {
+                                        navController.navigate(YiYueRoute.Glossary(id)) {
                                             launchSingleTop = true
                                         }
                                     },
                                 )
                             }
 
-                            composable(
-                                route = Routes.DETAIL,
-                                arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
-                            ) { entry ->
-                                val bookId = entry.arguments?.getString("bookId").orEmpty()
+                            composable<YiYueRoute.BookDetail> { entry ->
+                                val route = entry.toRoute<YiYueRoute.BookDetail>()
                                 BookDetailScreen(
-                                    bookId = bookId,
+                                    bookId = route.bookId,
                                     onBack = { navController.popBackStack() },
                                     onOpenReader = { id, ch ->
-                                        val cameFromReader = navController.previousBackStackEntry?.destination?.route == Routes.READER
-                                        navController.navigate(Routes.reader(id, ch)) {
+                                        val cameFromReader = navController.previousBackStackEntry?.destination?.hasRoute<YiYueRoute.Reader>() == true
+                                        navController.navigate(YiYueRoute.Reader(id, ch)) {
                                             if (cameFromReader) {
-                                                popUpTo(Routes.READER) { inclusive = true }
+                                                popUpTo<YiYueRoute.Reader> { inclusive = true }
                                             }
                                             launchSingleTop = true
                                         }
                                     },
                                     onOpenGlossary = { id ->
-                                        navController.navigate(Routes.glossary(id)) {
+                                        navController.navigate(YiYueRoute.Glossary(id)) {
                                             launchSingleTop = true
                                         }
                                     },
                                 )
                             }
 
-                            composable(
-                                route = Routes.GLOSSARY,
-                                arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
-                            ) { entry ->
-                                val bookId = entry.arguments?.getString("bookId").orEmpty()
+                            composable<YiYueRoute.Glossary> { entry ->
+                                val route = entry.toRoute<YiYueRoute.Glossary>()
                                 GlossaryScreen(
-                                    bookId = bookId,
+                                    bookId = route.bookId,
                                     onBack = { navController.popBackStack() },
                                 )
                             }
@@ -268,13 +262,13 @@ fun YiYueRoot(
 
 @Composable
 private fun SettingsNavIcon() {
-    val jobs by AppContainer.batch.observeJobs().collectAsState(initial = emptyList())
+    val jobs by AppContainer.batch.observeJobs().collectAsStateWithLifecycle(initialValue = emptyList())
     val activeJobCount = jobs.count { it.status == BatchStatus.RUNNING || it.status == BatchStatus.QUEUED }
     if (activeJobCount > 0) {
         BadgedBox(badge = { Badge { Text("$activeJobCount") } }) {
-            Icon(Icons.Rounded.Tune, "任务与设置")
+            Icon(YiYueIcons.Tune, "任务与设置")
         }
     } else {
-        Icon(Icons.Rounded.Tune, "任务与设置")
+        Icon(YiYueIcons.Tune, "任务与设置")
     }
 }
