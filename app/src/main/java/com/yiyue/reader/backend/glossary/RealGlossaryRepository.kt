@@ -41,10 +41,10 @@ class RealGlossaryRepository(
     private val db: YiYueDatabase,
     private val settingsRepo: SettingsRepository,
     private val llmClient: LlmHttpClient,
-    private val extractorProvider: () -> NovelExtractorService,
     private val bookChapterDao: BookChapterDao = db.bookChapterDao,
     private val glossaryStore: GlossaryDataStore = db.glossaryStore,
     private val safeRenameStore: SafeRenameStore = db.safeRenameStore,
+    private val extractorProvider: () -> NovelExtractorService,
 ) : GlossaryRepository {
 
     companion object {
