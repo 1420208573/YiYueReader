@@ -11,6 +11,7 @@ import com.yiyue.reader.domain.contract.WebPageBridge
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
+import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.PageAnalysis
 import com.yiyue.reader.domain.model.ReaderTarget
 import com.yiyue.reader.domain.model.TextKind
@@ -48,6 +49,38 @@ class RealWebPageBridge(
     private val extractor: NovelExtractorService,
     private val translator: RealTranslationEngine,
 ) : WebPageBridge {
+
+    companion object {
+        internal fun stripPageQueryParam(rawUrl: String): String? {
+            val parsed = parseHttpUrl(rawUrl) ?: return null
+            val params = parsed.queryParameters()
+            if (params.none { it.first.equals("page", ignoreCase = true) }) return null
+            val filtered = params.filterNot { it.first.equals("page", ignoreCase = true) }
+            return SiteRules.cleanUrl(parsed.buildUrl(queryParams = filtered))
+        }
+
+        /**
+         * 为原网页直译解析所属书籍与章节索引：
+         * 依次尝试精确章节 URL、去分页参数的章节 URL、规范化 storyKey 对应的 sourceUrl 及全库 storyKey 兜底，
+         * 确保同书任意章节（即使未提前入目录或处于 ?page=2 分页）都能一致继承本书全书世界观与词典。
+         */
+        internal fun resolveBookForInlineUrl(
+            cleanUrl: String,
+            exactChapterMatch: Pair<Book, Int>?,
+            withoutPageChapterMatch: Pair<Book, Int>?,
+            sourceUrlMatch: Book?,
+            allBooks: List<Book>,
+        ): Pair<Book?, Int?> {
+            if (exactChapterMatch != null) return exactChapterMatch.first to exactChapterMatch.second
+            if (withoutPageChapterMatch != null) return withoutPageChapterMatch.first to withoutPageChapterMatch.second
+            if (sourceUrlMatch != null) return sourceUrlMatch to null
+            val storyKey = SiteRules.chapterStoryKey(cleanUrl)
+            val matchedByStoryKey = allBooks.firstOrNull { book ->
+                book.sourceUrl.startsWith("http") && SiteRules.chapterStoryKey(book.sourceUrl) == storyKey
+            }
+            return matchedByStoryKey to null
+        }
+    }
 
     private data class PendingDomUpdate(
         val idx: Int,
@@ -363,12 +396,42 @@ class RealWebPageBridge(
             }
 
             val cleanUrl = SiteRules.cleanUrl(url)
-            val existingMatch = withContext(Dispatchers.IO) { db.findBookByChapterUrl(cleanUrl) }
-            val bookId = existingMatch?.first?.id
+            val (matchedBook, matchedChapterIdx) = withContext(Dispatchers.IO) {
+                val exactMatch = db.findBookByChapterUrl(cleanUrl)
+                val withoutPageMatch = if (exactMatch == null) {
+                    stripPageQueryParam(cleanUrl)?.let { db.findBookByChapterUrl(it) }
+                } else {
+                    null
+                }
+                val storyKey = SiteRules.chapterStoryKey(cleanUrl)
+                val sourceMatch = if (exactMatch == null && withoutPageMatch == null) {
+                    db.findBookBySourceUrl(storyKey)
+                } else {
+                    null
+                }
+                val allBooks = if (exactMatch == null && withoutPageMatch == null && sourceMatch == null) {
+                    db.listBooks()
+                } else {
+                    emptyList()
+                }
+                resolveBookForInlineUrl(
+                    cleanUrl = cleanUrl,
+                    exactChapterMatch = exactMatch,
+                    withoutPageChapterMatch = withoutPageMatch,
+                    sourceUrlMatch = sourceMatch,
+                    allBooks = allBooks,
+                )
+            }
+            val bookId = matchedBook?.id
+            val chapterScopedTerms = if (bookId != null && matchedChapterIdx != null) {
+                withContext(Dispatchers.IO) { db.getChapterScopedTerms(bookId, matchedChapterIdx) }
+            } else {
+                emptyList()
+            }
             val cachedMap = withContext(Dispatchers.IO) {
                 val webMap = db.getWebInlineTranslations(cleanUrl).toMutableMap()
-                existingMatch?.let { (book, chIdx) ->
-                    db.loadChapterContent(book.id, chIdx)?.blocks
+                if (matchedBook != null && matchedChapterIdx != null) {
+                    db.loadChapterContent(matchedBook.id, matchedChapterIdx)?.blocks
                         ?.filterIsInstance<ContentBlock.Text>()
                         ?.forEach { blk ->
                             if (!blk.translation.isNullOrBlank() && blk.original.isNotBlank()) {
@@ -409,6 +472,7 @@ class RealWebPageBridge(
                     sessionId = sessionId,
                     cleanUrl = cleanUrl,
                     bookId = bookId,
+                    extraTerms = chapterScopedTerms,
                     items = uncachedItems,
                     startIndex = firstVisibleIndex,
                     js = js,
@@ -471,6 +535,7 @@ class RealWebPageBridge(
                         sessionId = sessionId,
                         cleanUrl = cleanUrl,
                         bookId = bookId,
+                        extraTerms = chapterScopedTerms,
                         items = toTranslate,
                         startIndex = toTranslate.first().first,
                         js = js,
@@ -495,6 +560,7 @@ class RealWebPageBridge(
         sessionId: Long,
         cleanUrl: String,
         bookId: String?,
+        extraTerms: List<GlossaryEntry>,
         items: List<Pair<Int, String>>,
         startIndex: Int,
         js: JsEvaluator,
@@ -561,6 +627,7 @@ class RealWebPageBridge(
                 items = items,
                 bookId = bookId,
                 startIndex = startIndex,
+                extraTerms = extraTerms,
             ).collect { ev ->
                 when (ev) {
                     is TranslationEvent.Preview -> {

@@ -1,6 +1,8 @@
 package com.yiyue.reader.backend.translator
 
 import com.yiyue.reader.ui.theme.ChineseTypesetter
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -122,6 +124,18 @@ class LlmAndTypesetterTest {
         // 429 / 503 限流与服务端抖动归类为 LlmTransientException
         assertTrue(client.classifyHttpError(429, "Rate limit exceeded") is LlmTransientException)
         assertTrue(client.classifyHttpError(503, "Service temporarily unavailable") is LlmTransientException)
+    }
+
+    @Test
+    fun isTimeoutError_detectsSocketAndWrappedTimeoutsWithoutFalsePositives() {
+        assertTrue(client.isTimeoutError(SocketTimeoutException("Read timed out")))
+        assertTrue(client.isTimeoutError(InterruptedIOException("timeout")))
+        assertTrue(client.isTimeoutError(LlmTransientException("网络错误：timeout", SocketTimeoutException("read timeout"))))
+        assertTrue(client.isTimeoutError(LlmTransientException("请求超时")))
+
+        assertFalse(client.isTimeoutError(LlmTransientException("接口暂时不可用 (429)：Rate limit exceeded")))
+        assertFalse(client.isTimeoutError(LlmFatalException("鉴权失败")))
+        assertFalse(client.isTimeoutError(null))
     }
 
     @Test

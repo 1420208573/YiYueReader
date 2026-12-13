@@ -133,7 +133,7 @@ class BatchTranslationWorker(
                     )
                 }
 
-                // 若开启了开翻前预读，后台锁屏队列静默提取本章语境俚语作为本章临时参考（若本书尚无世界观则自动初始化），不阻塞无人值守任务
+                // 若开启了开翻前预读，后台锁屏队列静默提取本章专业术语/特色用语作为仅本章生效的临时参考（不写入全书词典）；若本书尚无世界观则自动初始化供全书共享
                 val autoExtraTerms = if (AppContainer.settings.settings.value.translation.preReadIdiomsBeforeTranslate) {
                     runCatching {
                         val preRes = AppContainer.glossary.preReadChapter(record.job.bookId, chIdx, forceRefresh = false)

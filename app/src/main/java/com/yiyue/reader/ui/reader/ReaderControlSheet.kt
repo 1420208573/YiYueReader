@@ -133,7 +133,7 @@ internal fun ReaderControlSheet(
                 ) { Text("下一章") }
             }
 
-            // 第一步语境预读快捷栏：手动预读本章黑话俚语/世界观增量 + 新章自动预读开关
+            // 第一步语境预读快捷栏：手动预读本章专业术语/特色用语/世界观增量 + 新章自动预读开关
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -147,7 +147,7 @@ internal fun ReaderControlSheet(
                     Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = palette.accent)
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (isPreReading) "预读提取中…" else "预读本章黑话与设定",
+                        text = if (isPreReading) "预读提取中…" else "预读本章术语与设定",
                         fontSize = 12.sp,
                         maxLines = 1,
                     )

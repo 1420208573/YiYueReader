@@ -103,6 +103,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
@@ -159,6 +162,17 @@ fun ReaderScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val volumeDispatcher = LocalVolumeKeyDispatcher.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.onReturnFromGlossary()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var showControls by remember { mutableStateOf(false) }
     var actionTargetBlock by remember { mutableStateOf<ContentBlock.Text?>(null) }
@@ -671,7 +685,7 @@ fun ReaderScreen(
                             color = palette.accent,
                         )
                         Text(
-                            text = "AI 正在预读本章黑话俚语与设定…",
+                            text = "AI 正在预读本章专业术语与设定…",
                             fontSize = 12.sp,
                             color = palette.textPrimary,
                         )
@@ -784,8 +798,8 @@ fun ReaderScreen(
                             Icon(YiYueIcons.BookmarkAdd, "收入书架", tint = palette.accent)
                         }
                     }
-                    IconButton(onClick = { showControls = false; onOpenGlossary(bookId) }) {
-                        Icon(YiYueIcons.Book, "角色词典", tint = palette.textPrimary)
+                    IconButton(onClick = { showControls = false; vm.onNavigateToGlossary(); onOpenGlossary(bookId) }) {
+                        Icon(YiYueIcons.Book, "世界观与词典", tint = palette.textPrimary)
                     }
                     IconButton(onClick = { showControls = false; onOpenDetail(bookId) }) {
                         Icon(Icons.AutoMirrored.Rounded.List, "章节目录", tint = palette.textPrimary)
@@ -986,15 +1000,15 @@ fun ReaderScreen(
         )
     }
 
-    // 新章开翻前「第一步：黑话/俚语/双关语与世界观生长增量」审校确认弹窗
+    // 新章开翻前「第一步：专业术语/俚语双关与世界观生长增量」审校确认弹窗
     uiState.preReadResult?.let { preResult ->
         PreReadConfirmDialog(
             result = preResult,
             hasExistingWorldview = !uiState.book?.worldviewNote.isNullOrBlank(),
-            onConfirm = { selectedTerms, saveToBookGlossary, applyDelta, editedDelta ->
+            onConfirm = { bookTerms, chapterTerms, applyDelta, editedDelta ->
                 vm.confirmPreRead(
-                    selectedTerms = selectedTerms,
-                    saveToBookGlossary = saveToBookGlossary,
+                    bookGlossaryTerms = bookTerms,
+                    chapterOnlyTerms = chapterTerms,
                     applyWorldviewDelta = applyDelta,
                     editedWorldviewDelta = editedDelta,
                 )

@@ -433,8 +433,8 @@ fun SettingsScreen() {
                         HorizontalDivider(color = palette.divider)
 
                         SettingSwitchRow(
-                            title = "新章开翻前 AI 预读俚语与黑话",
-                            subtitle = "先通读全章提取非字面俚语/双关/设定词（如 too blue=筋疲力竭），勾选确认后再正式精翻",
+                            title = "新章开翻前 AI 预读术语与特色用语",
+                            subtitle = "先通读全章提取非字面俚语/双关/专业术语（如 too blue=筋疲力竭），默认仅本章生效，可按需存入本书词典",
                             checked = settings.translation.preReadIdiomsBeforeTranslate,
                             onCheckedChange = { v ->
                                 vm.updateSettings {

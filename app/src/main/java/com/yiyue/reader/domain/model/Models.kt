@@ -127,11 +127,15 @@ enum class GlossaryCategory(val label: String) {
     CHARACTER("人物"),
     PLACE("地名"),
     IDIOM("俚语/双关"),
-    WORLDVIEW("世界观黑话"),
+    WORLDVIEW("专业术语"),
     SKILL("技能招式"),
     ORGANIZATION("组织势力"),
     ITEM("物品"),
-    OTHER("其他"),
+    OTHER("其他");
+
+    /** 专业术语与俚语/双关默认仅在当前章节生效，用户可手动选择「存入本书词典」以跨章复用 */
+    val defaultsToChapterScope: Boolean
+        get() = this == WORLDVIEW || this == IDIOM
 }
 
 enum class Gender(val label: String) { MALE("男"), FEMALE("女"), UNKNOWN("未知") }
@@ -148,7 +152,7 @@ data class GlossaryEntry(
     val autoAdded: Boolean = false,
 )
 
-/** 「开翻前 AI 扫描前几章」得到的待确认词条 */
+/** 「开翻前 AI 扫描」得到的待确认词条 */
 data class GlossaryCandidate(
     val original: String,
     val suggestedTranslation: String,
@@ -156,6 +160,14 @@ data class GlossaryCandidate(
     val gender: Gender?,
     val occurrences: Int,
     val evidence: String,
+)
+
+/** AI 词典与世界观扫描的实时阶段反馈 */
+data class GlossaryScanProgress(
+    val stage: String,
+    val detail: String = "",
+    val completedSteps: Int = 0,
+    val totalSteps: Int = 0,
 )
 
 /** 新章节开翻前「第一步：AI 全章预读提取」识别出的非字面俚语、双关语或特定世界观语境词 */

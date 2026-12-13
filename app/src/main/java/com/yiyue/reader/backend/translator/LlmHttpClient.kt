@@ -5,6 +5,8 @@ import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ConnectionTestResult
 import com.yiyue.reader.domain.model.TranslationPrefs
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -28,7 +30,7 @@ import org.json.JSONObject
 
 class LlmRefusalException(message: String) : Exception(message)
 class LlmFatalException(message: String) : Exception(message)
-class LlmTransientException(message: String) : Exception(message)
+class LlmTransientException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 data class LlmCompletionResult(
     val text: String,
@@ -147,15 +149,42 @@ class LlmHttpClient {
         ).text
     }
 
+    private fun clientForReadTimeout(readTimeoutSec: Int?): OkHttpClient {
+        if (readTimeoutSec == null) return client
+        return SharedHttpClient.derived {
+            connectTimeout(15, TimeUnit.SECONDS)
+            writeTimeout(25, TimeUnit.SECONDS)
+            readTimeout(readTimeoutSec.coerceIn(10, 120).toLong(), TimeUnit.SECONDS)
+        }
+    }
+
+    internal fun isTimeoutError(err: Throwable?): Boolean {
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is SocketTimeoutException || cur is InterruptedIOException) return true
+            val msg = cur.message.orEmpty().lowercase()
+            if ("timeout" in msg || "timed out" in msg || "超时" in msg) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
     /**
-     * 带「主力重试 + 备用兜底接口自动接管」的 JSON/结构化调用：
-     * 解决推理模型思考 token 耗尽返回空串、网络抖动或敏感文本触发主力审查的问题。
+     * 带「主力快速重试 + 超时直切备用兜底 + 可选流式进度回调」的 JSON/结构化调用：
+     * 1. 支持按任务自定义读超时（如扫描/预读使用更紧凑的超时避免长时间干等）；
+     * 2. 超时不再在同接口上盲目重复等待第二个完整超时周期，若已配置备用接口直接切换；
+     * 3. 启用流式时实时上报思考与已接收字数，遇到不支持 SSE 的代理自动降级非流式。
      */
     suspend fun completeJsonWithFailover(
         prefs: TranslationPrefs,
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int? = null,
+        readTimeoutSec: Int? = null,
+        preferStreaming: Boolean = false,
+        onStatus: ((String) -> Unit)? = null,
     ): String {
         val candidates = buildList {
             if (prefs.primary.hasKey && prefs.primary.model.isNotBlank()) add(prefs.primary)
@@ -165,29 +194,86 @@ class LlmHttpClient {
             throw LlmFatalException("请先在「任务与设置」中填写并保存主力接口 API Key")
         }
 
+        val effectiveClient = clientForReadTimeout(readTimeoutSec)
+        val useStream = preferStreaming && prefs.stream
         var lastErr: Exception? = null
         for ((cfgIdx, cfg) in candidates.withIndex()) {
+            val hasNextCandidate = cfgIdx + 1 < candidates.size
             val maxTries = if (cfgIdx == 0) 2 else 1
             for (attempt in 0 until maxTries) {
                 try {
-                    return executeNonStreaming(
-                        config = cfg,
-                        systemPrompt = systemPrompt,
-                        userPrompt = userPrompt,
-                        temperature = 0.15,
-                        maxTokens = maxTokens,
-                    ).text
+                    if (attempt == 0) {
+                        val slotLabel = if (cfgIdx == 0) "主力接口" else "备用接口"
+                        onStatus?.invoke("正在连接$slotLabel（${cfg.model.trim()}）…")
+                    }
+                    return if (useStream) {
+                        var lastStatusAt = 0L
+                        try {
+                            executeStreaming(
+                                config = cfg,
+                                systemPrompt = systemPrompt,
+                                userPrompt = userPrompt,
+                                temperature = 0.15,
+                                httpClient = effectiveClient,
+                                onThinking = {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastStatusAt >= 500L) {
+                                        lastStatusAt = now
+                                        onStatus?.invoke("AI 正在思考分析…")
+                                    }
+                                },
+                                onPreview = { preview ->
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastStatusAt >= 300L) {
+                                        lastStatusAt = now
+                                        onStatus?.invoke("AI 正在生成结果（已接收 ${preview.length} 字）…")
+                                    }
+                                },
+                            ).text
+                        } catch (_: FallbackToNonStreamException) {
+                            executeNonStreaming(
+                                config = cfg,
+                                systemPrompt = systemPrompt,
+                                userPrompt = userPrompt,
+                                temperature = 0.15,
+                                maxTokens = maxTokens,
+                                httpClient = effectiveClient,
+                            ).text
+                        }
+                    } else {
+                        executeNonStreaming(
+                            config = cfg,
+                            systemPrompt = systemPrompt,
+                            userPrompt = userPrompt,
+                            temperature = 0.15,
+                            maxTokens = maxTokens,
+                            httpClient = effectiveClient,
+                        ).text
+                    }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (fatal: LlmFatalException) {
                     lastErr = fatal
+                    if (hasNextCandidate) onStatus?.invoke("主力接口不可用，正在切换备用接口…")
                     break
                 } catch (refusal: LlmRefusalException) {
                     lastErr = refusal
+                    if (hasNextCandidate) onStatus?.invoke("触发内容过滤，正在切换备用接口…")
                     break
                 } catch (transient: Exception) {
                     lastErr = transient
-                    if (attempt + 1 < maxTries) delay(600L)
+                    if (isTimeoutError(transient)) {
+                        if (hasNextCandidate) {
+                            onStatus?.invoke("主力接口响应超时，正在切换备用接口…")
+                        }
+                        break
+                    }
+                    if (attempt + 1 < maxTries) {
+                        onStatus?.invoke("接口短暂波动，正在快速重试…")
+                        delay(500L)
+                    } else if (hasNextCandidate) {
+                        onStatus?.invoke("主力接口重试未成功，正在切换备用接口…")
+                    }
                 }
             }
         }
@@ -223,6 +309,7 @@ class LlmHttpClient {
         userPrompt: String,
         temperature: Double,
         maxTokens: Int?,
+        httpClient: OkHttpClient = client,
     ): LlmCompletionResult = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
             put("model", config.model.trim())
@@ -244,7 +331,7 @@ class LlmHttpClient {
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        client.newCall(req).awaitExecute().use { resp ->
+        httpClient.newCall(req).awaitExecute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw classifyHttpError(resp.code, parseErrorMessage(raw, resp.code))
@@ -299,10 +386,13 @@ class LlmHttpClient {
         systemPrompt: String,
         userPrompt: String,
         onPreview: suspend (String) -> Unit,
+        temperature: Double = 0.3,
+        httpClient: OkHttpClient = client,
+        onThinking: (suspend () -> Unit)? = null,
     ): LlmCompletionResult {
         val payload = JSONObject().apply {
             put("model", config.model.trim())
-            put("temperature", 0.3)
+            put("temperature", temperature)
             put("stream", true)
             put(
                 "messages",
@@ -320,7 +410,7 @@ class LlmHttpClient {
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        val call = client.newCall(req)
+        val call = httpClient.newCall(req)
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) call.cancel()
         }
@@ -425,8 +515,13 @@ class LlmHttpClient {
                                 if (cleanedPreview.isNotEmpty()) {
                                     lastEmitAt = now
                                     onPreview(cleanedPreview)
+                                } else if (onThinking != null) {
+                                    onThinking()
                                 }
                             }
+                        } else if (onThinking != null) {
+                            val reasoning = extractMessageText(delta?.opt("reasoning_content"))
+                            if (reasoning.isNotEmpty()) onThinking()
                         }
                         val reason = choice.optString("finish_reason", "")
                         if (reason.isNotEmpty() && reason != "null") finishReason = reason
@@ -439,7 +534,12 @@ class LlmHttpClient {
                 if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
                     throw LlmRefusalException("触发内容审查过滤 ($finishReason)")
                 }
-                if (resultText.isEmpty()) throw LlmRefusalException("流式返回空译文")
+                if (resultText.isEmpty()) {
+                    if (finishReason == "length") {
+                        throw LlmTransientException("模型思考长度超限导致输出为空，正在自动重试")
+                    }
+                    throw LlmRefusalException("流式返回空译文")
+                }
                 if (isRefusalReply(userPrompt, resultText)) {
                     throw LlmRefusalException("模型拒绝翻译：$resultText")
                 }
@@ -469,7 +569,7 @@ class LlmHttpClient {
         enqueue(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isActive) cont.resumeWithException(LlmTransientException("网络错误：${e.message}"))
+                    if (cont.isActive) cont.resumeWithException(LlmTransientException("网络错误：${e.message}", e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {

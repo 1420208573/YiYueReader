@@ -15,6 +15,7 @@ import com.yiyue.reader.domain.model.ExportOptions
 import com.yiyue.reader.domain.model.ExportResult
 import com.yiyue.reader.domain.model.GlossaryCandidate
 import com.yiyue.reader.domain.model.GlossaryEntry
+import com.yiyue.reader.domain.model.GlossaryScanProgress
 import com.yiyue.reader.domain.model.PageAnalysis
 import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.ReaderTarget
@@ -84,12 +85,13 @@ interface TranslationEngine {
         forceRetranslateTerms: List<String> = emptyList(),
     ): Flow<TranslationEvent>
 
-    /** 单独重翻一段；forceBackup=true 时强制使用备用接口 */
+    /** 单独重翻一段；forceBackup=true 时强制使用备用接口；extraTerms 用于保持本章生效的专业术语 */
     fun retranslateParagraph(
         bookId: String,
         chapterIndex: Int,
         paragraphIndex: Int,
         forceBackup: Boolean,
+        extraTerms: List<GlossaryEntry> = emptyList(),
     ): Flow<TranslationEvent>
 
     /** 阅读进度回报（0~1）。后端在超过约 70% 时静默预翻下一章 */
@@ -102,13 +104,25 @@ interface GlossaryRepository {
     suspend fun upsert(entry: GlossaryEntry)
     suspend fun delete(entryId: String)
 
-    /** AI 扫描前几章，列出主要角色 / 名词及建议译名，供用户确认 */
-    suspend fun scanCandidates(bookId: String, chapterCount: Int = 3): List<GlossaryCandidate>
+    /** AI 扫描章节，列出主要角色 / 专有名词 / 专业术语及建议译名，支持阶段进度回调 */
+    suspend fun scanCandidates(
+        bookId: String,
+        chapterCount: Int = 3,
+        onProgress: ((GlossaryScanProgress) -> Unit)? = null,
+    ): List<GlossaryCandidate>
     suspend fun acceptCandidates(bookId: String, candidates: List<GlossaryCandidate>)
 
-    /** 第一步（预读提取）：通读单章全文，提取非字面俚语、双关语、特定设定词及世界观增量建议 */
+    /** 仅在指定章节生效的临时专业术语/特色用语（不污染全书词典，支持手动一键提升为全书词条） */
+    fun observeChapterTerms(bookId: String, chapterIndex: Int): Flow<List<GlossaryEntry>>
+    suspend fun getChapterTerms(bookId: String, chapterIndex: Int): List<GlossaryEntry>
+    suspend fun saveChapterTerms(bookId: String, chapterIndex: Int, terms: List<GlossaryEntry>)
+    suspend fun deleteChapterTerm(bookId: String, chapterIndex: Int, original: String)
+    suspend fun promoteChapterTermToBookGlossary(bookId: String, chapterIndex: Int, entry: GlossaryEntry)
+
+    /** 第一步（预读提取）：通读单章全文，提取非字面俚语、双关语、专业术语及世界观增量建议 */
     suspend fun preReadChapter(bookId: String, chapterIndex: Int, forceRefresh: Boolean = false): ChapterPreReadResult
     suspend fun acceptPreReadTerms(bookId: String, terms: List<PreReadTermCandidate>)
+    suspend fun markChapterPreReadReviewed(bookId: String, chapterIndex: Int)
 
     /** 本书《世界观、人物口吻与基调设定集》：AI 扫描生成 / 随章节浓缩生长（控长 <= 650字）/ 手动编辑保存 */
     suspend fun generateOrRefreshWorldview(bookId: String, chapterCount: Int = 3): String

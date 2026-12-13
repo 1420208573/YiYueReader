@@ -114,6 +114,62 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         const val T_WEB_CACHE = "web_trans_cache"
         const val T_PREREAD = "pre_read_cache"
         const val T_META = "app_meta"
+        private const val CHAPTER_TERMS_KEY_PREFIX = "chapter_terms:"
+
+        internal fun chapterTermsMetaKey(bookId: String, chapterIndex: Int): String =
+            "$CHAPTER_TERMS_KEY_PREFIX$bookId:$chapterIndex"
+
+        internal fun encodeChapterTermsJson(terms: List<GlossaryEntry>): String {
+            val arr = JSONArray()
+            for (t in terms) {
+                val orig = t.original.trim()
+                val trans = t.translation.trim()
+                if (orig.isEmpty() || trans.isEmpty()) continue
+                arr.put(
+                    JSONObject().apply {
+                        put("id", t.id)
+                        put("original", orig)
+                        put("translation", trans)
+                        put("category", t.category.name)
+                        if (t.gender != null) put("gender", t.gender.name)
+                        if (t.note.isNotBlank()) put("note", t.note.trim())
+                    },
+                )
+            }
+            return arr.toString()
+        }
+
+        internal fun decodeChapterTermsJson(bookId: String, rawJson: String?): List<GlossaryEntry> {
+            if (rawJson.isNullOrBlank()) return emptyList()
+            val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return emptyList()
+            val seen = mutableSetOf<String>()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val orig = obj.optString("original", "").trim()
+                    val trans = obj.optString("translation", "").trim()
+                    if (orig.isEmpty() || trans.isEmpty() || !seen.add(orig.lowercase())) continue
+                    val cat = runCatching {
+                        GlossaryCategory.valueOf(obj.optString("category", GlossaryCategory.WORLDVIEW.name).uppercase())
+                    }.getOrDefault(GlossaryCategory.WORLDVIEW)
+                    val gender = obj.optNullableString("gender")?.let { g ->
+                        runCatching { Gender.valueOf(g.uppercase()) }.getOrNull()
+                    }
+                    add(
+                        GlossaryEntry(
+                            id = obj.optString("id", "").ifBlank { "ch-${UUID.randomUUID()}" },
+                            bookId = bookId,
+                            original = orig,
+                            translation = trans,
+                            category = cat,
+                            gender = gender,
+                            note = obj.optString("note", "").trim(),
+                            autoAdded = false,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     private data class BlockUndoEntry(
@@ -1289,6 +1345,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.delete(T_BOOKS, "id = ?", arrayOf(bookId))
             db.delete(T_BATCH, "book_id = ?", arrayOf(bookId))
             db.delete(T_USAGE, "book_id = ?", arrayOf(bookId))
+            db.delete(T_META, "meta_key LIKE ?", arrayOf("$CHAPTER_TERMS_KEY_PREFIX$bookId:%"))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1369,6 +1426,17 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     ),
                 )
             }
+        }
+        return out
+    }
+
+    fun listFetchedChapterIndices(bookId: String): Set<Int> {
+        val out = LinkedHashSet<Int>()
+        readableDatabase.rawQuery(
+            "SELECT chapter_index FROM $T_CHAPTERS WHERE book_id = ? AND fetched = 1 ORDER BY chapter_index ASC",
+            arrayOf(bookId),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getInt(0))
         }
         return out
     }
@@ -1956,8 +2024,216 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         notifyChanged(T_GLOSSARY)
     }
 
+    /** 单事务批量写入词典词条，消除逐条事务 fsync 与多次 UI 重组 */
+    fun upsertGlossaryBatch(entries: List<GlossaryEntry>) {
+        if (entries.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val existingByBook = HashMap<String, MutableMap<String, GlossaryEntry>>()
+            for (entry in entries) {
+                val cleanOrig = entry.original.trim()
+                val cleanTrans = entry.translation.trim()
+                if (cleanOrig.isEmpty() || cleanTrans.isEmpty()) continue
+                val existingMap = existingByBook.getOrPut(entry.bookId) {
+                    val map = HashMap<String, GlossaryEntry>()
+                    db.rawQuery(
+                        "SELECT * FROM $T_GLOSSARY WHERE book_id = ?",
+                        arrayOf(entry.bookId),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val row = c.readGlossary()
+                            map[row.original.lowercase()] = row
+                        }
+                    }
+                    map
+                }
+                val lower = cleanOrig.lowercase()
+                val prev = existingMap[lower]
+                val idToUse = prev?.id ?: entry.id
+                val mergedGender = entry.gender ?: prev?.gender
+                val mergedNote = entry.note.ifBlank { prev?.note.orEmpty() }
+                db.insertWithOnConflict(
+                    T_GLOSSARY,
+                    null,
+                    ContentValues().apply {
+                        put("id", idToUse)
+                        put("book_id", entry.bookId)
+                        put("original", cleanOrig)
+                        put("translation", cleanTrans)
+                        put("category", entry.category.name)
+                        if (mergedGender != null) put("gender", mergedGender.name) else putNull("gender")
+                        put("note", mergedNote)
+                        put("auto_added", if (entry.autoAdded) 1 else 0)
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                existingMap[lower] = entry.copy(
+                    id = idToUse,
+                    original = cleanOrig,
+                    translation = cleanTrans,
+                    gender = mergedGender,
+                    note = mergedNote,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_GLOSSARY)
+    }
+
     fun deleteGlossary(entryId: String) {
         writableDatabase.delete(T_GLOSSARY, "id = ?", arrayOf(entryId))
+        notifyChanged(T_GLOSSARY)
+    }
+
+    // ==================== 仅当前章节生效的临时专业术语（复用 app_meta，保持 DB v8 零迁移兼容） ====================
+
+    fun getChapterScopedTerms(bookId: String, chapterIndex: Int): List<GlossaryEntry> {
+        val key = chapterTermsMetaKey(bookId, chapterIndex)
+        readableDatabase.rawQuery(
+            "SELECT meta_val FROM $T_META WHERE meta_key = ? LIMIT 1",
+            arrayOf(key),
+        ).use { c ->
+            if (!c.moveToFirst()) return emptyList()
+            return decodeChapterTermsJson(bookId, c.getString(0))
+        }
+    }
+
+    fun saveChapterScopedTerms(bookId: String, chapterIndex: Int, newTerms: List<GlossaryEntry>) {
+        val validIncoming = newTerms.mapNotNull { t ->
+            val orig = t.original.trim()
+            val trans = t.translation.trim()
+            if (orig.isEmpty() || trans.isEmpty()) null
+            else t.copy(bookId = bookId, original = orig, translation = trans, note = t.note.trim())
+        }
+        if (validIncoming.isEmpty()) return
+        val key = chapterTermsMetaKey(bookId, chapterIndex)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = db.rawQuery(
+                "SELECT meta_val FROM $T_META WHERE meta_key = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                if (c.moveToFirst()) decodeChapterTermsJson(bookId, c.getString(0)) else emptyList()
+            }
+            val merged = (validIncoming + current).distinctBy { it.original.lowercase() }
+            db.insertWithOnConflict(
+                T_META,
+                null,
+                ContentValues().apply {
+                    put("meta_key", key)
+                    put("meta_val", encodeChapterTermsJson(merged))
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_GLOSSARY)
+    }
+
+    fun deleteChapterScopedTerm(bookId: String, chapterIndex: Int, original: String) {
+        val cleanOrig = original.trim()
+        if (cleanOrig.isEmpty()) return
+        val key = chapterTermsMetaKey(bookId, chapterIndex)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = db.rawQuery(
+                "SELECT meta_val FROM $T_META WHERE meta_key = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                if (c.moveToFirst()) decodeChapterTermsJson(bookId, c.getString(0)) else emptyList()
+            }
+            val remaining = current.filterNot { it.original.equals(cleanOrig, ignoreCase = true) }
+            if (remaining.isEmpty()) {
+                db.delete(T_META, "meta_key = ?", arrayOf(key))
+            } else {
+                db.insertWithOnConflict(
+                    T_META,
+                    null,
+                    ContentValues().apply {
+                        put("meta_key", key)
+                        put("meta_val", encodeChapterTermsJson(remaining))
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(T_GLOSSARY)
+    }
+
+    fun promoteChapterTermToBookGlossary(bookId: String, chapterIndex: Int, entry: GlossaryEntry) {
+        val cleanOrig = entry.original.trim()
+        val cleanTrans = entry.translation.trim()
+        if (cleanOrig.isEmpty() || cleanTrans.isEmpty()) return
+        val key = chapterTermsMetaKey(bookId, chapterIndex)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var existingId: String? = null
+            var existingGender: Gender? = null
+            var existingNote = ""
+            db.rawQuery(
+                "SELECT id, gender, note FROM $T_GLOSSARY WHERE book_id = ? AND LOWER(original) = LOWER(?) LIMIT 1",
+                arrayOf(bookId, cleanOrig),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    existingId = c.getString(0)
+                    existingGender = c.getString(1)?.let { g -> runCatching { Gender.valueOf(g) }.getOrNull() }
+                    existingNote = c.getString(2) ?: ""
+                }
+            }
+            val idToUse = existingId ?: UUID.randomUUID().toString()
+            val mergedGender = entry.gender ?: existingGender
+            val mergedNote = entry.note.trim().ifBlank { existingNote }
+            db.insertWithOnConflict(
+                T_GLOSSARY,
+                null,
+                ContentValues().apply {
+                    put("id", idToUse)
+                    put("book_id", bookId)
+                    put("original", cleanOrig)
+                    put("translation", cleanTrans)
+                    put("category", entry.category.name)
+                    if (mergedGender != null) put("gender", mergedGender.name) else putNull("gender")
+                    put("note", mergedNote)
+                    put("auto_added", 0)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+
+            val current = db.rawQuery(
+                "SELECT meta_val FROM $T_META WHERE meta_key = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                if (c.moveToFirst()) decodeChapterTermsJson(bookId, c.getString(0)) else emptyList()
+            }
+            val remaining = current.filterNot { it.original.equals(cleanOrig, ignoreCase = true) }
+            if (remaining.isEmpty()) {
+                db.delete(T_META, "meta_key = ?", arrayOf(key))
+            } else {
+                db.insertWithOnConflict(
+                    T_META,
+                    null,
+                    ContentValues().apply {
+                        put("meta_key", key)
+                        put("meta_val", encodeChapterTermsJson(remaining))
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         notifyChanged(T_GLOSSARY)
     }
 
@@ -2002,31 +2278,47 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     fun savePreReadCache(bookId: String, chapterIndex: Int, result: ChapterPreReadResult) {
-        val arr = JSONArray()
-        result.terms.forEach { t ->
-            arr.put(
-                JSONObject().apply {
-                    put("original", t.original)
-                    put("contextualMeaning", t.contextualMeaning)
-                    if (t.literalTrap.isNotEmpty()) put("literalTrap", t.literalTrap)
-                    if (t.explanation.isNotEmpty()) put("explanation", t.explanation)
-                    put("category", t.category.name)
-                    if (t.sampleQuote.isNotEmpty()) put("sampleQuote", t.sampleQuote)
-                },
-            )
+        savePreReadCacheBatch(bookId, mapOf(chapterIndex to result))
+    }
+
+    /** 单事务批量写入多章预读覆盖缓存，避免逐章 fsync */
+    fun savePreReadCacheBatch(bookId: String, entries: Map<Int, ChapterPreReadResult>) {
+        if (entries.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for ((chapterIndex, result) in entries) {
+                val arr = JSONArray()
+                result.terms.forEach { t ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("original", t.original)
+                            put("contextualMeaning", t.contextualMeaning)
+                            if (t.literalTrap.isNotEmpty()) put("literalTrap", t.literalTrap)
+                            if (t.explanation.isNotEmpty()) put("explanation", t.explanation)
+                            put("category", t.category.name)
+                            if (t.sampleQuote.isNotEmpty()) put("sampleQuote", t.sampleQuote)
+                        },
+                    )
+                }
+                db.insertWithOnConflict(
+                    T_PREREAD,
+                    null,
+                    ContentValues().apply {
+                        put("book_id", bookId)
+                        put("chapter_index", chapterIndex)
+                        put("terms_json", arr.toString())
+                        put("worldview_delta", result.worldviewDelta)
+                        put("updated_at", now)
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        writableDatabase.insertWithOnConflict(
-            T_PREREAD,
-            null,
-            ContentValues().apply {
-                put("book_id", bookId)
-                put("chapter_index", chapterIndex)
-                put("terms_json", arr.toString())
-                put("worldview_delta", result.worldviewDelta)
-                put("updated_at", System.currentTimeMillis())
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
     }
 
     fun clearPreReadWorldviewDelta(bookId: String) {

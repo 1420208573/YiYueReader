@@ -39,6 +39,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -53,7 +54,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,11 +76,18 @@ import com.yiyue.reader.domain.model.Gender
 import com.yiyue.reader.domain.model.GlossaryCandidate
 import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
+import com.yiyue.reader.domain.model.GlossaryScanProgress
 import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
 import com.yiyue.reader.ui.theme.YiYueIcons
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,9 +105,18 @@ fun GlossaryScreen(
 
     val book by AppContainer.bookshelf.observeBook(bookId).collectAsStateWithLifecycle(initialValue = null)
     val entries by AppContainer.glossary.observeEntries(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val currentChapterIndex = (book?.readingChapterIndex ?: 0).coerceAtLeast(0)
+    val chapterTermsFlow = remember(bookId, currentChapterIndex) {
+        AppContainer.glossary.observeChapterTerms(bookId, currentChapterIndex)
+    }
+    val chapterTerms by chapterTermsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var selectedCategory by remember { mutableStateOf<GlossaryCategory?>(null) }
     var isScanning by remember { mutableStateOf(false) }
+    var scanJob by remember { mutableStateOf<Job?>(null) }
+    val scanProgressFlow = remember { MutableStateFlow<GlossaryScanProgress?>(null) }
+    val scanProgress by scanProgressFlow.collectAsStateWithLifecycle()
+    var scanElapsedSec by remember { mutableIntStateOf(0) }
     var isGeneratingWorldview by remember { mutableStateOf(false) }
     var worldviewExpanded by remember { mutableStateOf(false) }
     var showWorldviewEditor by remember { mutableStateOf(false) }
@@ -107,6 +126,18 @@ fun GlossaryScreen(
     var isApplyingRename by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isScanning) {
+        if (isScanning) {
+            scanElapsedSec = 0
+            while (true) {
+                delay(1000L)
+                scanElapsedSec += 1
+            }
+        } else {
+            scanElapsedSec = 0
+        }
+    }
 
     val filtered = remember(entries, selectedCategory) {
         entries.filter { selectedCategory == null || it.category == selectedCategory }
@@ -169,26 +200,46 @@ fun GlossaryScreen(
                 Button(
                     onClick = {
                         if (isScanning) return@Button
-                        scope.launch {
+                        scanJob?.cancel()
+                        scanJob = scope.launch {
                             isScanning = true
+                            scanProgressFlow.value = GlossaryScanProgress(
+                                stage = "正在准备章节样本",
+                                detail = if (hasInitialSetup) "优先读取当前第 ${currentChapterIndex + 1} 章本地缓存…" else "正在准备前几章与当前章样本…",
+                                completedSteps = 0,
+                                totalSteps = 3,
+                            )
                             try {
                                 val hadWorldviewBefore = !AppContainer.bookshelf.getBookSnapshot(bookId)?.worldviewNote.isNullOrBlank()
-                                val found = AppContainer.glossary.scanCandidates(bookId, 3)
+                                val found = AppContainer.glossary.scanCandidates(
+                                    bookId = bookId,
+                                    chapterCount = 3,
+                                    onProgress = { progress -> scanProgressFlow.value = progress },
+                                )
                                 val hasWorldviewAfter = !AppContainer.bookshelf.getBookSnapshot(bookId)?.worldviewNote.isNullOrBlank()
                                 if (found.isEmpty()) {
                                     val emptyMsg = if (!hadWorldviewBefore && hasWorldviewAfter) {
-                                        "已建立本书世界观设定，未发现新的未入库词条"
+                                        "已建立全书世界观设定，未发现新的未入库词条（当前章免重复预读）"
                                     } else {
-                                        "未发现新的角色或专有名词（可能已全部在词典中）"
+                                        "第 ${currentChapterIndex + 1} 章附近未发现新词条（当前章已同步免重复预读）"
                                     }
-                                    snackbarHostState.showSnackbar(emptyMsg)
+                                    val action = snackbarHostState.showSnackbar(
+                                        message = emptyMsg,
+                                        actionLabel = "返回",
+                                        duration = SnackbarDuration.Short,
+                                    )
+                                    if (action == SnackbarResult.ActionPerformed) onBack()
                                 } else {
                                     scannedCandidates = found
                                 }
+                            } catch (ce: CancellationException) {
+                                throw ce
                             } catch (e: Exception) {
                                 snackbarHostState.showSnackbar("扫描未完成：${e.message ?: "请检查网络或设置中的备用接口"}")
                             } finally {
                                 isScanning = false
+                                scanProgressFlow.value = null
+                                scanJob = null
                             }
                         }
                     },
@@ -206,11 +257,68 @@ fun GlossaryScreen(
                             color = palette.onAccent,
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(if (hasInitialSetup) "AI 正在补充扫描新角色与黑话…" else "AI 正在扫描前几章角色与世界观…")
+                        Text(
+                            if (hasInitialSetup) {
+                                "AI 补充扫描中（${scanElapsedSec}s）…"
+                            } else {
+                                "AI 扫描角色与世界观（${scanElapsedSec}s）…"
+                            },
+                        )
                     } else {
                         Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (hasInitialSetup) "AI 补充扫描新角色与黑话" else "AI 一键扫描前几章角色与世界观")
+                        Text(if (hasInitialSetup) "AI 补充扫描新角色与术语" else "AI 一键扫描前几章角色与世界观")
+                    }
+                }
+
+                if (isScanning) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${scanProgress?.stage ?: "准备中"} · ${scanElapsedSec}s",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary,
+                                )
+                                TextButton(
+                                    onClick = {
+                                        scanJob?.cancel()
+                                        scope.launch { snackbarHostState.showSnackbar("已取消扫描") }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) {
+                                    Text("取消扫描", fontSize = 12.sp, color = palette.quoteBar)
+                                }
+                            }
+                            val detail = scanProgress?.detail.orEmpty()
+                            if (detail.isNotBlank()) {
+                                Text(
+                                    text = detail,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = palette.accent,
+                                trackColor = palette.surfaceVariant,
+                            )
+                        }
                     }
                 }
 
@@ -299,12 +407,32 @@ fun GlossaryScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "🌍 世界观与人物口吻设定集",
-                                    fontSize = 14.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "🌍 世界观与人物口吻设定集",
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = palette.badgeBg,
+                                    ) {
+                                        Text(
+                                            text = "全书生效",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.badgeFg,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
                                     color = palette.surfaceVariant,
@@ -320,7 +448,7 @@ fun GlossaryScreen(
 
                             if (wvText.isEmpty()) {
                                 Text(
-                                    text = "记录本书【世界观背景 + 主角说话口吻 + 行文基调】，每次翻译自动顶在系统提示词最前面，并随后续章节自动浓缩生长，彻底告别机翻感。",
+                                    text = "本书全书通用设定：记录【世界观背景 + 主角说话口吻 + 行文基调】，对全书所有章节的整章翻译、单段重翻、后台批量与网页直译一致生效。",
                                     fontSize = 12.5.sp,
                                     lineHeight = 18.sp,
                                     color = palette.textSecondary,
@@ -393,6 +521,122 @@ fun GlossaryScreen(
                     }
                 }
 
+                // 当前章节生效的临时专业术语（默认仅本章生效，支持手动一键「存入本书词典」跨章复用）
+                if (chapterTerms.isNotEmpty()) {
+                    item(key = "chapter_scoped_terms_card") {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = palette.surface),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "📌 当前章节生效术语（第 ${currentChapterIndex + 1} 章）",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = palette.surfaceVariant,
+                                    ) {
+                                        Text(
+                                            text = "仅本章 · ${chapterTerms.size}条",
+                                            fontSize = 10.5.sp,
+                                            color = palette.textSecondary,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "预读/提取的专业术语默认仅在当前章节生效；如需全书跨章复用，点击右侧「存入词典」。",
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = palette.textSecondary,
+                                )
+                                chapterTerms.forEach { term ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = palette.surfaceVariant.copy(alpha = 0.55f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "${term.original} → ${term.translation}",
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = palette.textPrimary,
+                                                )
+                                                if (term.note.isNotBlank()) {
+                                                    Text(
+                                                        text = term.note,
+                                                        fontSize = 11.sp,
+                                                        color = palette.textSecondary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        withContext(NonCancellable) {
+                                                            AppContainer.glossary.promoteChapterTermToBookGlossary(
+                                                                bookId = bookId,
+                                                                chapterIndex = currentChapterIndex,
+                                                                entry = term,
+                                                            )
+                                                        }
+                                                        snackbarHostState.showSnackbar("已将「${term.original}」存入本书词典（全书跨章生效）")
+                                                    }
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            ) {
+                                                Text("存入词典", fontSize = 11.5.sp, color = palette.accent)
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        AppContainer.glossary.deleteChapterTerm(
+                                                            bookId = bookId,
+                                                            chapterIndex = currentChapterIndex,
+                                                            original = term.original,
+                                                        )
+                                                    }
+                                                },
+                                                modifier = Modifier.size(32.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = YiYueIcons.DeleteOutline,
+                                                    contentDescription = "移除本章术语",
+                                                    tint = palette.textSecondary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (filtered.isEmpty()) {
                     item {
                         Box(
@@ -402,7 +646,7 @@ fun GlossaryScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "暂无词条，可点上方「AI 扫描提取」或开启新章俚语自动预读",
+                                text = "暂无全书词条，可点上方「AI 扫描提取」或开启新章术语自动预读",
                                 fontSize = 13.5.sp,
                                 color = palette.textSecondary,
                             )
@@ -500,16 +744,50 @@ fun GlossaryScreen(
         )
     }
 
-    // AI 预扫描待确认弹窗
+    // AI 预扫描待确认弹窗（专业术语与俚语默认仅当前章生效，可单独切换「存入本书词典」跨章复用）
     scannedCandidates?.let { candidates ->
         CandidateConfirmDialog(
             candidates = candidates,
-            onConfirm = { accepted ->
-                scope.launch {
-                    AppContainer.glossary.acceptCandidates(bookId, accepted)
-                    snackbarHostState.showSnackbar("已锁定 ${accepted.size} 项角色/词条（前几章已同步免重复预读，进书可直接开翻）")
-                }
+            currentChapterNumber = currentChapterIndex + 1,
+            onConfirm = { bookCandidates, chapterCandidates ->
                 scannedCandidates = null
+                scope.launch {
+                    withContext(NonCancellable) {
+                        if (bookCandidates.isNotEmpty()) {
+                            AppContainer.glossary.acceptCandidates(bookId, bookCandidates)
+                        }
+                        if (chapterCandidates.isNotEmpty()) {
+                            val chapterEntries = chapterCandidates.map { c ->
+                                GlossaryEntry(
+                                    id = "ch-${UUID.randomUUID()}",
+                                    bookId = bookId,
+                                    original = c.original.trim(),
+                                    translation = c.suggestedTranslation.trim(),
+                                    category = c.category,
+                                    gender = c.gender,
+                                    note = c.evidence.trim().take(60),
+                                    autoAdded = false,
+                                )
+                            }
+                            AppContainer.glossary.saveChapterTerms(bookId, currentChapterIndex, chapterEntries)
+                        }
+                    }
+                    val parts = buildList {
+                        if (bookCandidates.isNotEmpty()) add("存入本书词典 ${bookCandidates.size} 项")
+                        if (chapterCandidates.isNotEmpty()) add("仅第 ${currentChapterIndex + 1} 章生效 ${chapterCandidates.size} 项")
+                    }
+                    val msg = if (parts.isEmpty()) {
+                        "未勾选词条（当前章已同步免重复预读）"
+                    } else {
+                        "已应用：${parts.joinToString("，")}（当前章免重复预读）"
+                    }
+                    val action = snackbarHostState.showSnackbar(
+                        message = msg,
+                        actionLabel = "返回",
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (action == SnackbarResult.ActionPerformed) onBack()
+                }
             },
             onDismiss = { scannedCandidates = null },
         )
@@ -641,7 +919,7 @@ fun GlossaryScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "每行一条，支持格式：\nAlice = 爱丽丝 #女 // 说话简短冷酷\nToo Blue = 筋疲力竭 #俚语 // 神经连接过载\nDeck : 神经接入舱 #设定",
+                        text = "每行一条，支持格式：\nAlice = 爱丽丝 #女 // 说话简短冷酷\nToo Blue = 筋疲力竭 #俚语 // 神经连接过载\nDeck : 神经接入舱 #专业术语（兼容 #设定）",
                         fontSize = 12.sp,
                         color = palette.textSecondary,
                     )
@@ -650,7 +928,7 @@ fun GlossaryScreen(
                         onValueChange = { text = it },
                         minLines = 5,
                         maxLines = 10,
-                        placeholder = { Text("粘贴角色译名或黑话俚语对照表…") },
+                        placeholder = { Text("粘贴角色译名或专业术语/特色用语对照表…") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -900,7 +1178,7 @@ private fun WorldviewEditorDialog(
                             text = when {
                                 draft.length >= maxChars -> "已达翻译系统提示词注入上限 $maxChars 字（超出内容无法生效）"
                                 draft.length > 650 -> "已超出推荐 650 字，建议保持精炼以突出核心设定"
-                                else -> "保存后将全量注入翻译系统提示词（上限 $maxChars 字）"
+                                else -> "保存后对全书所有章节的整章/单段/批量/网页直译一致生效（上限 $maxChars 字）"
                             },
                             fontSize = 11.sp,
                             color = if (draft.length > 650) palette.quoteBar else palette.textSecondary,
@@ -922,34 +1200,59 @@ private fun WorldviewEditorDialog(
 @Composable
 private fun CandidateConfirmDialog(
     candidates: List<GlossaryCandidate>,
-    onConfirm: (List<GlossaryCandidate>) -> Unit,
+    currentChapterNumber: Int,
+    onConfirm: (bookCandidates: List<GlossaryCandidate>, chapterCandidates: List<GlossaryCandidate>) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val palette = LocalYiYuePalette.current
     var itemsState by remember(candidates) {
-        mutableStateOf(candidates.map { it to true })
+        mutableStateOf(
+            candidates.map { cand ->
+                Triple(cand, true, !cand.category.defaultsToChapterScope)
+            },
+        )
+    }
+    val hasChapterDefaultTerms = remember(candidates) {
+        candidates.any { it.category.defaultsToChapterScope }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("扫出一批新角色/名词，请确认") },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("扫出一批新角色/术语，请确认")
+                if (hasChapterDefaultTerms) {
+                    Text(
+                        text = "专业术语/俚语默认仅第 $currentChapterNumber 章生效，可点标签切为「存入本书词典」跨章复用",
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary,
+                    )
+                }
+            }
+        },
         text = {
             LazyColumn(
-                modifier = Modifier.height(300.dp),
+                modifier = Modifier.height(330.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(itemsState.size) { idx ->
-                    val (cand, checked) = itemsState[idx]
+                    val (cand, checked, saveToBook) = itemsState[idx]
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         tonalElevation = 1.dp,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(
                                     checked = checked,
                                     onCheckedChange = { c ->
-                                        itemsState = itemsState.toMutableList().apply { this[idx] = cand to c }
+                                        itemsState = itemsState.toMutableList().apply {
+                                            this[idx] = Triple(cand, c, saveToBook)
+                                        }
                                     },
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
@@ -965,17 +1268,63 @@ private fun CandidateConfirmDialog(
                                             if (cand.evidence.isNotBlank()) append(" · ${cand.evidence}")
                                         },
                                         fontSize = 11.5.sp,
+                                        color = palette.textSecondary,
                                     )
                                 }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = !saveToBook,
+                                    onClick = {
+                                        itemsState = itemsState.toMutableList().apply {
+                                            this[idx] = Triple(cand, checked, false)
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "仅本章生效",
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = palette.accent,
+                                        selectedLabelColor = palette.onAccent,
+                                    ),
+                                )
+                                FilterChip(
+                                    selected = saveToBook,
+                                    onClick = {
+                                        itemsState = itemsState.toMutableList().apply {
+                                            this[idx] = Triple(cand, checked, true)
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "存入本书词典",
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = palette.accent,
+                                        selectedLabelColor = palette.onAccent,
+                                    ),
+                                )
                             }
                             OutlinedTextField(
                                 value = cand.suggestedTranslation,
                                 onValueChange = { newVal ->
                                     itemsState = itemsState.toMutableList().apply {
-                                        this[idx] = cand.copy(suggestedTranslation = newVal) to checked
+                                        this[idx] = Triple(cand.copy(suggestedTranslation = newVal), checked, saveToBook)
                                     }
                                 },
-                                label = { Text("锁定译名") },
+                                label = { Text(if (saveToBook) "全书锁定译名" else "本章译名/释义") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -986,8 +1335,12 @@ private fun CandidateConfirmDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                onConfirm(itemsState.filter { it.second }.map { it.first })
-            }) { Text("确认锁定") }
+                val chosen = itemsState.filter { it.second && it.first.suggestedTranslation.isNotBlank() }
+                onConfirm(
+                    chosen.filter { it.third }.map { it.first },
+                    chosen.filterNot { it.third }.map { it.first },
+                )
+            }) { Text("确认应用") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("暂不") }

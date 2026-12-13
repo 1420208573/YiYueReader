@@ -503,8 +503,8 @@ internal fun PreReadConfirmDialog(
     result: ChapterPreReadResult,
     hasExistingWorldview: Boolean,
     onConfirm: (
-        selectedTerms: List<PreReadTermCandidate>,
-        saveToBookGlossary: Boolean,
+        bookGlossaryTerms: List<PreReadTermCandidate>,
+        chapterOnlyTerms: List<PreReadTermCandidate>,
         applyWorldviewDelta: Boolean,
         editedWorldviewDelta: String,
     ) -> Unit,
@@ -512,10 +512,10 @@ internal fun PreReadConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
+    // 默认：勾选启用但仅在当前章节生效（saveToBook = false），保留手动切换「存入本书词典」以跨章复用
     var itemsState by remember(result.terms) {
-        mutableStateOf(result.terms.map { it to true })
+        mutableStateOf(result.terms.map { Triple(it, true, false) })
     }
-    var saveToBookGlossary by remember { mutableStateOf(true) }
     var applyDelta by remember(result.worldviewDelta) {
         mutableStateOf(result.worldviewDelta.isNotBlank())
     }
@@ -523,13 +523,17 @@ internal fun PreReadConfirmDialog(
         mutableStateOf(result.worldviewDelta)
     }
 
+    val checkedItems = itemsState.filter { it.second }
+    val allChapterOnly = checkedItems.none { it.third }
+    val allSavedToBook = checkedItems.isNotEmpty() && checkedItems.all { it.third }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column {
-                Text("开翻前语境与黑话预读", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("开翻前语境与术语预读", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "扫一眼勾选认可的词条与设定，AI 将严格按此语境精翻本章",
+                    text = "专业术语默认仅本章生效，可按需切为「存入本书词典」跨章复用",
                     fontSize = 11.5.sp,
                     color = palette.textSecondary,
                 )
@@ -560,13 +564,13 @@ internal fun PreReadConfirmDialog(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (hasExistingWorldview) "🌱 发现新设定 / 新角色口吻" else "🌍 初始化本书世界观与口吻设定",
+                                            text = if (hasExistingWorldview) "🌱 发现新设定 / 角色口吻（全书生效）" else "🌍 初始化本书世界观设定（全书生效）",
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = palette.textPrimary,
                                         )
                                         Text(
-                                            text = if (hasExistingWorldview) "将浓缩合并进本书设定集（自动控长 ≤650字）" else "翻译每段时自动置顶参考",
+                                            text = if (hasExistingWorldview) "将浓缩合并进本书设定集，对全书所有章节生效（控长 ≤650字）" else "存入本书设定集，对全书所有章节的各类翻译一致生效",
                                             fontSize = 11.sp,
                                             color = palette.textSecondary,
                                         )
@@ -592,9 +596,11 @@ internal fun PreReadConfirmDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             FilterChip(
-                                selected = saveToBookGlossary,
-                                onClick = { saveToBookGlossary = true },
-                                label = { Text("存入本书词典", fontSize = 12.sp) },
+                                selected = allChapterOnly,
+                                onClick = {
+                                    itemsState = itemsState.map { Triple(it.first, it.second, false) }
+                                },
+                                label = { Text("仅本章生效", fontSize = 12.sp) },
                                 modifier = Modifier.weight(1f),
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = palette.accent,
@@ -602,9 +608,11 @@ internal fun PreReadConfirmDialog(
                                 ),
                             )
                             FilterChip(
-                                selected = !saveToBookGlossary,
-                                onClick = { saveToBookGlossary = false },
-                                label = { Text("仅本章临时生效", fontSize = 12.sp) },
+                                selected = allSavedToBook,
+                                onClick = {
+                                    itemsState = itemsState.map { Triple(it.first, it.second, true) }
+                                },
+                                label = { Text("全部存入本书词典", fontSize = 12.sp) },
                                 modifier = Modifier.weight(1f),
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = palette.accent,
@@ -615,7 +623,7 @@ internal fun PreReadConfirmDialog(
                     }
 
                     items(itemsState.size) { idx ->
-                        val (cand, checked) = itemsState[idx]
+                        val (cand, checked, saveToBook) = itemsState[idx]
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = palette.surface,
@@ -631,7 +639,7 @@ internal fun PreReadConfirmDialog(
                                         checked = checked,
                                         onCheckedChange = { c ->
                                             itemsState = itemsState.toMutableList().apply {
-                                                this[idx] = cand to c
+                                                this[idx] = Triple(cand, c, saveToBook)
                                             }
                                         },
                                     )
@@ -645,6 +653,9 @@ internal fun PreReadConfirmDialog(
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = palette.textPrimary,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                             Surface(
                                                 shape = RoundedCornerShape(5.dp),
@@ -666,12 +677,30 @@ internal fun PreReadConfirmDialog(
                                             )
                                         }
                                     }
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (saveToBook) palette.accent else palette.surfaceVariant,
+                                        modifier = Modifier.clickable {
+                                            itemsState = itemsState.toMutableList().apply {
+                                                this[idx] = Triple(cand, checked, !saveToBook)
+                                            }
+                                        },
+                                    ) {
+                                        Text(
+                                            text = if (saveToBook) "存入本书词典" else "仅本章",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (saveToBook) palette.onAccent else palette.textSecondary,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                        )
+                                    }
                                 }
                                 OutlinedTextField(
                                     value = cand.contextualMeaning,
                                     onValueChange = { newMeaning ->
                                         itemsState = itemsState.toMutableList().apply {
-                                            this[idx] = cand.copy(contextualMeaning = newMeaning) to checked
+                                            this[idx] = Triple(cand.copy(contextualMeaning = newMeaning), checked, saveToBook)
                                         }
                                     },
                                     label = { Text("本章准确意思（可改）", fontSize = 11.5.sp) },
@@ -703,8 +732,13 @@ internal fun PreReadConfirmDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val chosen = itemsState.filter { it.second && it.first.contextualMeaning.isNotBlank() }.map { it.first }
-                    onConfirm(chosen, saveToBookGlossary, applyDelta, editedDelta.trim())
+                    val chosen = itemsState.filter { it.second && it.first.contextualMeaning.isNotBlank() }
+                    onConfirm(
+                        chosen.filter { it.third }.map { it.first },
+                        chosen.filterNot { it.third }.map { it.first },
+                        applyDelta,
+                        editedDelta.trim(),
+                    )
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.accent,

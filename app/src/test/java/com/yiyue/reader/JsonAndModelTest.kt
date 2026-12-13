@@ -18,6 +18,8 @@ import com.yiyue.reader.domain.model.BrowserPrefs
 import com.yiyue.reader.domain.model.ChapterPreReadResult
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.DisplayMode
+import com.yiyue.reader.domain.model.GlossaryCategory
+import com.yiyue.reader.domain.model.GlossaryScanProgress
 import com.yiyue.reader.domain.model.PageMode
 import com.yiyue.reader.domain.model.PreReadTermCandidate
 import com.yiyue.reader.domain.model.PrivacyPrefs
@@ -195,6 +197,10 @@ class JsonAndModelTest {
         )
         assertFalse(ChapterPreReadResult(terms = listOf(term)).isEmpty)
         assertEquals("语境/口吻：剧场祝福俚语；勿直译为：摔断腿", term.buildNote())
+        assertEquals("专业术语", GlossaryCategory.WORLDVIEW.label)
+        assertTrue(GlossaryCategory.WORLDVIEW.defaultsToChapterScope)
+        val progress = GlossaryScanProgress(stage = "AI 分析中", detail = "已接收 120 字", completedSteps = 1, totalSteps = 3)
+        assertEquals("AI 分析中", progress.stage)
     }
 
     @Test

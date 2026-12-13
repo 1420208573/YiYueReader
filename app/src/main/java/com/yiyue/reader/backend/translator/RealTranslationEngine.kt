@@ -60,7 +60,6 @@ class RealTranslationEngine(
     private val preloadingChapters = ConcurrentHashMap.newKeySet<String>()
     private val lastChapterBoundaryCache = ConcurrentHashMap<String, Long>()
     private val activeChapterRuns = ConcurrentHashMap<String, ActiveChapterRun>()
-    private val glossaryRegexCache = ConcurrentHashMap<String, Regex>()
     private val runsLock = Any()
 
     companion object {
@@ -68,6 +67,182 @@ class RealTranslationEngine(
         private const val MAX_MATCHED_GLOSSARY_TERMS = 32
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val VOWELS = setOf('a', 'e', 'i', 'o', 'u')
+        private val glossaryRegexCache = ConcurrentHashMap<String, Regex>()
+
+        /** 合并仅当前章节生效的临时术语与全书词典：同名词条以当前章生效项优先，且不修改全书词典 */
+        internal fun mergeGlossaryWithChapterScope(
+            chapterTerms: List<GlossaryEntry>,
+            bookGlossary: List<GlossaryEntry>,
+        ): List<GlossaryEntry> = (chapterTerms + bookGlossary).distinctBy { it.original.lowercase() }
+
+        internal fun buildTitleSystemPrompt(
+            worldviewNote: String,
+            glossary: List<GlossaryEntry>,
+            title: String,
+        ): String = buildString {
+            append("你是一名小说译者。请把用户提供的小说书名或章节标题翻译成简洁传神的简体中文，只输出译文，不要引号或解释。")
+            if (worldviewNote.isNotBlank()) {
+                append("\n\n本书全书世界观与行文基调参考（请保持译名与风格一致）：\n")
+                append(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
+            }
+            val matched = matchRelevantGlossary(title, glossary)
+            if (matched.isNotEmpty()) {
+                append("\n\n必须遵守的词条译名：")
+                append(matched.joinToString("；") { "${it.original} -> ${it.translation}" })
+            }
+        }
+
+        internal fun buildChoicesSystemPrompt(
+            worldviewNote: String,
+            glossary: List<GlossaryEntry>,
+            choicesPrompt: String,
+        ): String = buildString {
+            append("你是一名互动小说译者。请将每个 [[Pn]] 后的分支选项翻译成简洁自然的简体中文，严格保留 [[P1]]、[[P2]] 编号，只输出译文。")
+            if (worldviewNote.isNotBlank()) {
+                append("\n\n请遵循本书全书通用的《世界观与人物口吻设定集》：\n")
+                append(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
+            }
+            val matched = matchRelevantGlossary(choicesPrompt, glossary)
+            if (matched.isNotEmpty()) {
+                append("\n\n必须遵守的词条对照：")
+                append(matched.joinToString("；") { "${it.original} -> ${it.translation}" })
+            }
+        }
+
+        internal fun buildSystemPrompt(
+            style: TranslationStyle,
+            worldviewNote: String,
+            glossary: List<GlossaryEntry>,
+            chunkText: String,
+            numbered: Boolean,
+        ): String = buildString {
+            appendLine("【小说翻译专家系统】")
+            appendLine("你是一位屡获殊荣的资深小说翻译家。请识别原文语言，将用户输入的小说段落翻译为自然流畅、符合中文阅读习惯的简体中文译文。")
+
+            val styleHint = when (style) {
+                TranslationStyle.LITERARY -> "细腻文学风——保留原作的文学意象、修辞张力与人物情感细节，行文雅致自然。"
+                TranslationStyle.LIGHT_NOVEL -> "日系轻小说风——保留对话节奏、语气助词与角色鲜活感，吐槽与心理描写自然灵动。"
+                TranslationStyle.WEB_NOVEL -> "通俗网文风——用词地道流畅、节奏明快，符合中文长篇小说阅读习惯。"
+            }
+
+            if (worldviewNote.isNotBlank()) {
+                appendLine("\n请严格遵循以下本书全书通用的《世界观与人物口吻设定集》（适用于本书所有章节与片段）：")
+                appendLine(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
+                appendLine("全局文风偏好：$styleHint")
+            } else {
+                appendLine("文风要求：$styleHint")
+            }
+
+            val matchedTerms = matchRelevantGlossary(chunkText, glossary)
+            val (idiomTerms, properTerms) = matchedTerms.partition {
+                it.category == GlossaryCategory.IDIOM || it.category == GlossaryCategory.WORLDVIEW
+            }
+            if (properTerms.isNotEmpty()) {
+                appendLine("\n专属人名、专有名词与角色口吻对照表（绝对遵守）：")
+                properTerms.forEach { t ->
+                    val extra = buildList {
+                        t.gender?.let { add("性别:${it.label}") }
+                        if (t.note.isNotBlank()) add(t.note)
+                    }.joinToString("，")
+                    appendLine("- ${t.original} -> ${t.translation}${if (extra.isNotEmpty()) "（$extra）" else ""}")
+                }
+            }
+            if (idiomTerms.isNotEmpty()) {
+                appendLine("\n本章专属专业术语、特色用语与双关语对照表（绝对遵守，切勿按字面死译）：")
+                idiomTerms.forEach { t ->
+                    val notePart = if (t.note.isNotBlank()) "（${t.note}）" else ""
+                    appendLine("- \"${t.original}\" -> 本章真实意思：${t.translation}$notePart")
+                }
+            }
+
+            appendLine("\n翻译原则：")
+            appendLine("1. 拒绝机翻味，不要逐字死译，允许在不改变原意的情况下调整语序，使人物对话贴合其性格与说话口吻。")
+            appendLine("2. 若遇到未在术语表中列出、但明显属于特定专业术语/特色用语/双关的词汇，请结合世界观背景与上下文自然意译。")
+            appendLine("3. 忠实原文剧情，不擅自删减，绝不输出任何解释、注释或免责声明，只输出译文。")
+
+            if (numbered) {
+                appendLine("\n输入使用独立编号 [[P1]]、[[P2]] 等标记原文段落。请严格按顺序原样输出每个编号并紧接对应译文，所有编号准确且各出现一次，不要用代码块包裹。")
+            } else {
+                appendLine("\n本次只提供单个片段，直接输出完整中文译文，不添加任何编号或代码块。")
+            }
+        }
+
+        /** 筛选当前分块命中的词条：超过上限时按手工编辑 > 人物/俚语/设定 > 原词长度优先排序，再取前 32 条 */
+        internal fun matchRelevantGlossary(chunkText: String, glossary: List<GlossaryEntry>): List<GlossaryEntry> {
+            if (glossary.isEmpty() || chunkText.isBlank()) return emptyList()
+            val matched = glossary.filter { matchesGlossaryTerm(chunkText, it.original) }
+            if (matched.size <= MAX_MATCHED_GLOSSARY_TERMS) return matched
+            return matched
+                .sortedWith(
+                    compareBy<GlossaryEntry>(
+                        { if (it.autoAdded) 1 else 0 },
+                        {
+                            when (it.category) {
+                                GlossaryCategory.CHARACTER,
+                                GlossaryCategory.IDIOM,
+                                GlossaryCategory.WORLDVIEW,
+                                -> 0
+                                else -> 1
+                            }
+                        },
+                        { -it.original.trim().length },
+                    ),
+                )
+                .take(MAX_MATCHED_GLOSSARY_TERMS)
+        }
+
+        /** 英文词条/多词俚语按整词及常见词尾变形边界匹配（带正则缓存，支持复数/时态及辅音+y 变 ies/ied），日文/符号词条按子串匹配 */
+        internal fun matchesGlossaryTerm(chunkText: String, rawTerm: String): Boolean {
+            val term = rawTerm.trim()
+            if (term.isEmpty()) return false
+            val first = term.first()
+            val last = term.last()
+            val isAsciiWord = (first in 'A'..'Z' || first in 'a'..'z' || first in '0'..'9') &&
+                (last in 'A'..'Z' || last in 'a'..'z' || last in '0'..'9')
+            return if (isAsciiWord) {
+                getOrCompileGlossaryRegex(term).containsMatchIn(chunkText)
+            } else {
+                chunkText.contains(term, ignoreCase = true)
+            }
+        }
+
+        private fun getOrCompileGlossaryRegex(term: String): Regex {
+            val words = term.split(WHITESPACE_REGEX)
+            val cacheKey = words.joinToString(" ").lowercase()
+            glossaryRegexCache[cacheKey]?.let { return it }
+            if (glossaryRegexCache.size >= MAX_GLOSSARY_REGEX_CACHE_SIZE) {
+                glossaryRegexCache.clear()
+            }
+            val lastPattern = buildInflectedWordPattern(words.last())
+            val pattern = if (words.size == 1) {
+                """\b$lastPattern\b"""
+            } else {
+                val prefix = words.dropLast(1).joinToString("""\s+""") { Regex.escape(it) }
+                """\b$prefix\s+$lastPattern\b"""
+            }
+            val compiled = Regex(pattern, RegexOption.IGNORE_CASE)
+            glossaryRegexCache[cacheKey] = compiled
+            return compiled
+        }
+
+        private fun buildInflectedWordPattern(word: String): String {
+            val escaped = Regex.escape(word)
+            if (word.length >= 3 && word.last().lowercaseChar() == 'y') {
+                val prev = word[word.length - 2].lowercaseChar()
+                if (prev in 'a'..'z' && prev !in VOWELS) {
+                    val stem = Regex.escape(word.dropLast(1))
+                    return """$stem(?:y(?:'s|’s|s|ing)?|ies|ied)"""
+                }
+            }
+            if (word.length >= 4 && word.last().lowercaseChar() == 'e') {
+                val prev = word[word.length - 2].lowercaseChar()
+                if (prev in 'a'..'z' && prev !in VOWELS) {
+                    val stem = Regex.escape(word.dropLast(1))
+                    return """$stem(?:e(?:'s|’s|s|d|ing)?|ing)"""
+                }
+            }
+            return """$escaped(?:'s|’s|s|es|d|ed|ing)?"""
+        }
     }
 
     private data class ParagraphUnit(val index: Int, val text: String)
@@ -235,12 +410,22 @@ class RealTranslationEngine(
                 return
             }
 
+            // 读取本书全书通用的世界观设定，并合并「当前章生效术语 + 全书词典」，确保标题、分支选项与正文段落一致生效
+            val worldviewNote = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
+            val chapterScopedTerms = db.getChapterScopedTerms(bookId, chapterIndex)
+            val mergedGlossary = mergeGlossaryWithChapterScope(extraTerms + chapterScopedTerms, db.listGlossary(bookId))
+
             coroutineScope {
                 // 汉化书名、章节标题与章末互动剧情选项（跳过年龄验证页/错误占位标题）
                 if (prefs.translateTitles) {
                     if (chapter.titleZh.isNullOrBlank() && !SiteRules.isAgeGateOrErrorText(chapter.titleOriginal)) {
                         runCatching {
-                            val titleZh = translateTitleText(chapter.titleOriginal, prefs)
+                            val titleZh = translateTitleText(
+                                title = chapter.titleOriginal,
+                                prefs = prefs,
+                                worldviewNote = worldviewNote,
+                                glossary = mergedGlossary,
+                            )
                             if (titleZh.isNotBlank()) {
                                 db.updateChapterTitleZh(bookId, chapterIndex, titleZh)
                                 emitRunEvent(run, TranslationEvent.TitleTranslated(titleZh))
@@ -252,7 +437,12 @@ class RealTranslationEngine(
                 val choicesJob = if (chapter.choices.any { it.textZh.isNullOrBlank() }) {
                     launch {
                         runCatching {
-                            val updatedChoices = translateChoicesList(chapter.choices, prefs)
+                            val updatedChoices = translateChoicesList(
+                                choices = chapter.choices,
+                                prefs = prefs,
+                                worldviewNote = worldviewNote,
+                                glossary = mergedGlossary,
+                            )
                             if (updatedChoices != null) {
                                 db.updateChapterChoices(bookId, chapterIndex, updatedChoices)
                                 emitRunEvent(run, TranslationEvent.ChoicesTranslated(updatedChoices))
@@ -288,9 +478,6 @@ class RealTranslationEngine(
                 val alreadyDone = (totalChapterParas - targets.size).coerceAtLeast(0)
                 emitRunEvent(run, TranslationEvent.Started(totalChapterParas))
 
-                // 合并本书常驻词典与本章临时预读语境词（临时词优先覆盖同名项），并读取本书世界观与人物口吻设定集
-                val worldviewNote = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
-                val mergedGlossary = (extraTerms + db.listGlossary(bookId)).distinctBy { it.original.lowercase() }
                 val chunks = buildChunks(targets, prefs.chunkSize)
                 // 「滑到哪优先翻哪」：当前可见段落所在分块优先
                 val orderedChunks = chunks.filter { block -> block.last().index >= startParagraph } +
@@ -359,6 +546,7 @@ class RealTranslationEngine(
         chapterIndex: Int,
         paragraphIndex: Int,
         forceBackup: Boolean,
+        extraTerms: List<GlossaryEntry>,
     ): Flow<TranslationEvent> = channelFlow {
         val prefs = settingsRepo.settings.value.translation
         val config = if (forceBackup) prefs.backup else prefs.primary
@@ -382,7 +570,8 @@ class RealTranslationEngine(
         val baseDone = allTextBlocks.count { it.index != paragraphIndex && !it.translation.isNullOrBlank() }
         send(TranslationEvent.Started(totalParas))
         val worldviewNote = db.getBook(bookId)?.worldviewNote?.trim().orEmpty()
-        val glossary = db.listGlossary(bookId)
+        val chapterScopedTerms = db.getChapterScopedTerms(bookId, chapterIndex)
+        val glossary = mergeGlossaryWithChapterScope(extraTerms + chapterScopedTerms, db.listGlossary(bookId))
         val unit = listOf(ParagraphUnit(block.index, block.original))
 
         try {
@@ -458,11 +647,12 @@ class RealTranslationEngine(
         }
     }
 
-    /** 供内置浏览器「原网页直译」直接调用的流式段落翻译（同页去重 + 视口优先首屏快出） */
+    /** 供内置浏览器「原网页直译」直接调用的流式段落翻译（同页去重 + 视口优先首屏快出 + 全书世界观与词典一致生效） */
     fun translateInlineParagraphs(
         items: List<Pair<Int, String>>,
         bookId: String?,
         startIndex: Int = 0,
+        extraTerms: List<GlossaryEntry> = emptyList(),
     ): Flow<TranslationEvent> = channelFlow {
         val prefs = settingsRepo.settings.value.translation
         if (!prefs.primary.hasKey) {
@@ -495,7 +685,8 @@ class RealTranslationEngine(
         }
 
         val worldviewNote = if (bookId != null) db.getBook(bookId)?.worldviewNote?.trim().orEmpty() else ""
-        val glossary = if (bookId != null) db.listGlossary(bookId) else emptyList()
+        val bookGlossary = if (bookId != null) db.listGlossary(bookId) else emptyList()
+        val glossary = mergeGlossaryWithChapterScope(extraTerms, bookGlossary)
 
         // 2. 视口优先排序后再分块，确保当前屏幕段落立刻走 850 字首屏快车道先出字
         val orderedTargets = uniqueTargets.filter { it.index >= effectiveStart } +
@@ -562,28 +753,43 @@ class RealTranslationEngine(
         val book = db.getBook(bookId) ?: return
         if (SiteRules.isAgeGateOrErrorText(book.titleOriginal)) return
         if (!book.titleZh.isNullOrBlank() && !SiteRules.isAgeGateOrErrorText(book.titleZh)) return
-        val zh = translateTitleText(book.titleOriginal, prefs)
+        val zh = translateTitleText(
+            title = book.titleOriginal,
+            prefs = prefs,
+            worldviewNote = book.worldviewNote?.trim().orEmpty(),
+            glossary = db.listGlossary(bookId),
+        )
         if (zh.isNotBlank() && !SiteRules.isAgeGateOrErrorText(zh)) db.updateBookTitleZh(bookId, zh)
     }
 
-    private suspend fun translateTitleText(title: String, prefs: TranslationPrefs): String {
+    private suspend fun translateTitleText(
+        title: String,
+        prefs: TranslationPrefs,
+        worldviewNote: String = "",
+        glossary: List<GlossaryEntry> = emptyList(),
+    ): String {
         if (title.isBlank()) return ""
         return runCatching {
             llmClient.completeJsonWithFailover(
                 prefs = prefs,
-                systemPrompt = "你是一名小说译者。请把用户提供的小说书名或章节标题翻译成简洁传神的简体中文，只输出译文，不要引号或解释。",
+                systemPrompt = buildTitleSystemPrompt(worldviewNote, glossary, title),
                 userPrompt = title,
                 maxTokens = null,
             ).trim().trim('"', '“', '”', '《', '》')
         }.getOrDefault("")
     }
 
-    private suspend fun translateChoicesList(choices: List<ChoiceLink>, prefs: TranslationPrefs): List<ChoiceLink>? {
+    private suspend fun translateChoicesList(
+        choices: List<ChoiceLink>,
+        prefs: TranslationPrefs,
+        worldviewNote: String = "",
+        glossary: List<GlossaryEntry> = emptyList(),
+    ): List<ChoiceLink>? {
         if (choices.isEmpty()) return null
         val prompt = choices.mapIndexed { i, c -> "[[P${i + 1}]]\n${c.text}" }.joinToString("\n\n")
         val raw = llmClient.completeJsonWithFailover(
             prefs = prefs,
-            systemPrompt = "你是一名互动小说译者。请将每个 [[Pn]] 后的分支选项翻译成简洁自然的简体中文，严格保留 [[P1]]、[[P2]] 编号，只输出译文。",
+            systemPrompt = buildChoicesSystemPrompt(worldviewNote, glossary, prompt),
             userPrompt = prompt,
         )
         val parts = parseTranslatedParts(raw, choices.size, cutOff = false, preview = false)
@@ -784,141 +990,6 @@ class RealTranslationEngine(
             )
         }
         return completed
-    }
-
-    private fun buildSystemPrompt(
-        style: TranslationStyle,
-        worldviewNote: String,
-        glossary: List<GlossaryEntry>,
-        chunkText: String,
-        numbered: Boolean,
-    ): String = buildString {
-        appendLine("【小说翻译专家系统】")
-        appendLine("你是一位屡获殊荣的资深小说翻译家。请识别原文语言，将用户输入的小说段落翻译为自然流畅、符合中文阅读习惯的简体中文译文。")
-
-        val styleHint = when (style) {
-            TranslationStyle.LITERARY -> "细腻文学风——保留原作的文学意象、修辞张力与人物情感细节，行文雅致自然。"
-            TranslationStyle.LIGHT_NOVEL -> "日系轻小说风——保留对话节奏、语气助词与角色鲜活感，吐槽与心理描写自然灵动。"
-            TranslationStyle.WEB_NOVEL -> "通俗网文风——用词地道流畅、节奏明快，符合中文长篇小说阅读习惯。"
-        }
-
-        if (worldviewNote.isNotBlank()) {
-            appendLine("\n请严格遵循以下本书《世界观与人物口吻设定集》进行翻译：")
-            appendLine(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
-            appendLine("全局文风偏好：$styleHint")
-        } else {
-            appendLine("文风要求：$styleHint")
-        }
-
-        val matchedTerms = matchRelevantGlossary(chunkText, glossary)
-        val (idiomTerms, properTerms) = matchedTerms.partition {
-            it.category == GlossaryCategory.IDIOM || it.category == GlossaryCategory.WORLDVIEW
-        }
-        if (properTerms.isNotEmpty()) {
-            appendLine("\n专属人名、专有名词与角色口吻对照表（绝对遵守）：")
-            properTerms.forEach { t ->
-                val extra = buildList {
-                    t.gender?.let { add("性别:${it.label}") }
-                    if (t.note.isNotBlank()) add(t.note)
-                }.joinToString("，")
-                appendLine("- ${t.original} -> ${t.translation}${if (extra.isNotEmpty()) "（$extra）" else ""}")
-            }
-        }
-        if (idiomTerms.isNotEmpty()) {
-            appendLine("\n本章专属黑话、俚语与双关语对照表（绝对遵守，切勿按字面死译）：")
-            idiomTerms.forEach { t ->
-                val notePart = if (t.note.isNotBlank()) "（${t.note}）" else ""
-                appendLine("- \"${t.original}\" -> 本章真实意思：${t.translation}$notePart")
-            }
-        }
-
-        appendLine("\n翻译原则：")
-        appendLine("1. 拒绝机翻味，不要逐字死译，允许在不改变原意的情况下调整语序，使人物对话贴合其性格与说话口吻。")
-        appendLine("2. 若遇到未在术语表中列出、但明显属于特定行话/俚语/双关的词汇，请结合世界观背景与上下文自然意译。")
-        appendLine("3. 忠实原文剧情，不擅自删减，绝不输出任何解释、注释或免责声明，只输出译文。")
-
-        if (numbered) {
-            appendLine("\n输入使用独立编号 [[P1]]、[[P2]] 等标记原文段落。请严格按顺序原样输出每个编号并紧接对应译文，所有编号准确且各出现一次，不要用代码块包裹。")
-        } else {
-            appendLine("\n本次只提供单个片段，直接输出完整中文译文，不添加任何编号或代码块。")
-        }
-    }
-
-    /** 筛选当前分块命中的词条：超过上限时按手工编辑 > 人物/俚语/设定 > 原词长度优先排序，再取前 32 条 */
-    private fun matchRelevantGlossary(chunkText: String, glossary: List<GlossaryEntry>): List<GlossaryEntry> {
-        if (glossary.isEmpty() || chunkText.isBlank()) return emptyList()
-        val matched = glossary.filter { matchesGlossaryTerm(chunkText, it.original) }
-        if (matched.size <= MAX_MATCHED_GLOSSARY_TERMS) return matched
-        return matched
-            .sortedWith(
-                compareBy<GlossaryEntry>(
-                    { if (it.autoAdded) 1 else 0 },
-                    {
-                        when (it.category) {
-                            GlossaryCategory.CHARACTER,
-                            GlossaryCategory.IDIOM,
-                            GlossaryCategory.WORLDVIEW,
-                            -> 0
-                            else -> 1
-                        }
-                    },
-                    { -it.original.trim().length },
-                ),
-            )
-            .take(MAX_MATCHED_GLOSSARY_TERMS)
-    }
-
-    /** 英文词条/多词俚语按整词及常见词尾变形边界匹配（带正则缓存，支持复数/时态及辅音+y 变 ies/ied），日文/符号词条按子串匹配 */
-    private fun matchesGlossaryTerm(chunkText: String, rawTerm: String): Boolean {
-        val term = rawTerm.trim()
-        if (term.isEmpty()) return false
-        val first = term.first()
-        val last = term.last()
-        val isAsciiWord = (first in 'A'..'Z' || first in 'a'..'z' || first in '0'..'9') &&
-            (last in 'A'..'Z' || last in 'a'..'z' || last in '0'..'9')
-        return if (isAsciiWord) {
-            getOrCompileGlossaryRegex(term).containsMatchIn(chunkText)
-        } else {
-            chunkText.contains(term, ignoreCase = true)
-        }
-    }
-
-    private fun getOrCompileGlossaryRegex(term: String): Regex {
-        val words = term.split(WHITESPACE_REGEX)
-        val cacheKey = words.joinToString(" ").lowercase()
-        glossaryRegexCache[cacheKey]?.let { return it }
-        if (glossaryRegexCache.size >= MAX_GLOSSARY_REGEX_CACHE_SIZE) {
-            glossaryRegexCache.clear()
-        }
-        val lastPattern = buildInflectedWordPattern(words.last())
-        val pattern = if (words.size == 1) {
-            """\b$lastPattern\b"""
-        } else {
-            val prefix = words.dropLast(1).joinToString("""\s+""") { Regex.escape(it) }
-            """\b$prefix\s+$lastPattern\b"""
-        }
-        val compiled = Regex(pattern, RegexOption.IGNORE_CASE)
-        glossaryRegexCache[cacheKey] = compiled
-        return compiled
-    }
-
-    private fun buildInflectedWordPattern(word: String): String {
-        val escaped = Regex.escape(word)
-        if (word.length >= 3 && word.last().lowercaseChar() == 'y') {
-            val prev = word[word.length - 2].lowercaseChar()
-            if (prev in 'a'..'z' && prev !in VOWELS) {
-                val stem = Regex.escape(word.dropLast(1))
-                return """$stem(?:y(?:'s|’s|s|ing)?|ies|ied)"""
-            }
-        }
-        if (word.length >= 4 && word.last().lowercaseChar() == 'e') {
-            val prev = word[word.length - 2].lowercaseChar()
-            if (prev in 'a'..'z' && prev !in VOWELS) {
-                val stem = Regex.escape(word.dropLast(1))
-                return """$stem(?:e(?:'s|’s|s|d|ing)?|ing)"""
-            }
-        }
-        return """$escaped(?:'s|’s|s|es|d|ed|ing)?"""
     }
 
     private fun buildChunks(targets: List<ParagraphUnit>, chunkSize: Int): List<List<ParagraphUnit>> {

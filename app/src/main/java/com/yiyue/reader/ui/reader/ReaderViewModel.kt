@@ -60,6 +60,8 @@ class ReaderViewModel(
     private var singleRetranslateJob: Job? = null
     private var preReadJob: Job? = null
     private val chapterTempTerms = mutableMapOf<Int, List<GlossaryEntry>>()
+    private var leftForGlossary = false
+    private var wasPreReadingBeforeGlossary = false
     private var lastReportedPara = -1
     private var lastReportedOffset = -1
     private var lastReportedChapter = -1
@@ -76,11 +78,13 @@ class ReaderViewModel(
         viewModelScope.launch {
             AppContainer.bookshelf.observeBook(bookId).collect { book ->
                 _uiState.update { it.copy(book = book) }
+                reconcileActivePreRead()
             }
         }
         viewModelScope.launch {
             AppContainer.glossary.observeEntries(bookId).collect { entries ->
                 _uiState.update { it.copy(glossaryEntries = entries) }
+                reconcileActivePreRead()
             }
         }
         viewModelScope.launch {
@@ -118,6 +122,13 @@ class ReaderViewModel(
         }
         val loaded = AppContainer.reader.loadChapter(bookId, chapterIndex)
         val actualIndex = loaded.chapterIndex
+        val persistedChapterTerms = runCatching { AppContainer.glossary.getChapterTerms(bookId, actualIndex) }
+            .getOrDefault(emptyList())
+        if (persistedChapterTerms.isNotEmpty()) {
+            val merged = (chapterTempTerms[actualIndex].orEmpty() + persistedChapterTerms)
+                .distinctBy { it.original.lowercase() }
+            chapterTempTerms[actualIndex] = merged
+        }
         val latestSnap = AppContainer.bookshelf.getBookSnapshot(bookId) ?: bookSnapshot
         val isSameSavedChapter = latestSnap != null && latestSnap.readingChapterIndex == actualIndex
         val startPara = if (isSameSavedChapter) latestSnap!!.readingParagraphIndex.coerceAtLeast(0) else 0
@@ -362,7 +373,7 @@ class ReaderViewModel(
                         it.copy(
                             isPreReading = false,
                             autoStartAfterPreRead = false,
-                            statusHint = if (autoStartAfter) null else "AI 已通读本章，未发现易误译的特殊黑话或新设定",
+                            statusHint = if (autoStartAfter) null else "AI 已通读本章，未发现易误译的专业术语或新设定",
                         )
                     }
                     if (autoStartAfter) {
@@ -390,13 +401,93 @@ class ReaderViewModel(
         }
     }
 
+    /** 前往世界观与词典页前暂停正在进行的预读，避免与词典页 AI 扫描并发重复扣费 */
+    fun onNavigateToGlossary() {
+        leftForGlossary = true
+        val state = _uiState.value
+        val activeAutoPreRead = (preReadJob?.isActive == true && state.autoStartAfterPreRead) ||
+            (state.preReadResult != null && state.autoStartAfterPreRead)
+        if (preReadJob?.isActive == true) {
+            preReadJob?.cancel()
+            preReadJob = null
+            _uiState.update { it.copy(isPreReading = false) }
+        }
+        wasPreReadingBeforeGlossary = activeAutoPreRead
+    }
+
+    /** 从世界观与词典页返回阅读页时同步本章术语与预读覆盖状态，避免弹出过期预读或重复预读 */
+    fun onReturnFromGlossary() {
+        if (!leftForGlossary) return
+        leftForGlossary = false
+        val resumePreReadFlow = wasPreReadingBeforeGlossary
+        wasPreReadingBeforeGlossary = false
+        val ch = _uiState.value.chapter ?: return
+        viewModelScope.launch {
+            val persisted = runCatching { AppContainer.glossary.getChapterTerms(bookId, ch.chapterIndex) }
+                .getOrDefault(emptyList())
+            chapterTempTerms[ch.chapterIndex] = persisted
+            reconcileActivePreRead()
+
+            val state = _uiState.value
+            val mode = AppContainer.settings.settings.value.reading.displayMode
+            if (resumePreReadFlow &&
+                mode != DisplayMode.ORIGINAL &&
+                state.doneCount < state.totalCount &&
+                !state.isTranslating &&
+                state.preReadResult == null
+            ) {
+                val transPrefs = AppContainer.settings.settings.value.translation
+                val hasKey = transPrefs.primary.hasKey || (transPrefs.backupEnabled && transPrefs.backup.hasKey)
+                if (transPrefs.preReadIdiomsBeforeTranslate && state.doneCount == 0 && hasKey) {
+                    // 若在词典页刚扫描覆盖过本章，此处 0ms 命中覆盖缓存并直接进入整章翻译
+                    startPreRead(startParagraph = liveParagraphIndex, autoStartAfter = true, forceRefresh = false)
+                } else {
+                    startChapterTranslation(startParagraph = liveParagraphIndex, onlyMissing = true)
+                }
+            }
+        }
+    }
+
+    private fun reconcileActivePreRead() {
+        val state = _uiState.value
+        val active = state.preReadResult ?: return
+        val chIdx = state.chapter?.chapterIndex
+        val existingOriginals = buildSet {
+            state.glossaryEntries.forEach { add(it.original.lowercase()) }
+            if (chIdx != null) {
+                chapterTempTerms[chIdx].orEmpty().forEach { add(it.original.lowercase()) }
+            }
+        }
+        val filteredTerms = active.terms.filter { it.original.lowercase() !in existingOriginals }
+        val hasWorldview = !state.book?.worldviewNote.isNullOrBlank()
+        val delta = if (hasWorldview && active.worldviewDelta.length > 260) "" else active.worldviewDelta
+        val reconciled = ChapterPreReadResult(terms = filteredTerms, worldviewDelta = delta)
+        if (reconciled == active) return
+        if (reconciled.isEmpty) {
+            val shouldStart = state.autoStartAfterPreRead && state.doneCount < state.totalCount && !state.isTranslating
+            _uiState.update { it.copy(preReadResult = null, autoStartAfterPreRead = false) }
+            if (shouldStart) {
+                startChapterTranslation(startParagraph = state.pendingTranslateStartPara, onlyMissing = true)
+            }
+        } else {
+            _uiState.update { it.copy(preReadResult = reconciled) }
+        }
+    }
+
     fun skipPreReadAndTranslate() {
         preReadJob?.cancel()
         preReadJob = null
         val state = _uiState.value
         val startPara = state.pendingTranslateStartPara
+        val hadShownDialog = state.preReadResult != null
+        val chIdx = state.chapter?.chapterIndex
         _uiState.update {
             it.copy(isPreReading = false, preReadResult = null, autoStartAfterPreRead = false)
+        }
+        if (hadShownDialog && chIdx != null) {
+            viewModelScope.launch {
+                runCatching { AppContainer.glossary.markChapterPreReadReviewed(bookId, chIdx) }
+            }
         }
         if (state.doneCount < state.totalCount) {
             startChapterTranslation(startParagraph = startPara, onlyMissing = true)
@@ -414,8 +505,8 @@ class ReaderViewModel(
     }
 
     fun confirmPreRead(
-        selectedTerms: List<PreReadTermCandidate>,
-        saveToBookGlossary: Boolean,
+        bookGlossaryTerms: List<PreReadTermCandidate>,
+        chapterOnlyTerms: List<PreReadTermCandidate>,
         applyWorldviewDelta: Boolean,
         editedWorldviewDelta: String,
     ) {
@@ -434,43 +525,40 @@ class ReaderViewModel(
                 }
             }
 
-            if (selectedTerms.isNotEmpty()) {
-                if (saveToBookGlossary) {
-                    runCatching { AppContainer.glossary.acceptPreReadTerms(bookId, selectedTerms) }
-                } else {
-                    val tempEntries = selectedTerms.map { cand ->
-                        GlossaryEntry(
-                            id = "temp-${UUID.randomUUID()}",
-                            bookId = bookId,
-                            original = cand.original.trim(),
-                            translation = cand.contextualMeaning.trim(),
-                            category = cand.category,
-                            note = cand.buildNote(),
-                        )
-                    }
-                    val mergedTemp = (tempEntries + chapterTempTerms[ch.chapterIndex].orEmpty())
-                        .distinctBy { it.original.lowercase() }
-                    chapterTempTerms[ch.chapterIndex] = mergedTemp
-                }
+            if (bookGlossaryTerms.isNotEmpty()) {
+                runCatching { AppContainer.glossary.acceptPreReadTerms(bookId, bookGlossaryTerms) }
             }
 
-            val hintParts = buildList {
-                if (worldviewUpdated) add("已更新本书世界观设定")
-                if (selectedTerms.isNotEmpty()) {
-                    add(
-                        if (saveToBookGlossary) {
-                            "已将 ${selectedTerms.size} 项语境词存入本书词典"
-                        } else {
-                            "已启用 ${selectedTerms.size} 项本章临时语境词"
-                        },
+            if (chapterOnlyTerms.isNotEmpty()) {
+                val tempEntries = chapterOnlyTerms.map { cand ->
+                    GlossaryEntry(
+                        id = "ch-${UUID.randomUUID()}",
+                        bookId = bookId,
+                        original = cand.original.trim(),
+                        translation = cand.contextualMeaning.trim(),
+                        category = cand.category,
+                        note = cand.buildNote(),
                     )
                 }
+                val mergedTemp = (tempEntries + chapterTempTerms[ch.chapterIndex].orEmpty())
+                    .distinctBy { it.original.lowercase() }
+                chapterTempTerms[ch.chapterIndex] = mergedTemp
+                runCatching { AppContainer.glossary.saveChapterTerms(bookId, ch.chapterIndex, tempEntries) }
+            }
+
+            runCatching { AppContainer.glossary.markChapterPreReadReviewed(bookId, ch.chapterIndex) }
+
+            val hintParts = buildList {
+                if (worldviewUpdated) add("已更新全书世界观设定")
+                if (bookGlossaryTerms.isNotEmpty()) add("已存入本书词典 ${bookGlossaryTerms.size} 项")
+                if (chapterOnlyTerms.isNotEmpty()) add("仅本章生效 ${chapterOnlyTerms.size} 项专业术语")
             }
             if (hintParts.isNotEmpty()) {
                 _uiState.update { it.copy(statusHint = hintParts.joinToString("，") + "，开始精翻") }
             }
 
-            val forceTerms = if (hadTranslatedAlready) selectedTerms.map { it.original } else emptyList()
+            val allApplied = bookGlossaryTerms + chapterOnlyTerms
+            val forceTerms = if (hadTranslatedAlready) allApplied.map { it.original } else emptyList()
             if (state.doneCount < state.totalCount || forceTerms.isNotEmpty()) {
                 startChapterTranslation(
                     startParagraph = startPara,
@@ -518,6 +606,7 @@ class ReaderViewModel(
 
     fun retranslateSingle(paragraphIndex: Int, forceBackup: Boolean) {
         val ch = _uiState.value.chapter ?: return
+        val extra = chapterTempTerms[ch.chapterIndex].orEmpty()
         // 使用独立的单段重翻协程，严禁取消正在运行的整章翻译 translationJob
         singleRetranslateJob?.cancel()
         singleRetranslateJob = viewModelScope.launch {
@@ -530,6 +619,7 @@ class ReaderViewModel(
                     chapterIndex = ch.chapterIndex,
                     paragraphIndex = paragraphIndex,
                     forceBackup = forceBackup,
+                    extraTerms = extra,
                 ).collect { event ->
                     if (event is TranslationEvent.Failed) hadFailure = true
                     handleTranslationEvent(
