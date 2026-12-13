@@ -97,6 +97,8 @@ class JsonAndModelTest {
                 volumeKeyPaging = false,
                 displayMode = DisplayMode.BILINGUAL,
                 keepScreenOn = false,
+                dynamicColor = true,
+                bookshelfGrid = true,
             ),
             translation = TranslationPrefs(
                 primary = ApiConfig("deepseek", "https://api.deepseek.com/v1", "deepseek-chat", "sk-secret-primary"),
@@ -209,6 +211,10 @@ class JsonAndModelTest {
         val encoded = Json.encodeToString(readerRoute)
         val decoded = Json.decodeFromString<YiYueRoute.Reader>(encoded)
         assertEquals(readerRoute, decoded)
+        assertEquals(-1, decoded.targetParagraph)
+
+        val readerWithPara = YiYueRoute.Reader(bookId = "book-9", chapterIndex = 7, targetParagraph = 15)
+        assertEquals(readerWithPara, Json.decodeFromString<YiYueRoute.Reader>(Json.encodeToString(readerWithPara)))
 
         val glossaryRoute = YiYueRoute.Glossary(bookId = "book-123")
         assertEquals(glossaryRoute, Json.decodeFromString<YiYueRoute.Glossary>(Json.encodeToString(glossaryRoute)))

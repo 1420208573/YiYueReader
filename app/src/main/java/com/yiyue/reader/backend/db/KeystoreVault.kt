@@ -4,12 +4,16 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.model.AppSettings
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
 /**
@@ -26,6 +30,16 @@ class KeystoreVault(context: Context) {
 
     @Volatile
     private var backupDecryptFailed = false
+
+    private val _isUsingFallbackStorage = MutableStateFlow(false)
+    /** 当前是否存在因硬件 Keystore 异常而退化为 v0 本地混淆存储的 API Key，供设置页明确告警 */
+    val isUsingFallbackStorage: StateFlow<Boolean> = _isUsingFallbackStorage.asStateFlow()
+
+    private fun refreshFallbackState() {
+        val p = secretPrefs.getString(PREF_PRIMARY_KEY, null)
+        val b = secretPrefs.getString(PREF_BACKUP_KEY, null)
+        _isUsingFallbackStorage.value = p?.startsWith("v0:") == true || b?.startsWith("v0:") == true
+    }
 
     private sealed interface DecryptResult {
         data object Empty : DecryptResult
@@ -99,9 +113,11 @@ class KeystoreVault(context: Context) {
 
         // 仍失败且磁盘已有 v1: 密文时，绝不用 v0: 明文覆盖
         if (existingStored?.startsWith("v1:") == true) {
+            YiYueCrashLogger.logWarning("KeystoreVault", "硬件密钥加密失败，保留既有 v1 密文不覆盖", secondTry.exceptionOrNull())
             return null
         }
-        // 极端机型且无历史 v1 密文时退化为混淆存储，避免应用崩溃
+        // 极端机型且无历史 v1 密文时退化为本地私有混淆存储，并向设置页暴露告警横幅
+        YiYueCrashLogger.logWarning("KeystoreVault", "硬件 Keystore 不可用，API Key 降级保存于应用私有存储（v0）", secondTry.exceptionOrNull())
         return "v0:" + Base64.encodeToString(plain.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     }
 
@@ -125,7 +141,10 @@ class KeystoreVault(context: Context) {
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
             DecryptResult.Success(String(cipher.doFinal(cipherText), Charsets.UTF_8))
-        }.getOrElse { DecryptResult.Failed }
+        }.getOrElse { err ->
+            YiYueCrashLogger.logWarning("KeystoreVault", "Keystore 解密失败，跳过覆盖以保护原密文", err)
+            DecryptResult.Failed
+        }
     }
 
     @Synchronized
@@ -134,6 +153,7 @@ class KeystoreVault(context: Context) {
         val backupRes = decryptSecret(secretPrefs.getString(PREF_BACKUP_KEY, null))
         primaryDecryptFailed = primaryRes is DecryptResult.Failed
         backupDecryptFailed = backupRes is DecryptResult.Failed
+        refreshFallbackState()
         val primaryKey = (primaryRes as? DecryptResult.Success)?.plain.orEmpty()
         val backupKey = (backupRes as? DecryptResult.Success)?.plain.orEmpty()
         val raw = settingsPrefs.getString(PREF_SETTINGS_JSON, null)
@@ -200,6 +220,7 @@ class KeystoreVault(context: Context) {
 
         if (secretChanged) {
             editor.apply()
+            refreshFallbackState()
         }
         settingsPrefs.edit()
             .putString(PREF_SETTINGS_JSON, settings.toSafeJson().toString())

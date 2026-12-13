@@ -1,15 +1,19 @@
 package com.yiyue.reader.backend.db
 
+import android.content.Context
 import android.net.Uri
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.importer.LocalBookImporter
 import com.yiyue.reader.backend.translator.RealTranslationEngine
+import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.BookmarkRepository
 import com.yiyue.reader.domain.contract.BookshelfRepository
 import com.yiyue.reader.domain.contract.ReaderRepository
 import com.yiyue.reader.domain.contract.SettingsRepository
 import com.yiyue.reader.domain.contract.TranslationEngine
 import com.yiyue.reader.domain.model.Book
+import com.yiyue.reader.domain.model.BookSearchHit
 import com.yiyue.reader.domain.model.BookStatus
 import com.yiyue.reader.domain.model.Bookmark
 import com.yiyue.reader.domain.model.ChapterContent
@@ -22,7 +26,6 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,13 +53,13 @@ internal fun isChapterCacheInvalid(cached: ChapterContent?): Boolean {
 }
 
 class SqlBookshelfRepository(
+    private val context: Context,
     private val db: YiYueDatabase,
     private val settingsProvider: () -> SettingsRepository,
     private val extractorProvider: () -> NovelExtractorService,
     private val translatorProvider: () -> TranslationEngine,
+    private val healScope: CoroutineScope = AppContainer.appScope,
 ) : BookshelfRepository {
-
-    private val healScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         // 启动后静默自愈旧版本入库的年龄验证污染书名（如「需要年龄验证」）
@@ -180,6 +183,15 @@ class SqlBookshelfRepository(
     override suspend fun updateReadingProgress(bookId: String, chapterIndex: Int, paragraphIndex: Int, scrollOffset: Int) =
         withContext(Dispatchers.IO) {
             db.updateReadingProgress(bookId, chapterIndex, paragraphIndex, scrollOffset)
+        }
+
+    override suspend fun importLocalBook(uri: Uri): Book = withContext(Dispatchers.IO) {
+        LocalBookImporter.importFromUri(context, uri, db)
+    }
+
+    override suspend fun searchInBook(bookId: String, query: String, limit: Int): List<BookSearchHit> =
+        withContext(Dispatchers.IO) {
+            db.searchBlocksInBook(bookId, query, limit)
         }
 }
 

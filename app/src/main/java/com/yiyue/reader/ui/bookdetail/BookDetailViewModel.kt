@@ -4,10 +4,13 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.yiyue.reader.domain.contract.AppContainer
+import com.yiyue.reader.domain.model.BookSearchHit
 import com.yiyue.reader.domain.model.ChapterInfo
 import com.yiyue.reader.domain.model.ChapterTranslationState
 import com.yiyue.reader.domain.model.ExportOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -26,6 +29,10 @@ data class BookDetailUiState(
     val isExporting: Boolean = false,
     val pendingExportOptions: ExportOptions = ExportOptions(),
     val pendingBatchList: List<Int>? = null,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchResults: List<BookSearchHit> = emptyList(),
+    val hasSearched: Boolean = false,
 )
 
 /**
@@ -40,6 +47,47 @@ class BookDetailViewModel : ViewModel() {
 
     private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
+
+    private var searchJob: Job? = null
+
+    fun searchInBook(bookId: String, query: String, immediate: Boolean = false) {
+        searchJob?.cancel()
+        val trimmed = query.trim()
+        _uiState.update {
+            it.copy(
+                searchQuery = query,
+                isSearching = trimmed.isNotEmpty(),
+                hasSearched = if (trimmed.isEmpty()) false else it.hasSearched,
+                searchResults = if (trimmed.isEmpty()) emptyList() else it.searchResults,
+            )
+        }
+        if (trimmed.isEmpty()) return
+        searchJob = viewModelScope.launch {
+            if (!immediate) delay(240L)
+            val hits = runCatching { AppContainer.bookshelf.searchInBook(bookId, trimmed, limit = 80) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrDefault(emptyList())
+            _uiState.update {
+                it.copy(
+                    isSearching = false,
+                    searchResults = hits,
+                    hasSearched = true,
+                )
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                isSearching = false,
+                searchResults = emptyList(),
+                hasSearched = false,
+            )
+        }
+    }
 
     fun toggleBatchMode(chapters: List<ChapterInfo>) {
         _uiState.update { state ->

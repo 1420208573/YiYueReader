@@ -1,6 +1,7 @@
 package com.yiyue.reader.backend.worker
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -8,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
@@ -20,6 +22,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.yiyue.reader.backend.db.BatchJobRecord
 import com.yiyue.reader.backend.db.YiYueDatabase
+import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.BatchTranslationScheduler
 import com.yiyue.reader.domain.model.BatchJob
@@ -28,9 +31,9 @@ import com.yiyue.reader.domain.model.ChapterTranslationState
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.TranslationEvent
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,6 +55,8 @@ class BatchTranslationWorker(
         private const val CHANNEL_DONE = "yiyue_batch_done"
         private const val NOTIF_PROGRESS_ID = 4101
         private const val NOTIF_DONE_ID = 4102
+        /** Android 15 (API 35) 对 dataSync 前台服务有 24 小时内最多 6 小时的硬上限，5 小时 45 分钟主动优雅暂停保留进度 */
+        private const val MAX_DATA_SYNC_FGS_MS = (5L * 60L + 45L) * 60L * 1000L
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -78,17 +83,33 @@ class BatchTranslationWorker(
             val startPos = record.nextPos.coerceIn(0, record.chapterIndices.size)
             var done = record.job.doneChapters.coerceIn(0, total)
             var failed = record.job.failedChapters.coerceAtLeast(0)
+            val startedElapsedMs = SystemClock.elapsedRealtime()
 
-            runCatching {
-                setForeground(
-                    buildForegroundInfo(
-                        bookTitle = notifBookTitle,
-                        chapterTitle = if (isPrivateBook) "正在后台翻译…" else "准备开始…",
-                        done = done,
-                        total = total,
-                        isPrivateBook = isPrivateBook,
-                    ),
+            val fgDenied = !tryPromoteForeground(
+                buildForegroundInfo(
+                    bookTitle = notifBookTitle,
+                    chapterTitle = if (isPrivateBook) "正在后台翻译…" else "准备开始…",
+                    done = done,
+                    total = total,
+                    isPrivateBook = isPrivateBook,
+                ),
+            )
+            if (fgDenied) {
+                db.updateBatchJobProgressIfRunning(
+                    jobId = jobId,
+                    doneChapters = done,
+                    failedChapters = failed,
+                    nextPos = startPos,
+                    currentTitle = "系统限制后台启动，请打开应用后点击「继续」",
+                    status = BatchStatus.PAUSED,
                 )
+                postPausedNotification(
+                    notifBookTitle,
+                    done,
+                    total,
+                    "系统限制后台前台服务启动，已保存当前进度，请打开应用点击「继续」。",
+                )
+                return@withContext Result.success()
             }
 
             for (pos in startPos until record.chapterIndices.size) {
@@ -100,7 +121,27 @@ class BatchTranslationWorker(
                         Result.retry()
                     }
                 }
-                // 每翻译一章自动续期 15 分钟防休眠锁，支持数百章超长篇挂机不断流
+                // Android 15 (API 35+) dataSync 前台服务 6 小时硬限优雅挂起，避免被系统强杀或抛异常
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                    SystemClock.elapsedRealtime() - startedElapsedMs >= MAX_DATA_SYNC_FGS_MS
+                ) {
+                    db.updateBatchJobProgressIfRunning(
+                        jobId = jobId,
+                        doneChapters = done,
+                        failedChapters = failed,
+                        nextPos = pos,
+                        currentTitle = "已达系统单次后台时长上限，进度已存，点「继续」续译",
+                        status = BatchStatus.PAUSED,
+                    )
+                    postPausedNotification(
+                        notifBookTitle,
+                        done,
+                        total,
+                        "已接近 Android 15 后台运行 6 小时配额上限，已完成 $done/$total 章，打开应用点「继续」即可断点续译。",
+                    )
+                    return@withContext Result.success()
+                }
+                // 每翻译一章自动续期 15 分钟防休眠锁，避免锁屏断流
                 runCatching { wakeLock?.acquire(15 * 60 * 1000L) }
 
                 val latest = db.getBatchJobRecord(jobId) ?: return@withContext Result.success()
@@ -121,17 +162,15 @@ class BatchTranslationWorker(
                 )
                 if (!stillRunningStart) return@withContext Result.success()
 
-                runCatching {
-                    setForeground(
-                        buildForegroundInfo(
-                            bookTitle = notifBookTitle,
-                            chapterTitle = displayChTitle,
-                            done = done,
-                            total = total,
-                            isPrivateBook = isPrivateBook,
-                        ),
-                    )
-                }
+                tryPromoteForeground(
+                    buildForegroundInfo(
+                        bookTitle = notifBookTitle,
+                        chapterTitle = displayChTitle,
+                        done = done,
+                        total = total,
+                        isPrivateBook = isPrivateBook,
+                    ),
+                )
 
                 // 若开启了开翻前预读，后台锁屏队列静默提取本章专业术语/特色用语作为仅本章生效的临时参考（不写入全书词典）；若本书尚无世界观则自动初始化供全书共享
                 val autoExtraTerms = if (AppContainer.settings.settings.value.translation.preReadIdiomsBeforeTranslate) {
@@ -242,6 +281,46 @@ class BatchTranslationWorker(
         }
     }
 
+    /**
+     * 尝试提升或刷新前台通知。遇到 Android 12+ ForegroundServiceStartNotAllowedException 时返回 false 以便优雅暂停。
+     */
+    private suspend fun tryPromoteForeground(info: ForegroundInfo): Boolean {
+        return try {
+            setForeground(info)
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val isStartDenied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            YiYueCrashLogger.logWarning(
+                "BatchWorker",
+                if (isStartDenied) "前台服务启动被系统限制（配额耗尽或后台限制）" else "刷新前台服务通知失败",
+                e,
+            )
+            !isStartDenied
+        }
+    }
+
+    private fun postPausedNotification(bookTitle: String, done: Int, total: Int, detail: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = NotificationCompat.Builder(applicationContext, CHANNEL_DONE)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("译阅 · 《$bookTitle》批量翻译已暂停（$done/$total）")
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+            .setAutoCancel(true)
+            .build()
+        nm.notify(NOTIF_DONE_ID, notif)
+    }
+
     private fun postCompletionNotification(bookTitle: String, done: Int, failed: Int) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -269,13 +348,12 @@ class BatchTranslationWorker(
 class RealBatchScheduler(
     private val context: Context,
     private val db: YiYueDatabase,
+    private val appScope: CoroutineScope = AppContainer.appScope,
 ) : BatchTranslationScheduler {
-
-    private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         // 启动时自动检查是否有因系统强杀而孤立卡在「翻译中」的任务，自动置为「已暂停」方便一键继续
-        recoveryScope.launch {
+        appScope.launch {
             runCatching {
                 val wm = WorkManager.getInstance(context)
                 for (job in db.listBatchJobs()) {

@@ -1,6 +1,7 @@
 package com.yiyue.reader.ui.browser
 
 import android.annotation.SuppressLint
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -88,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.net.SharedHttpClient
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.JsEvaluator
 import com.yiyue.reader.domain.model.Bookmark
@@ -167,6 +169,7 @@ class BrowserSessionState {
         isWebViewDestroyed = true
         if (wv != null) {
             (wv.parent as? ViewGroup)?.removeView(wv)
+            (wv.context as? MutableContextWrapper)?.baseContext = wv.context.applicationContext
             runCatching { wv.stopLoading() }
             runCatching { wv.destroy() }
         }
@@ -358,10 +361,11 @@ fun BrowserScreen(
                         factory = { ctx ->
                             val existing = session.webViewRef
                             if (existing != null && !session.isWebViewDestroyed) {
+                                (existing.context as? MutableContextWrapper)?.baseContext = ctx
                                 (existing.parent as? ViewGroup)?.removeView(existing)
                                 existing
                             } else {
-                                WebView(ctx).apply {
+                                WebView(MutableContextWrapper(ctx)).apply {
                                     val wv = this
                                     layoutParams = ViewGroup.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -370,8 +374,6 @@ fun BrowserScreen(
                                     this.settings.apply {
                                         javaScriptEnabled = true
                                         domStorageEnabled = true
-                                        @Suppress("DEPRECATION")
-                                        setDatabaseEnabled(true)
                                         allowFileAccess = false
                                         allowContentAccess = false
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -432,7 +434,7 @@ fun BrowserScreen(
                                                     val targetHost = reqUri.host.orEmpty().lowercase()
                                                     if (currentHost.isNotEmpty() &&
                                                         targetHost.isNotEmpty() &&
-                                                        extractRootDomain(targetHost) != extractRootDomain(currentHost) &&
+                                                        SharedHttpClient.extractRootDomain(targetHost) != SharedHttpClient.extractRootDomain(currentHost) &&
                                                         !isAllowedAuthOrSecurityHost(targetHost)
                                                     ) {
                                                         session.blockedRedirect = BlockedRedirectNotice(
@@ -534,6 +536,7 @@ fun BrowserScreen(
                                             session.webViewRef = null
                                             if (view != null) {
                                                 (view.parent as? ViewGroup)?.removeView(view)
+                                                (view.context as? MutableContextWrapper)?.baseContext = view.context.applicationContext
                                                 runCatching { view.destroy() }
                                             }
                                             session.renderCrashNotice = "网页渲染进程异常，已自动重置，请点击重新加载"
@@ -553,8 +556,9 @@ fun BrowserScreen(
                             }
                         },
                         onRelease = { wv ->
-                            // 切换底部标签时仅从旧容器卸下并暂停省电，保留 WebView 实例不销毁
+                            // 切换底部标签或 Activity 重建时卸下并解绑 Activity Context，彻底杜绝旧 Activity 泄漏，同时保留 WebView 实例
                             (wv.parent as? ViewGroup)?.removeView(wv)
+                            (wv.context as? MutableContextWrapper)?.baseContext = wv.context.applicationContext
                             if (!session.isWebViewDestroyed && wv === session.webViewRef) {
                                 runCatching { wv.onPause() }
                             }
@@ -1263,25 +1267,6 @@ private fun normalizeUserUrl(raw: String): String {
         return "https://$trimmed"
     }
     return "https://www.bing.com/search?q=${Uri.encode(trimmed)}"
-}
-
-private val SECOND_LEVEL_TLDS = setOf(
-    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-    "co.uk", "org.uk", "ac.uk", "gov.uk",
-    "com.cn", "net.cn", "org.cn", "gov.cn",
-    "com.tw", "org.tw", "com.hk", "com.au", "com.br", "co.kr",
-)
-
-private fun extractRootDomain(host: String): String {
-    val clean = host.lowercase().trimEnd('.')
-    val parts = clean.split('.').filter { it.isNotEmpty() }
-    if (parts.size <= 2) return clean
-    val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
-    return if (lastTwo in SECOND_LEVEL_TLDS && parts.size >= 3) {
-        "${parts[parts.size - 3]}.$lastTwo"
-    } else {
-        lastTwo
-    }
 }
 
 private fun isAllowedAuthOrSecurityHost(host: String): Boolean {

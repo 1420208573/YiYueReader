@@ -350,7 +350,7 @@ class LlmHttpClient {
             val contentText = extractMessageText(msgObj?.opt("content")).trim()
             // 兼容部分网关把结果放在 text 字段，并自动剥离推理模型的 <think>...</think> 思考过程
             val rawText = contentText.ifBlank { choice.optString("text", "").trim() }
-            val text = stripThinkingTags(rawText, isPreview = false)
+            val text = stripThinkingTags(rawText)
 
             if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
                 throw LlmRefusalException("接口触发内容审查过滤 ($finishReason)")
@@ -443,7 +443,7 @@ class LlmHttpClient {
                     val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: throw FallbackToNonStreamException()
                     val contentText = extractMessageText(choice.optJSONObject("message")?.opt("content")).trim()
                     val rawText = contentText.ifBlank { choice.optString("text", "").trim() }
-                    val text = stripThinkingTags(rawText, isPreview = false)
+                    val text = stripThinkingTags(rawText)
                     val reason = choice.optString("finish_reason", "")
                     if (reason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
                         throw LlmRefusalException("触发内容审查过滤 ($reason)")
@@ -511,7 +511,7 @@ class LlmHttpClient {
                             sb.append(piece)
                             val now = System.currentTimeMillis()
                             if (now - lastEmitAt >= 90L) {
-                                val cleanedPreview = stripThinkingTags(sb.toString(), isPreview = true)
+                                val cleanedPreview = stripThinkingTags(sb.toString())
                                 if (cleanedPreview.isNotEmpty()) {
                                     lastEmitAt = now
                                     onPreview(cleanedPreview)
@@ -530,7 +530,7 @@ class LlmHttpClient {
 
                 if (!sawEvent && sb.isEmpty()) throw FallbackToNonStreamException()
 
-                val resultText = stripThinkingTags(sb.toString(), isPreview = false)
+                val resultText = stripThinkingTags(sb.toString())
                 if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
                     throw LlmRefusalException("触发内容审查过滤 ($finishReason)")
                 }
@@ -580,7 +580,7 @@ class LlmHttpClient {
     }
 
     /** 自动剥离 DeepSeek-R1 / Qwen3 / 推理模型可能内嵌在 content 中的 <think>...</think> 思考独白 */
-    internal fun stripThinkingTags(raw: String, @Suppress("UNUSED_PARAMETER") isPreview: Boolean): String {
+    internal fun stripThinkingTags(raw: String): String {
         var s = raw.replace(closedThinkRegex, "")
         if (s.contains("<think>", ignoreCase = true)) {
             s = s.replace(openThinkRegex, "")

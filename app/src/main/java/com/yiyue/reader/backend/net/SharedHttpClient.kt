@@ -1,6 +1,7 @@
 package com.yiyue.reader.backend.net
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -94,10 +95,15 @@ object SharedHttpClient {
         return host
     }
 
-    private fun extractRootDomain(host: String): String {
-        if (isIpAddress(host)) return host
-        val labels = host.split('.')
-        if (labels.size <= 2) return host
+    /**
+     * 提取主机名对应的主域（eTLD+1），纯 JVM 实现。
+     * 支持大小写规范化、IPv4/IPv6 原样返回及常见二级公共后缀（如 co.jp / com.cn / co.uk）。
+     */
+    fun extractRootDomain(host: String): String {
+        val clean = normalizeHost(host) ?: host.trim().lowercase(Locale.ROOT).trimEnd('.')
+        if (clean.isEmpty() || isIpAddress(clean)) return clean
+        val labels = clean.split('.').filter { it.isNotEmpty() }
+        if (labels.size <= 2) return labels.joinToString(".")
         val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
         return if (lastTwo in SECOND_LEVEL_PUBLIC_SUFFIXES) {
             "${labels[labels.size - 3]}.$lastTwo"
@@ -155,6 +161,19 @@ object YiYueCrashLogger {
             .replace(SK_TOKEN_REGEX, REDACTED)
             .replace(API_KEY_REGEX, REDACTED)
             .replace(COOKIE_REGEX, REDACTED)
+    }
+
+    /** 记录脱敏告警日志，避免关键路径静默吞掉异常 */
+    fun logWarning(tag: String, message: String, throwable: Throwable? = null) {
+        val safeMsg = sanitize(message)
+        runCatching {
+            if (throwable != null) {
+                val safeErr = sanitize("${throwable::class.java.simpleName}: ${throwable.message.orEmpty()}")
+                Log.w("YiYue:$tag", "$safeMsg ($safeErr)")
+            } else {
+                Log.w("YiYue:$tag", safeMsg)
+            }
+        }
     }
 
     fun readLastCrashLog(context: Context): String? {

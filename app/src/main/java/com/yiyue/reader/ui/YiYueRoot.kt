@@ -1,5 +1,10 @@
 package com.yiyue.reader.ui
 
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,7 +64,11 @@ sealed interface YiYueRoute {
     data object Settings : YiYueRoute
 
     @Serializable
-    data class Reader(val bookId: String, val chapterIndex: Int) : YiYueRoute
+    data class Reader(
+        val bookId: String,
+        val chapterIndex: Int,
+        val targetParagraph: Int = -1,
+    ) : YiYueRoute
 
     @Serializable
     data class BookDetail(val bookId: String) : YiYueRoute
@@ -178,8 +187,29 @@ fun YiYueRoot(
                         NavHost(
                             navController = navController,
                             startDestination = YiYueRoute.Bookshelf,
+                            enterTransition = {
+                                slideInHorizontally(animationSpec = tween(240)) { it / 6 } +
+                                    fadeIn(animationSpec = tween(220))
+                            },
+                            exitTransition = {
+                                slideOutHorizontally(animationSpec = tween(220)) { -it / 10 } +
+                                    fadeOut(animationSpec = tween(160))
+                            },
+                            popEnterTransition = {
+                                slideInHorizontally(animationSpec = tween(220)) { -it / 10 } +
+                                    fadeIn(animationSpec = tween(200))
+                            },
+                            popExitTransition = {
+                                slideOutHorizontally(animationSpec = tween(220)) { it / 6 } +
+                                    fadeOut(animationSpec = tween(180))
+                            },
                         ) {
-                            composable<YiYueRoute.Bookshelf> {
+                            composable<YiYueRoute.Bookshelf>(
+                                enterTransition = { fadeIn(tween(180)) },
+                                exitTransition = { fadeOut(tween(140)) },
+                                popEnterTransition = { fadeIn(tween(180)) },
+                                popExitTransition = { fadeOut(tween(140)) },
+                            ) {
                                 BookshelfScreen(
                                     onOpenReader = { id, ch -> navController.navigate(YiYueRoute.Reader(id, ch)) },
                                     onOpenDetail = { id -> navController.navigate(YiYueRoute.BookDetail(id)) },
@@ -187,7 +217,12 @@ fun YiYueRoot(
                                 )
                             }
 
-                            composable<YiYueRoute.Browser> {
+                            composable<YiYueRoute.Browser>(
+                                enterTransition = { fadeIn(tween(180)) },
+                                exitTransition = { fadeOut(tween(140)) },
+                                popEnterTransition = { fadeIn(tween(180)) },
+                                popExitTransition = { fadeOut(tween(140)) },
+                            ) {
                                 BrowserScreen(
                                     session = browserSession,
                                     incomingSharedUrl = incomingSharedUrl,
@@ -196,7 +231,12 @@ fun YiYueRoot(
                                 )
                             }
 
-                            composable<YiYueRoute.Settings> {
+                            composable<YiYueRoute.Settings>(
+                                enterTransition = { fadeIn(tween(180)) },
+                                exitTransition = { fadeOut(tween(140)) },
+                                popEnterTransition = { fadeIn(tween(180)) },
+                                popExitTransition = { fadeOut(tween(140)) },
+                            ) {
                                 SettingsScreen()
                             }
 
@@ -205,6 +245,7 @@ fun YiYueRoot(
                                 ReaderScreen(
                                     bookId = route.bookId,
                                     initialChapterIndex = route.chapterIndex,
+                                    initialTargetParagraph = route.targetParagraph,
                                     onBack = { navController.popBackStack() },
                                     onOpenDetail = { id ->
                                         if (navController.previousBackStackEntry?.destination?.hasRoute<YiYueRoute.BookDetail>() == true) {
@@ -228,9 +269,9 @@ fun YiYueRoot(
                                 BookDetailScreen(
                                     bookId = route.bookId,
                                     onBack = { navController.popBackStack() },
-                                    onOpenReader = { id, ch ->
+                                    onOpenReader = { id, ch, para ->
                                         val cameFromReader = navController.previousBackStackEntry?.destination?.hasRoute<YiYueRoute.Reader>() == true
-                                        navController.navigate(YiYueRoute.Reader(id, ch)) {
+                                        navController.navigate(YiYueRoute.Reader(id, ch, para)) {
                                             if (cameFromReader) {
                                                 popUpTo<YiYueRoute.Reader> { inclusive = true }
                                             }

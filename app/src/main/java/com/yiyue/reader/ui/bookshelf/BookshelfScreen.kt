@@ -1,10 +1,15 @@
 package com.yiyue.reader.ui.bookshelf
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,6 +35,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
@@ -36,16 +43,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -66,13 +70,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
@@ -82,12 +90,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.ui.privacy.authenticatePrivateShelf
 import com.yiyue.reader.ui.privacy.findFragmentActivity
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
 import com.yiyue.reader.ui.theme.YiYueIcons
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -106,6 +117,8 @@ fun BookshelfScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
 
+    val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
+    val isGridMode = settings.reading.bookshelfGrid
     val allBooks by AppContainer.bookshelf.observeBooks().collectAsStateWithLifecycle(initialValue = emptyList())
     val allTags by AppContainer.bookshelf.observeTags().collectAsStateWithLifecycle(initialValue = emptyList())
 
@@ -114,10 +127,38 @@ fun BookshelfScreen(
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var isCheckingUpdates by remember { mutableStateOf(false) }
+    var isImportingLocal by remember { mutableStateOf(false) }
     var showTagManager by remember { mutableStateOf(false) }
+    var actionSheetBook by remember { mutableStateOf<Book?>(null) }
     var tagEditingBook by remember { mutableStateOf<Book?>(null) }
     var renameTargetBook by remember { mutableStateOf<Book?>(null) }
     var deleteConfirmBook by remember { mutableStateOf<Book?>(null) }
+
+    val localImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null && !isImportingLocal) {
+            scope.launch {
+                isImportingLocal = true
+                try {
+                    val imported = AppContainer.bookshelf.importLocalBook(uri)
+                    snackbarHostState.showSnackbar(
+                        "已导入《${imported.displayTitle}》（共 ${imported.totalChapters} 章）",
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    snackbarHostState.showSnackbar("导入失败：${err.message ?: "请确认文件为有效 EPUB 或 TXT"}")
+                } finally {
+                    isImportingLocal = false
+                }
+            }
+        }
+    }
+
+    fun launchLocalImport() {
+        localImportLauncher.launch(arrayOf("application/epub+zip", "text/plain", "*/*"))
+    }
 
     BackHandler(enabled = showSearchBar || isSecondFloorOpen) {
         if (showSearchBar) {
@@ -145,6 +186,10 @@ fun BookshelfScreen(
             }
             .sortedByDescending { it.lastReadAt }
     }
+
+    val showHeroCard = !isSecondFloorOpen && selectedTag == null && searchQuery.isBlank() && visibleBooks.isNotEmpty()
+    val heroBook = if (showHeroCard) visibleBooks.first() else null
+    val shelfBooks = if (showHeroCard) visibleBooks.drop(1) else visibleBooks
 
     // 两段式下拉阻尼阈值：76dp 检查更新；156dp 震动提示并进入二楼私密书架
     val density = LocalDensity.current
@@ -201,7 +246,7 @@ fun BookshelfScreen(
                 val res = AppContainer.bookshelf.checkForUpdates()
                 val msg = if (res.newChapters > 0) {
                     if (res.autoTranslateQueued > 0) {
-                        "发现 ${res.booksWithUpdates} 本书有新章节，已自动翻成熟肉"
+                        "发现 ${res.booksWithUpdates} 本书有新章节，已自动完成翻译"
                     } else {
                         "发现 ${res.booksWithUpdates} 本书共 ${res.newChapters} 章更新"
                     }
@@ -286,7 +331,7 @@ fun BookshelfScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (isSecondFloorOpen) {
@@ -319,11 +364,38 @@ fun BookshelfScreen(
                             color = palette.textPrimary,
                         )
                         Text(
-                            text = if (AppContainer.isPreviewData) "演示书架 · 轻拉查更新" else "共 ${visibleBooks.size} 本在读",
+                            text = "共 ${visibleBooks.size} 本在读",
                             fontSize = 12.sp,
                             color = palette.textSecondary,
                         )
                     }
+                }
+
+                IconButton(
+                    onClick = { launchLocalImport() },
+                    enabled = !isImportingLocal,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "导入本地 EPUB / TXT",
+                        tint = palette.accent,
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        scope.launch {
+                            AppContainer.settings.update {
+                                it.copy(reading = it.reading.copy(bookshelfGrid = !isGridMode))
+                            }
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (isGridMode) YiYueIcons.ViewAgenda else YiYueIcons.GridView,
+                        contentDescription = if (isGridMode) "切换列表视图" else "切换封面宫格视图",
+                        tint = palette.textSecondary,
+                    )
                 }
 
                 IconButton(onClick = {
@@ -343,6 +415,19 @@ fun BookshelfScreen(
                         contentDescription = "管理标签",
                         tint = palette.textSecondary,
                     )
+                }
+            }
+
+            if (isImportingLocal) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = palette.accent)
+                    Text("正在解析并导入本地电子书…", fontSize = 12.5.sp, color = palette.accent)
                 }
             }
 
@@ -396,7 +481,7 @@ fun BookshelfScreen(
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
 
             // 两段式下拉指示区
             if (pullHeightDp > 0.dp) {
@@ -467,77 +552,155 @@ fun BookshelfScreen(
                 }
             }
 
-            // 书籍信息卡片列表
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .nestedScroll(nestedScrollConnection),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (visibleBooks.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillParentMaxHeight(0.65f)
-                                .fillMaxWidth(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = when {
-                                        searchQuery.isNotBlank() -> "未找到匹配「$searchQuery」的书籍"
-                                        isSecondFloorOpen -> "私密书架暂无藏书"
-                                        else -> "书架还是空的"
+            // 书架内容区（支持信息列表 / 双列封面宫格平滑切换，保留两段式下拉）
+            AnimatedContent(
+                targetState = isGridMode,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                label = "bookshelfLayout",
+                modifier = Modifier.fillMaxSize(),
+            ) { gridEnabled ->
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(nestedScrollConnection),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (visibleBooks.isEmpty()) {
+                        item(key = "empty_shelf") {
+                            Box(
+                                modifier = Modifier
+                                    .fillParentMaxHeight(0.65f)
+                                    .fillMaxWidth(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = when {
+                                            searchQuery.isNotBlank() -> "未找到匹配「$searchQuery」的书籍"
+                                            isSecondFloorOpen -> "私密书架暂无藏书"
+                                            else -> "书架还是空的"
+                                        },
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textPrimary,
+                                    )
+                                    Text(
+                                        text = when {
+                                            searchQuery.isNotBlank() -> "换个关键词试试，支持按中文名、外文原名、作者或网站域名搜索"
+                                            isSecondFloorOpen -> "在一楼书架卡片右上角菜单选择「移入二楼私密书架」即可隐藏到这里"
+                                            else -> "去底部「逛书」页收藏外文小说，或直接导入本地 EPUB / TXT 原文开始阅读"
+                                        },
+                                        fontSize = 13.sp,
+                                        color = palette.textSecondary,
+                                    )
+                                    if (searchQuery.isBlank() && !isSecondFloorOpen) {
+                                        Spacer(Modifier.height(4.dp))
+                                        OutlinedButton(
+                                            onClick = { launchLocalImport() },
+                                            enabled = !isImportingLocal,
+                                        ) {
+                                            Icon(Icons.Rounded.Add, null, modifier = Modifier.size(17.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("导入本地 EPUB / TXT")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (heroBook != null) {
+                            item(key = "hero_${heroBook.id}") {
+                                ContinueReadingHeroCard(
+                                    book = heroBook,
+                                    onContinue = {
+                                        scope.launch { AppContainer.bookshelf.markFreshUpdateSeen(heroBook.id) }
+                                        onOpenReader(heroBook.id, -1)
                                     },
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.textPrimary,
+                                    onOpenDetail = { onOpenDetail(heroBook.id) },
+                                    onMore = { actionSheetBook = heroBook },
                                 )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = when {
-                                        searchQuery.isNotBlank() -> "换个关键词试试，支持按中文名、外文原名、作者或网站域名搜索"
-                                        isSecondFloorOpen -> "在一楼书架卡片右上角菜单选择「移入二楼私密书架」即可隐藏到这里"
-                                        else -> "去底部「逛书」页找一本喜欢的小说收进书架吧"
+                            }
+                            if (shelfBooks.isNotEmpty()) {
+                                item(key = "section_all_books") {
+                                    Text(
+                                        text = "全部藏书（${shelfBooks.size}）",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textSecondary,
+                                        modifier = Modifier.padding(top = 2.dp, start = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (gridEnabled) {
+                            val rows = shelfBooks.chunked(2)
+                            items(rows, key = { row -> "grid_${row.joinToString("_") { it.id }}" }) { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    pair.forEach { book ->
+                                        BookCoverGridCard(
+                                            book = book,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                scope.launch { AppContainer.bookshelf.markFreshUpdateSeen(book.id) }
+                                                onOpenReader(book.id, -1)
+                                            },
+                                            onMore = { actionSheetBook = book },
+                                        )
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        } else {
+                            items(shelfBooks, key = { it.id }) { book ->
+                                BookInfoCard(
+                                    book = book,
+                                    onClick = {
+                                        scope.launch { AppContainer.bookshelf.markFreshUpdateSeen(book.id) }
+                                        onOpenReader(book.id, -1)
                                     },
-                                    fontSize = 13.sp,
-                                    color = palette.textSecondary,
+                                    onMore = { actionSheetBook = book },
                                 )
                             }
                         }
-                    }
-                } else {
-                    items(visibleBooks, key = { it.id }) { book ->
-                        BookInfoCard(
-                            book = book,
-                            onClick = {
-                                scope.launch { AppContainer.bookshelf.markFreshUpdateSeen(book.id) }
-                                onOpenReader(book.id, -1)
-                            },
-                            onOpenDetail = { onOpenDetail(book.id) },
-                            onOpenGlossary = { onOpenGlossary(book.id) },
-                            onEditTags = { tagEditingBook = book },
-                            onRename = { renameTargetBook = book },
-                            onTogglePrivate = {
-                                scope.launch {
-                                    AppContainer.bookshelf.setPrivate(book.id, !book.isPrivate)
-                                    snackbarHostState.showSnackbar(
-                                        if (!book.isPrivate) "已移入二楼私密书架" else "已移回一楼书架",
-                                    )
-                                }
-                            },
-                            onDelete = { deleteConfirmBook = book },
-                        )
                     }
                 }
             }
         }
     }
 
+    actionSheetBook?.let { book ->
+        BookActionSheet(
+            book = book,
+            onOpenDetail = { onOpenDetail(book.id) },
+            onOpenGlossary = { onOpenGlossary(book.id) },
+            onRename = { renameTargetBook = book },
+            onEditTags = { tagEditingBook = book },
+            onTogglePrivate = {
+                scope.launch {
+                    AppContainer.bookshelf.setPrivate(book.id, !book.isPrivate)
+                    snackbarHostState.showSnackbar(
+                        if (!book.isPrivate) "已移入二楼私密书架" else "已移回一楼书架",
+                    )
+                }
+            },
+            onDelete = { deleteConfirmBook = book },
+            onDismiss = { actionSheetBook = null },
+        )
+    }
+
     if (showTagManager) {
-        TagManagerDialog(
+        TagManagerSheet(
             tags = allTags,
             onCreateTag = { name -> scope.launch { AppContainer.bookshelf.createTag(name) } },
             onDeleteTag = { name ->
@@ -551,7 +714,7 @@ fun BookshelfScreen(
     }
 
     tagEditingBook?.let { book ->
-        EditBookTagsDialog(
+        EditBookTagsSheet(
             book = book,
             allTags = allTags,
             onSave = { tags ->
@@ -592,110 +755,344 @@ fun BookshelfScreen(
 }
 
 @Composable
-fun BookTitleEditorDialog(
+private fun ContinueReadingHeroCard(
     book: Book,
-    onSaved: (String) -> Unit,
-    onDismiss: () -> Unit,
+    onContinue: () -> Unit,
+    onOpenDetail: () -> Unit,
+    onMore: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
-    val scope = rememberCoroutineScope()
-    var origTitle by remember(book.id) { mutableStateOf(book.titleOriginal) }
-    var titleInput by remember(book.id) { mutableStateOf(book.titleZh ?: book.titleOriginal) }
-    var isRecognizing by remember { mutableStateOf(false) }
-    var hintMsg by remember { mutableStateOf<String?>(null) }
-
-    AlertDialog(
-        onDismissRequest = { if (!isRecognizing) onDismiss() },
-        title = { Text("AI 识别与修改书名") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "外文原名：$origTitle",
-                    fontSize = 12.5.sp,
-                    color = palette.textSecondary,
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onContinue),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                BookCoverArt(
+                    book = book,
+                    modifier = Modifier
+                        .width(68.dp)
+                        .height(94.dp),
+                    compact = true,
                 )
-                Button(
-                    onClick = {
-                        scope.launch {
-                            isRecognizing = true
-                            hintMsg = "正在通过网页结构与正文内容识别书名…"
-                            runCatching {
-                                val (recognizedOrig, suggestedZh) = AppContainer.bookshelf.recognizeBookTitleWithAi(book.id)
-                                origTitle = recognizedOrig
-                                titleInput = suggestedZh
-                                hintMsg = "AI 已识别原名《$recognizedOrig》，可直接保存或手动微调下方书名"
-                            }.onFailure { err ->
-                                hintMsg = "AI 识别未完成：${err.message ?: "请检查接口配置，也可直接手动输入"}"
-                            }
-                            isRecognizing = false
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.accent.copy(alpha = 0.13f),
+                        ) {
+                            Text(
+                                text = "最近在读",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
                         }
-                    },
-                    enabled = !isRecognizing,
-                    modifier = Modifier.fillMaxWidth(),
+                        if (book.hasFreshTranslatedUpdate) {
+                            Spacer(Modifier.width(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.badgeBg,
+                            ) {
+                                Text(
+                                    text = if (book.newChapterCount > 0) "新章已译 +${book.newChapterCount}" else "新章已译",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.badgeFg,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(onClick = onMore, modifier = Modifier.size(28.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "书籍菜单",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = book.displayTitle,
+                        fontSize = 17.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = book.readingChapterTitle?.let {
+                            "读至：$it（第 ${book.readingParagraphIndex + 1} 段）"
+                        } ?: "${book.sourceSite} · 共 ${book.totalChapters} 章",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { book.translatedFraction },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = palette.accent,
+                            trackColor = palette.surfaceVariant,
+                        )
+                        Text(
+                            text = "${book.translatedChapters}/${book.totalChapters}章",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.accent,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onContinue,
+                    modifier = Modifier.weight(1.4f),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.accent,
                         contentColor = palette.onAccent,
                     ),
                 ) {
-                    if (isRecognizing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = palette.onAccent,
+                    Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("继续阅读")
+                }
+                OutlinedButton(
+                    onClick = onOpenDetail,
+                    modifier = Modifier.weight(0.9f),
+                ) {
+                    Text("目录 / 检索")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BookCoverGridCard(
+    book: Book,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    onMore: () -> Unit,
+) {
+    val palette = LocalYiYuePalette.current
+    Card(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.76f),
+            ) {
+                BookCoverArt(
+                    book = book,
+                    modifier = Modifier.fillMaxSize(),
+                    compact = false,
+                )
+                if (book.hasFreshTranslatedUpdate) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.badgeBg,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp),
+                    ) {
+                        Text(
+                            text = if (book.newChapterCount > 0) "+${book.newChapterCount}" else "新译",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.badgeFg,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         )
-                        Spacer(Modifier.width(8.dp))
-                        Text("AI 正在识别书名…")
-                    } else {
-                        Icon(YiYueIcons.AutoAwesome, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("AI 自动识别书名并汉化")
                     }
                 }
-                hintMsg?.let {
-                    Text(it, fontSize = 12.sp, color = palette.accent, lineHeight = 17.sp)
+                IconButton(
+                    onClick = onMore,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .size(28.dp)
+                        .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(999.dp)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "书籍菜单",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
-                OutlinedTextField(
-                    value = titleInput,
-                    onValueChange = { titleInput = it },
-                    label = { Text("手动修改显示书名（留空则显示原名）") },
-                    singleLine = true,
+            }
+
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = book.displayTitle,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 19.sp,
+                )
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = book.sourceSite,
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 4.dp),
+                    )
+                    Text(
+                        text = "${book.translatedChapters}/${book.totalChapters}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.accent,
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { book.translatedFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = palette.accent,
+                    trackColor = palette.surfaceVariant,
                 )
             }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    scope.launch {
-                        runCatching { AppContainer.bookshelf.renameBook(book.id, titleInput) }
-                        onSaved("书名已更新")
-                    }
-                },
-                enabled = !isRecognizing,
-            ) { Text("保存") }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                enabled = !isRecognizing,
-            ) { Text("取消") }
-        },
-    )
+        }
+    }
+}
+
+@Composable
+private fun BookCoverArt(
+    book: Book,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val palette = LocalYiYuePalette.current
+    val coverColors = remember(book.id, palette.isDark) {
+        val swatches = if (palette.isDark) {
+            listOf(
+                Color(0xFF283447) to Color(0xFF1A2230),
+                Color(0xFF3A2D36) to Color(0xFF231B22),
+                Color(0xFF263B34) to Color(0xFF182622),
+                Color(0xFF3E3326) to Color(0xFF262018),
+                Color(0xFF2E2C44) to Color(0xFF1E1D2E),
+            )
+        } else {
+            listOf(
+                Color(0xFF425449) to Color(0xFF2B3830),
+                Color(0xFF7B4A38) to Color(0xFF533024),
+                Color(0xFF3D4E63) to Color(0xFF263342),
+                Color(0xFF6B5A45) to Color(0xFF483C2D),
+                Color(0xFF56445D) to Color(0xFF382C3D),
+            )
+        }
+        swatches[abs(book.id.hashCode()) % swatches.size]
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(if (compact) 10.dp else 0.dp))
+            .background(Brush.verticalGradient(listOf(coverColors.first, coverColors.second))),
+    ) {
+        if (!book.coverUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = book.coverUrl,
+                contentDescription = book.displayTitle,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(if (compact) 8.dp else 12.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = Color.White.copy(alpha = 0.16f),
+                ) {
+                    Text(
+                        text = book.language.label,
+                        fontSize = if (compact) 9.sp else 10.sp,
+                        color = Color.White.copy(alpha = 0.92f),
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+                Text(
+                    text = book.displayTitle,
+                    fontSize = if (compact) 11.sp else 14.5.sp,
+                    lineHeight = if (compact) 14.sp else 20.sp,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White.copy(alpha = 0.95f),
+                    maxLines = if (compact) 3 else 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!compact) {
+                    Text(
+                        text = book.author.ifBlank { book.sourceSite },
+                        fontSize = 10.5.sp,
+                        color = Color.White.copy(alpha = 0.72f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun BookInfoCard(
     book: Book,
     onClick: () -> Unit,
-    onOpenDetail: () -> Unit,
-    onOpenGlossary: () -> Unit,
-    onEditTags: () -> Unit,
-    onRename: () -> Unit,
-    onTogglePrivate: () -> Unit,
-    onDelete: () -> Unit,
+    onMore: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
-    var menuExpanded by remember { mutableStateOf(false) }
 
     Card(
         modifier = Modifier
@@ -732,7 +1129,7 @@ private fun BookInfoCard(
                                 color = palette.badgeBg,
                             ) {
                                 Text(
-                                    text = if (book.newChapterCount > 0) "熟肉就绪 +${book.newChapterCount}" else "熟肉就绪",
+                                    text = if (book.newChapterCount > 0) "新章已译 +${book.newChapterCount}" else "新章已译",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.badgeFg,
@@ -752,49 +1149,15 @@ private fun BookInfoCard(
                     )
                 }
 
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "书籍菜单",
-                            tint = palette.textSecondary,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("章节目录与导出") },
-                            onClick = { menuExpanded = false; onOpenDetail() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("世界观与专属词典") },
-                            onClick = { menuExpanded = false; onOpenGlossary() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("AI 识别 / 修改书名") },
-                            onClick = { menuExpanded = false; onRename() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("编辑分类标签") },
-                            onClick = { menuExpanded = false; onEditTags() },
-                        )
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(YiYueIcons.VisibilityOff, null, modifier = Modifier.size(18.dp)) },
-                            text = { Text(if (book.isPrivate) "移回一楼书架" else "移入二楼私密书架") },
-                            onClick = { menuExpanded = false; onTogglePrivate() },
-                        )
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(YiYueIcons.DeleteOutline, null, modifier = Modifier.size(18.dp)) },
-                            text = { Text("删除书籍") },
-                            onClick = { menuExpanded = false; onDelete() },
-                        )
-                    }
+                IconButton(
+                    onClick = onMore,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "书籍菜单",
+                        tint = palette.textSecondary,
+                    )
                 }
             }
 
@@ -857,100 +1220,4 @@ private fun BookInfoCard(
             }
         }
     }
-}
-
-@Composable
-private fun TagManagerDialog(
-    tags: List<String>,
-    onCreateTag: (String) -> Unit,
-    onDeleteTag: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var input by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("管理书架标签") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = input,
-                        onValueChange = { input = it },
-                        placeholder = { Text("输入新标签名") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = {
-                        if (input.isNotBlank()) {
-                            onCreateTag(input.trim())
-                            input = ""
-                        }
-                    }) {
-                        Icon(Icons.Rounded.Add, contentDescription = "添加标签")
-                    }
-                }
-                tags.forEach { tag ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(tag, fontSize = 14.sp)
-                        IconButton(onClick = { onDeleteTag(tag) }, modifier = Modifier.size(28.dp)) {
-                            Icon(YiYueIcons.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("完成") }
-        },
-    )
-}
-
-@Composable
-private fun EditBookTagsDialog(
-    book: Book,
-    allTags: List<String>,
-    onSave: (List<String>) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var selected by remember(book) { mutableStateOf(book.tags.toSet()) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("设置《${book.displayTitle}》标签") },
-        text = {
-            Column {
-                allTags.forEach { tag ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                selected = if (tag in selected) selected - tag else selected + tag
-                            }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = tag in selected,
-                            onCheckedChange = { checked ->
-                                selected = if (checked) selected + tag else selected - tag
-                            },
-                        )
-                        Text(tag, fontSize = 14.sp)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(selected.toList()) }) { Text("保存") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
 }

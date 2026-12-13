@@ -111,6 +111,8 @@ fun AppSettings.toSafeJson(): JSONObject = JSONObject().apply {
             put("volumeKeyPaging", reading.volumeKeyPaging)
             put("displayMode", reading.displayMode.name)
             put("keepScreenOn", reading.keepScreenOn)
+            put("dynamicColor", reading.dynamicColor)
+            put("bookshelfGrid", reading.bookshelfGrid)
         },
     )
     put(
@@ -171,6 +173,8 @@ fun JSONObject.toAppSettings(primaryKey: String, backupKey: String): AppSettings
         volumeKeyPaging = r.optBoolean("volumeKeyPaging", def.reading.volumeKeyPaging),
         displayMode = enumOrDefault(r.optString("displayMode"), def.reading.displayMode),
         keepScreenOn = r.optBoolean("keepScreenOn", def.reading.keepScreenOn),
+        dynamicColor = r.optBoolean("dynamicColor", def.reading.dynamicColor),
+        bookshelfGrid = r.optBoolean("bookshelfGrid", def.reading.bookshelfGrid),
     )
 
     val pObj = t?.optJSONObject("primary")

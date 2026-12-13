@@ -304,3 +304,13 @@ data class UsageStats(
 )
 
 data class ConnectionTestResult(val ok: Boolean, val latencyMs: Long, val message: String)
+
+/** 全书正文检索命中记录（同时支持译文与外文原文匹配） */
+data class BookSearchHit(
+    val bookId: String,
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val paragraphIndex: Int,
+    val snippet: String,
+    val matchedInTranslation: Boolean,
+)

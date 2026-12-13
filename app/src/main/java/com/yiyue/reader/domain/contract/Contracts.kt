@@ -5,6 +5,7 @@ import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.Book
+import com.yiyue.reader.domain.model.BookSearchHit
 import com.yiyue.reader.domain.model.Bookmark
 import com.yiyue.reader.domain.model.CacheStats
 import com.yiyue.reader.domain.model.ChapterContent
@@ -58,6 +59,12 @@ interface BookshelfRepository {
     suspend fun removeBook(bookId: String)
     suspend fun markFreshUpdateSeen(bookId: String)
     suspend fun updateReadingProgress(bookId: String, chapterIndex: Int, paragraphIndex: Int, scrollOffset: Int = 0)
+
+    /** 导入本地 EPUB / TXT 电子书并入库到书架 */
+    suspend fun importLocalBook(uri: Uri): Book
+
+    /** 全书检索（同时搜索本书已缓存章节的译文与外文原文） */
+    suspend fun searchInBook(bookId: String, query: String, limit: Int = 80): List<BookSearchHit>
 }
 
 /** 章节正文加载（含插画、互动分支选项、已缓存译文） */
@@ -173,6 +180,8 @@ interface ExportService {
 /** 设置、接口测试、用量账单、备份 */
 interface SettingsRepository {
     val settings: StateFlow<AppSettings>
+    /** 是否因系统硬件 Keystore 不可用而退化为应用私有目录混淆存储 */
+    val isUsingFallbackKeyStorage: StateFlow<Boolean>
     suspend fun update(transform: (AppSettings) -> AppSettings)
     suspend fun fetchModels(config: ApiConfig): List<String>
     suspend fun testConnection(config: ApiConfig): ConnectionTestResult

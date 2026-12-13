@@ -4,6 +4,7 @@ import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.glossary.RealGlossaryRepository
+import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.GlossaryRepository
 import com.yiyue.reader.domain.contract.SettingsRepository
 import com.yiyue.reader.domain.contract.TranslationEngine
@@ -25,7 +26,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -53,10 +53,10 @@ class RealTranslationEngine(
     private val llmClient: LlmHttpClient,
     private val extractorProvider: () -> NovelExtractorService,
     private val glossaryProvider: () -> GlossaryRepository,
+    private val engineScope: CoroutineScope = AppContainer.appScope,
+    private val preloadScope: CoroutineScope = AppContainer.appScope,
 ) : TranslationEngine {
 
-    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val preloadingChapters = ConcurrentHashMap.newKeySet<String>()
     private val lastChapterBoundaryCache = ConcurrentHashMap<String, Long>()
     private val activeChapterRuns = ConcurrentHashMap<String, ActiveChapterRun>()

@@ -6,6 +6,7 @@ import com.yiyue.reader.backend.db.WebInlineCacheItem
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.db.optNullableString
 import com.yiyue.reader.backend.translator.RealTranslationEngine
+import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.JsEvaluator
 import com.yiyue.reader.domain.contract.WebPageBridge
 import com.yiyue.reader.domain.model.Book
@@ -21,7 +22,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -48,6 +48,7 @@ class RealWebPageBridge(
     private val db: YiYueDatabase,
     private val extractor: NovelExtractorService,
     private val translator: RealTranslationEngine,
+    private val backgroundScope: CoroutineScope = AppContainer.appScope,
 ) : WebPageBridge {
 
     companion object {
@@ -90,7 +91,6 @@ class RealWebPageBridge(
     )
 
     private val inlineSessionSeq = AtomicLong(1L)
-    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var cachedBridgeScript: String? = null

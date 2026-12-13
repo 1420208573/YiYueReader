@@ -11,10 +11,15 @@ import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.RealWebPageBridge
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.glossary.RealGlossaryRepository
+import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.backend.settings.RealSettingsRepository
 import com.yiyue.reader.backend.translator.LlmHttpClient
 import com.yiyue.reader.backend.translator.RealTranslationEngine
 import com.yiyue.reader.backend.worker.RealBatchScheduler
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /**
  * 服务定位器：第二阶段已全部接入真实后端实现（SQLite + Keystore + Jsoup + OkHttp SSE + WorkManager）。
@@ -39,8 +44,12 @@ object AppContainer {
     lateinit var webBridge: WebPageBridge
         private set
 
-    var isPreviewData: Boolean = false
-        private set
+    /** 统一托管的应用级后台协程作用域（带异常日志兜底，避免各处散落无监控 Scope） */
+    val appScope: CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            YiYueCrashLogger.logWarning("AppScope", "后台协程未捕获异常", throwable)
+        },
+    )
 
     @Volatile
     private var dbInstance: YiYueDatabase? = null
@@ -64,21 +73,20 @@ object AppContainer {
             val settingsRepo = RealSettingsRepository(appCtx, vault, db, llmClient)
             lateinit var extractor: NovelExtractorService
             lateinit var glossaryRepo: GlossaryRepository
-            val translationEngine = RealTranslationEngine(db, settingsRepo, llmClient, { extractor }, { glossaryRepo })
+            val translationEngine = RealTranslationEngine(db, settingsRepo, llmClient, { extractor }, { glossaryRepo }, appScope, appScope)
             extractor = NovelExtractorService(db, settingsRepo, llmClient)
             glossaryRepo = RealGlossaryRepository(db, settingsRepo, llmClient) { extractor }
 
             settings = settingsRepo
             translation = translationEngine
             glossary = glossaryRepo
-            bookshelf = SqlBookshelfRepository(db, { settingsRepo }, { extractor }, { translationEngine })
+            bookshelf = SqlBookshelfRepository(appCtx, db, { settingsRepo }, { extractor }, { translationEngine }, appScope)
             reader = SqlReaderRepository(db) { extractor }
             bookmarks = SqlBookmarkRepository(db)
-            batch = RealBatchScheduler(appCtx, db)
+            batch = RealBatchScheduler(appCtx, db, appScope)
             exporter = RealExportService(appCtx, db, settingsRepo) { extractor }
-            webBridge = RealWebPageBridge(appCtx, db, extractor, translationEngine)
+            webBridge = RealWebPageBridge(appCtx, db, extractor, translationEngine, appScope)
 
-            isPreviewData = false
             initialized = true
         }
     }

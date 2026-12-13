@@ -3,6 +3,7 @@ package com.yiyue.reader.ui.settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -41,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -92,6 +94,7 @@ fun SettingsScreen() {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
+    val isUsingFallbackKeyStorage by AppContainer.settings.isUsingFallbackKeyStorage.collectAsStateWithLifecycle()
     val allBooks by AppContainer.bookshelf.observeBooks().collectAsStateWithLifecycle(initialValue = emptyList())
     val jobs by AppContainer.batch.observeJobs().collectAsStateWithLifecycle(initialValue = emptyList())
     val usage by AppContainer.settings.observeUsage().collectAsStateWithLifecycle(
@@ -351,6 +354,23 @@ fun SettingsScreen() {
             // 3. 主力接口 + 备用兜底接口
             item {
                 SectionHeader("AI 翻译接口（主力 + 备用防拒翻）")
+                if (isUsingFallbackKeyStorage) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.badgeBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                    ) {
+                        Text(
+                            text = "安全提醒：当前设备系统硬件密钥库（AndroidKeyStore）暂不可用，API 密钥已降级保存于应用私有存储（仅本应用沙盒可读）。重新保存一次配置后将自动尝试恢复硬件级加密。",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = palette.badgeFg,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                }
                 ApiConfigCard(
                     title = "主力翻译接口（日常主力）",
                     config = settings.translation.primary,
@@ -499,14 +519,24 @@ fun SettingsScreen() {
                 }
             }
 
-            // 5. 隐私保护与逛书设置
+            // 5. 外观、隐私保护与逛书设置
             item {
-                SectionHeader("隐私防护与逛书体验")
+                SectionHeader("外观、隐私防护与逛书体验")
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = palette.surface),
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            SettingSwitchRow(
+                                title = "Material You 动态主题色",
+                                subtitle = "按钮与导航强调色自动跟随系统壁纸取色，阅读正文纸感画布保持纯粹护眼",
+                                checked = settings.reading.dynamicColor,
+                                onCheckedChange = { v ->
+                                    vm.updateSettings { it.copy(reading = it.reading.copy(dynamicColor = v)) }
+                                },
+                            )
+                        }
                         SettingSwitchRow(
                             title = "切后台 / 多任务卡片自动模糊画面",
                             subtitle = "防止别人无意瞄到手机屏幕上的小说内容",

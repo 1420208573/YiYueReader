@@ -22,21 +22,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Unpack uploaded source bundle if present
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          if [ -f "YiYueReader-source.zip" ]; then
-            unzip -o YiYueReader-source.zip -d .
-            rm -f YiYueReader-source.zip app/yiyue-release.jks .clean_public_history
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: sync source files [skip ci]"
-              git push origin HEAD:main
-            fi
-          fi
-
       - name: Accept Android SDK Licenses
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true

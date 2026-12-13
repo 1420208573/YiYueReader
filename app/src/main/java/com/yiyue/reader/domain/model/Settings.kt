@@ -41,6 +41,10 @@ data class ReadingPrefs(
     val volumeKeyPaging: Boolean = true,
     val displayMode: DisplayMode = DisplayMode.TRANSLATED,
     val keepScreenOn: Boolean = true,
+    /** Android 12+ 启用 Material You 动态主题色（界面强调色随壁纸，阅读画布保持纸感） */
+    val dynamicColor: Boolean = false,
+    /** 书架视图：false 为信息卡片列表，true 为双列封面宫格 */
+    val bookshelfGrid: Boolean = false,
 )
 
 data class ApiConfig(

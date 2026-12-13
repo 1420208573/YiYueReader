@@ -6,6 +6,7 @@ import android.webkit.CookieManager
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.net.SharedHttpClient
 import com.yiyue.reader.domain.contract.ExportService
 import com.yiyue.reader.domain.contract.SettingsRepository
 import com.yiyue.reader.domain.model.Book
@@ -31,7 +32,6 @@ import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
 
@@ -52,18 +52,12 @@ class RealExportService(
         private const val DEFAULT_MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val MAX_IMAGE_BYTES = 5 * 1024 * 1024
-        private val SECOND_LEVEL_PUBLIC_SUFFIXES = setOf(
-            "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-            "co.uk", "org.uk", "ac.uk",
-            "com.cn", "net.cn", "org.cn", "gov.cn",
-            "com.tw", "org.tw", "com.hk", "com.au", "co.kr", "com.br",
-        )
     }
 
-    private val imgClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val imgClient = SharedHttpClient.derived {
+        connectTimeout(12, TimeUnit.SECONDS)
+        readTimeout(20, TimeUnit.SECONDS)
+    }
 
     override suspend fun export(
         bookId: String,
@@ -423,7 +417,7 @@ class RealExportService(
             val cookie = runCatching {
                 val cm = CookieManager.getInstance()
                 cm.getCookie(imgUrl)?.takeIf { it.isNotBlank() }
-                    ?: if (isSameRootDomain(imgUrl, referer)) {
+                    ?: if (SharedHttpClient.isSameRootDomain(imgUrl, referer)) {
                         cm.getCookie(referer)?.takeIf { it.isNotBlank() }
                     } else {
                         null
@@ -476,34 +470,6 @@ class RealExportService(
 
     private fun isHttpUrl(url: String): Boolean =
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
-
-    private fun isSameRootDomain(urlA: String, urlB: String): Boolean {
-        val hostA = runCatching { Uri.parse(urlA).host.orEmpty().lowercase(Locale.US).trimEnd('.') }.getOrDefault("")
-        val hostB = runCatching { Uri.parse(urlB).host.orEmpty().lowercase(Locale.US).trimEnd('.') }.getOrDefault("")
-        if (hostA.isBlank() || hostB.isBlank()) return false
-        if (hostA == hostB) return true
-        if (isIpAddress(hostA) || isIpAddress(hostB)) return false
-        val rootA = extractRootDomain(hostA) ?: return false
-        val rootB = extractRootDomain(hostB) ?: return false
-        return rootA == rootB
-    }
-
-    private fun isIpAddress(host: String): Boolean {
-        if (':' in host) return true
-        val parts = host.split('.')
-        return parts.size == 4 && parts.all { part -> part.isNotEmpty() && part.all { it.isDigit() } }
-    }
-
-    private fun extractRootDomain(host: String): String? {
-        val parts = host.split('.').filter { it.isNotEmpty() }
-        if (parts.size < 2) return null
-        val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
-        return if (parts.size >= 3 && lastTwo in SECOND_LEVEL_PUBLIC_SUFFIXES) {
-            "${parts[parts.size - 3]}.$lastTwo"
-        } else {
-            lastTwo
-        }
-    }
 
     private fun formatUtcTimestamp(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)

@@ -38,10 +38,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -145,6 +147,7 @@ internal fun ParagraphActionSheet(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun EditTranslationDialog(
     block: ContentBlock.Text,
@@ -152,35 +155,60 @@ internal fun EditTranslationDialog(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var text by remember(block) { mutableStateOf(block.translation ?: block.original) }
-    AlertDialog(
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("微调本段译文") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = block.original,
-                    fontSize = 12.5.sp,
-                    color = palette.textSecondary,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    minLines = 3,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        sheetState = sheetState,
+        containerColor = palette.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "微调本段译文",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary,
+            )
+            Text(
+                text = block.original,
+                fontSize = 12.5.sp,
+                color = palette.textSecondary,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                minLines = 3,
+                maxLines = 8,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(0.85f),
+                ) { Text("取消") }
+                Button(
+                    onClick = { onSave(text.trim()) },
+                    modifier = Modifier.weight(1.35f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent,
+                    ),
+                ) { Text("保存译文") }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(text.trim()) }) { Text("保存") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -498,6 +526,7 @@ internal fun ZoomedImageDialog(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PreReadConfirmDialog(
     result: ChapterPreReadResult,
@@ -512,6 +541,7 @@ internal fun PreReadConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalYiYuePalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     // 默认：勾选启用但仅在当前章节生效（saveToBook = false），保留手动切换「存入本书词典」以跨章复用
     var itemsState by remember(result.terms) {
         mutableStateOf(result.terms.map { Triple(it, true, false) })
@@ -527,23 +557,36 @@ internal fun PreReadConfirmDialog(
     val allChapterOnly = checkedItems.none { it.third }
     val allSavedToBook = checkedItems.isNotEmpty() && checkedItems.all { it.third }
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text("开翻前语境与术语预读", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        sheetState = sheetState,
+        containerColor = palette.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "开翻前语境与术语预读",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary,
+                )
                 Text(
                     text = "专业术语默认仅本章生效，可按需切为「存入本书词典」跨章复用",
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     color = palette.textSecondary,
                 )
             }
-        },
-        text = {
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(370.dp),
+                    .height(380.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (result.worldviewDelta.isNotBlank()) {
@@ -625,9 +668,8 @@ internal fun PreReadConfirmDialog(
                     items(itemsState.size) { idx ->
                         val (cand, checked, saveToBook) = itemsState[idx]
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.surface,
-                            tonalElevation = 1.dp,
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.surfaceContainerLow,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -728,32 +770,34 @@ internal fun PreReadConfirmDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val chosen = itemsState.filter { it.second && it.first.contextualMeaning.isNotBlank() }
-                    onConfirm(
-                        chosen.filter { it.third }.map { it.first },
-                        chosen.filterNot { it.third }.map { it.first },
-                        applyDelta,
-                        editedDelta.trim(),
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.onAccent,
-                ),
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("采纳并开始精翻")
+                OutlinedButton(
+                    onClick = onSkip,
+                    modifier = Modifier.weight(0.85f),
+                ) { Text("跳过直翻") }
+                Button(
+                    onClick = {
+                        val chosen = itemsState.filter { it.second && it.first.contextualMeaning.isNotBlank() }
+                        onConfirm(
+                            chosen.filter { it.third }.map { it.first },
+                            chosen.filterNot { it.third }.map { it.first },
+                            applyDelta,
+                            editedDelta.trim(),
+                        )
+                    },
+                    modifier = Modifier.weight(1.45f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent,
+                    ),
+                ) { Text("采纳并开始精翻") }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onSkip) {
-                Text("跳过直翻")
-            }
-        },
-    )
+        }
+    }
 }
 
 /** 从当前段落提取已有词典匹配项及首字母大写/片假名专有名词候选，方便手机端一键点选改名 */

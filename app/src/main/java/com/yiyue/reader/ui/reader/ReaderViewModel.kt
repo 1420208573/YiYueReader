@@ -51,6 +51,7 @@ data class ReaderUiState(
 class ReaderViewModel(
     private val bookId: String,
     initialChapterIndex: Int,
+    initialTargetParagraph: Int = -1,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ReaderUiState())
@@ -91,18 +92,22 @@ class ReaderViewModel(
             val snap = AppContainer.bookshelf.getBookSnapshot(bookId)
             _uiState.update { it.copy(book = snap) }
             val startCh = if (initialChapterIndex < 0) (snap?.readingChapterIndex ?: 0) else initialChapterIndex
-            openChapterInternal(startCh, snap)
+            openChapterInternal(startCh, snap, targetParagraph = initialTargetParagraph)
         }
     }
 
-    fun openChapter(chapterIndex: Int) {
+    fun openChapter(chapterIndex: Int, targetParagraph: Int = -1) {
         viewModelScope.launch {
             val snap = AppContainer.bookshelf.getBookSnapshot(bookId)
-            openChapterInternal(chapterIndex, snap)
+            openChapterInternal(chapterIndex, snap, targetParagraph = targetParagraph)
         }
     }
 
-    private suspend fun openChapterInternal(chapterIndex: Int, bookSnapshot: Book?) {
+    private suspend fun openChapterInternal(
+        chapterIndex: Int,
+        bookSnapshot: Book?,
+        targetParagraph: Int = -1,
+    ) {
         translationJob?.cancel()
         translationJob = null
         singleRetranslateJob?.cancel()
@@ -131,8 +136,17 @@ class ReaderViewModel(
         }
         val latestSnap = AppContainer.bookshelf.getBookSnapshot(bookId) ?: bookSnapshot
         val isSameSavedChapter = latestSnap != null && latestSnap.readingChapterIndex == actualIndex
-        val startPara = if (isSameSavedChapter) latestSnap!!.readingParagraphIndex.coerceAtLeast(0) else 0
-        val startOffset = if (isSameSavedChapter) latestSnap!!.readingScrollOffset.coerceAtLeast(0) else 0
+        val maxParaIdx = (loaded.blocks.size - 1).coerceAtLeast(0)
+        val startPara = when {
+            targetParagraph >= 0 -> targetParagraph.coerceIn(0, maxParaIdx)
+            isSameSavedChapter -> latestSnap!!.readingParagraphIndex.coerceAtLeast(0)
+            else -> 0
+        }
+        val startOffset = when {
+            targetParagraph >= 0 -> 0
+            isSameSavedChapter -> latestSnap!!.readingScrollOffset.coerceAtLeast(0)
+            else -> 0
+        }
 
         val textBlocks = loaded.blocks.filterIsInstance<ContentBlock.Text>().filter { it.kind != TextKind.DIVIDER }
         val done = textBlocks.count { !it.translation.isNullOrBlank() }
@@ -900,10 +914,11 @@ class ReaderViewModel(
     class Factory(
         private val bookId: String,
         private val chapterIndex: Int,
+        private val targetParagraph: Int = -1,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return ReaderViewModel(bookId, chapterIndex) as T
+            return ReaderViewModel(bookId, chapterIndex, targetParagraph) as T
         }
     }
 }

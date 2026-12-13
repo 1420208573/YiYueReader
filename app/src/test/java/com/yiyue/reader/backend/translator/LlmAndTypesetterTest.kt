@@ -13,28 +13,25 @@ class LlmAndTypesetterTest {
     private val client = LlmHttpClient()
 
     @Test
-    fun stripThinkingTags_removesClosedAndTruncatedThinkBlocksInAllModes() {
+    fun stripThinkingTags_removesClosedAndTruncatedThinkBlocks() {
         // 闭合 <think>...</think> 完整剥离
         val closed = "<think>先分析上下文语气与人称关系。\n注意保留专有名词。</think>\n月光洒落古道。"
-        assertEquals("月光洒落古道。", client.stripThinkingTags(closed, isPreview = false))
-        assertEquals("月光洒落古道。", client.stripThinkingTags(closed, isPreview = true))
+        assertEquals("月光洒落古道。", client.stripThinkingTags(closed))
 
         // 多段闭合标签与大小写混合
         val multi = "<THINK>第一段思考</THINK>第一句。<think>第二段思考</think>第二句。"
-        assertEquals("第一句。第二句。", client.stripThinkingTags(multi, isPreview = false))
+        assertEquals("第一句。第二句。", client.stripThinkingTags(multi))
 
-        // 未闭合截断 <think>... 无论 isPreview = true/false 均彻底截断，绝不泄漏思考过程
+        // 未闭合截断 <think>... 彻底截断，绝不泄漏思考过程
         val truncatedOnly = "<think>模型思考 token 耗尽尚未输出闭合标签，内部独白不应泄漏"
-        assertEquals("", client.stripThinkingTags(truncatedOnly, isPreview = true))
-        assertEquals("", client.stripThinkingTags(truncatedOnly, isPreview = false))
+        assertEquals("", client.stripThinkingTags(truncatedOnly))
 
         // 前置正文后接未闭合 <think>... 时仅保留前置正文
         val prefixThenTruncated = "前半段译文。<think>后半段未闭合思考内容绝不能泄漏"
-        assertEquals("前半段译文。", client.stripThinkingTags(prefixThenTruncated, isPreview = true))
-        assertEquals("前半段译文。", client.stripThinkingTags(prefixThenTruncated, isPreview = false))
+        assertEquals("前半段译文。", client.stripThinkingTags(prefixThenTruncated))
 
         // 无思考标签的正常译文仅做首尾去空白
-        assertEquals("普通中文译文。", client.stripThinkingTags("  普通中文译文。  ", isPreview = false))
+        assertEquals("普通中文译文。", client.stripThinkingTags("  普通中文译文。  "))
     }
 
     @Test

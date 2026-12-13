@@ -13,6 +13,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -144,13 +146,14 @@ val LocalVolumeKeyDispatcher = compositionLocalOf { VolumeKeyDispatcher() }
 fun ReaderScreen(
     bookId: String,
     initialChapterIndex: Int,
+    initialTargetParagraph: Int = -1,
     onBack: () -> Unit,
     onOpenDetail: (String) -> Unit,
     onOpenGlossary: (String) -> Unit,
 ) {
     val vm: ReaderViewModel = viewModel(
         key = bookId,
-        factory = ReaderViewModel.Factory(bookId, initialChapterIndex),
+        factory = ReaderViewModel.Factory(bookId, initialChapterIndex, initialTargetParagraph),
     )
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val settings by AppContainer.settings.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
@@ -183,13 +186,14 @@ fun ReaderScreen(
     val listState = rememberLazyListState()
     val chapter = uiState.chapter
 
-    // 当从目录页切换到同一本书的另一章节时，自动跳转至对应新章节
-    var handledInitialChapter by remember(bookId) { mutableStateOf(initialChapterIndex) }
-    LaunchedEffect(bookId, initialChapterIndex) {
-        if (initialChapterIndex != handledInitialChapter) {
-            handledInitialChapter = initialChapterIndex
+    // 当从目录页或全书检索切换到同一本书的另一章节或指定段落时，自动跳转至目标位置
+    var handledInitialNav by remember(bookId) { mutableStateOf(initialChapterIndex to initialTargetParagraph) }
+    LaunchedEffect(bookId, initialChapterIndex, initialTargetParagraph) {
+        val targetNav = initialChapterIndex to initialTargetParagraph
+        if (targetNav != handledInitialNav) {
+            handledInitialNav = targetNav
             if (initialChapterIndex >= 0) {
-                vm.openChapter(initialChapterIndex)
+                vm.openChapter(initialChapterIndex, initialTargetParagraph)
             }
         }
     }
@@ -516,13 +520,18 @@ fun ReaderScreen(
             },
         )
 
-        if (uiState.isLoading || chapter == null) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = palette.accent)
-            }
-        } else {
-            // 正文阅读区
-            if (readingPrefs.pageMode == PageMode.SCROLL) {
+        Crossfade(
+            targetState = uiState.isLoading || chapter == null,
+            animationSpec = tween(220),
+            label = "readerContentCrossfade",
+        ) { loading ->
+            if (loading || chapter == null) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.accent)
+                }
+            } else {
+                // 正文阅读区
+                if (readingPrefs.pageMode == PageMode.SCROLL) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -648,7 +657,10 @@ fun ReaderScreen(
                     }
                 }
             }
+        }
+        }
 
+        if (!uiState.isLoading && chapter != null) {
             // 翻译进行中：只在最顶边走一条极细的流光进度线，绝不弹窗打断
             if (uiState.isTranslating) {
                 val frac = (uiState.doneCount.toFloat() / uiState.totalCount.coerceAtLeast(1)).coerceIn(0.06f, 1f)

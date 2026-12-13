@@ -1,11 +1,14 @@
 package com.yiyue.reader.ui.theme
 
 import android.graphics.Typeface as AndroidTypeface
+import android.os.Build
 import android.util.LruCache
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -14,6 +17,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +44,11 @@ data class YiYuePalette(
     val badgeBg: Color,
     val badgeFg: Color,
     val isDark: Boolean,
+    val surfaceContainerLowest: Color = surface,
+    val surfaceContainerLow: Color = background,
+    val surfaceContainer: Color = surfaceVariant,
+    val surfaceContainerHigh: Color = surfaceVariant,
+    val surfaceContainerHighest: Color = divider,
 )
 
 private val LightPalette = YiYuePalette(
@@ -55,6 +64,11 @@ private val LightPalette = YiYuePalette(
     badgeBg = Color(0xFFF9E5DE),
     badgeFg = Color(0xFF9E442A),
     isDark = false,
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF6F3EB),
+    surfaceContainer = Color(0xFFF1EDE4),
+    surfaceContainerHigh = Color(0xFFEAE5D9),
+    surfaceContainerHighest = Color(0xFFE2DCD0),
 )
 
 private val SepiaPalette = YiYuePalette(
@@ -70,6 +84,11 @@ private val SepiaPalette = YiYuePalette(
     badgeBg = Color(0xFFF0D8C9),
     badgeFg = Color(0xFF7D361C),
     isDark = false,
+    surfaceContainerLowest = Color(0xFFFDF8EC),
+    surfaceContainerLow = Color(0xFFF6EEDA),
+    surfaceContainer = Color(0xFFEEE4CC),
+    surfaceContainerHigh = Color(0xFFE6DAC0),
+    surfaceContainerHighest = Color(0xFFDDCFB2),
 )
 
 private val DarkPalette = YiYuePalette(
@@ -85,6 +104,11 @@ private val DarkPalette = YiYuePalette(
     badgeBg = Color(0xFF2B3548),
     badgeFg = Color(0xFFA6C4FF),
     isDark = true,
+    surfaceContainerLowest = Color(0xFF121418),
+    surfaceContainerLow = Color(0xFF1B1E24),
+    surfaceContainer = Color(0xFF21252D),
+    surfaceContainerHigh = Color(0xFF292E38),
+    surfaceContainerHighest = Color(0xFF333945),
 )
 
 private val OledPalette = YiYuePalette(
@@ -100,6 +124,11 @@ private val OledPalette = YiYuePalette(
     badgeBg = Color(0xFF1E283B),
     badgeFg = Color(0xFF9BBBFF),
     isDark = true,
+    surfaceContainerLowest = Color(0xFF000000),
+    surfaceContainerLow = Color(0xFF090B0E),
+    surfaceContainer = Color(0xFF101318),
+    surfaceContainerHigh = Color(0xFF181B21),
+    surfaceContainerHighest = Color(0xFF22262E),
 )
 
 val LocalYiYuePalette = staticCompositionLocalOf { LightPalette }
@@ -164,8 +193,23 @@ fun YiYueTheme(
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
-    val palette = remember(readingPrefs.theme, systemDark) {
+    val context = LocalContext.current
+    val basePalette = remember(readingPrefs.theme, systemDark) {
         resolvePalette(readingPrefs.theme, systemDark)
+    }
+    // 启用 Material You 动态取色时，仅融合系统壁纸强调色与角标色，阅读画布仍保持温润纸感与高对比护眼
+    val palette = remember(basePalette, readingPrefs.dynamicColor, context) {
+        if (readingPrefs.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val dyn = if (basePalette.isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            basePalette.copy(
+                accent = dyn.primary,
+                onAccent = dyn.onPrimary,
+                badgeBg = dyn.primaryContainer,
+                badgeFg = dyn.onPrimaryContainer,
+            )
+        } else {
+            basePalette
+        }
     }
     val readerFontFamily = rememberReaderFontFamily(readingPrefs.font, readingPrefs.customFontPath)
 
@@ -173,12 +217,19 @@ fun YiYueTheme(
         darkColorScheme(
             primary = palette.accent,
             onPrimary = palette.onAccent,
+            primaryContainer = palette.badgeBg,
+            onPrimaryContainer = palette.badgeFg,
             background = palette.background,
             onBackground = palette.textPrimary,
             surface = palette.surface,
             onSurface = palette.textPrimary,
             surfaceVariant = palette.surfaceVariant,
             onSurfaceVariant = palette.textSecondary,
+            surfaceContainerLowest = palette.surfaceContainerLowest,
+            surfaceContainerLow = palette.surfaceContainerLow,
+            surfaceContainer = palette.surfaceContainer,
+            surfaceContainerHigh = palette.surfaceContainerHigh,
+            surfaceContainerHighest = palette.surfaceContainerHighest,
             outline = palette.divider,
             outlineVariant = palette.divider,
         )
@@ -186,12 +237,19 @@ fun YiYueTheme(
         lightColorScheme(
             primary = palette.accent,
             onPrimary = palette.onAccent,
+            primaryContainer = palette.badgeBg,
+            onPrimaryContainer = palette.badgeFg,
             background = palette.background,
             onBackground = palette.textPrimary,
             surface = palette.surface,
             onSurface = palette.textPrimary,
             surfaceVariant = palette.surfaceVariant,
             onSurfaceVariant = palette.textSecondary,
+            surfaceContainerLowest = palette.surfaceContainerLowest,
+            surfaceContainerLow = palette.surfaceContainerLow,
+            surfaceContainer = palette.surfaceContainer,
+            surfaceContainerHigh = palette.surfaceContainerHigh,
+            surfaceContainerHighest = palette.surfaceContainerHighest,
             outline = palette.divider,
             outlineVariant = palette.divider,
         )

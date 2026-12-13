@@ -22,12 +22,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -40,7 +43,9 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -49,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,14 +67,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yiyue.reader.domain.contract.AppContainer
+import com.yiyue.reader.domain.model.BookSearchHit
 import com.yiyue.reader.domain.model.ChapterInfo
 import com.yiyue.reader.domain.model.ChapterTranslationState
 import com.yiyue.reader.domain.model.ExportContent
@@ -89,7 +100,7 @@ private enum class DetailHeaderSection {
 fun BookDetailScreen(
     bookId: String,
     onBack: () -> Unit,
-    onOpenReader: (bookId: String, chapterIndex: Int) -> Unit,
+    onOpenReader: (bookId: String, chapterIndex: Int, targetParagraph: Int) -> Unit,
     onOpenGlossary: (bookId: String) -> Unit,
 ) {
     val vm: BookDetailViewModel = viewModel(key = "detail_$bookId")
@@ -106,6 +117,7 @@ fun BookDetailScreen(
 
     var showExportDialog by rememberSaveable(bookId) { mutableStateOf(false) }
     var showRenameDialog by rememberSaveable(bookId) { mutableStateOf(false) }
+    var showSearchSheet by rememberSaveable(bookId) { mutableStateOf(false) }
 
     val displayedChapters = remember(chapters, uiState.reverseOrder) {
         if (uiState.reverseOrder) chapters.asReversed() else chapters
@@ -151,6 +163,11 @@ fun BookDetailScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showSearchSheet = true }) {
+                        Icon(Icons.Rounded.Search, contentDescription = "全书全文检索", tint = palette.textPrimary)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -292,7 +309,7 @@ fun BookDetailScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Button(
-                                        onClick = { onOpenReader(currentBook.id, -1) },
+                                        onClick = { onOpenReader(currentBook.id, -1, -1) },
                                         modifier = Modifier.weight(1.2f),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = palette.accent,
@@ -413,7 +430,7 @@ fun BookDetailScreen(
                         if (uiState.batchMode) {
                             vm.toggleChapterSelection(ch.index)
                         } else {
-                            onOpenReader(bookId, ch.index)
+                            onOpenReader(bookId, ch.index, -1)
                         }
                     },
                 )
@@ -422,7 +439,7 @@ fun BookDetailScreen(
     }
 
     if (showExportDialog) {
-        ExportOptionsDialog(
+        ExportOptionsBottomSheet(
             initial = uiState.pendingExportOptions,
             onConfirm = { options ->
                 vm.updatePendingExportOptions(options)
@@ -432,6 +449,23 @@ fun BookDetailScreen(
                 exportDocLauncher.launch(fileName)
             },
             onDismiss = { showExportDialog = false },
+        )
+    }
+
+    if (showSearchSheet) {
+        BookSearchBottomSheet(
+            query = uiState.searchQuery,
+            isSearching = uiState.isSearching,
+            hasSearched = uiState.hasSearched,
+            results = uiState.searchResults,
+            onQueryChange = { vm.searchInBook(bookId, it) },
+            onSubmit = { vm.searchInBook(bookId, uiState.searchQuery, immediate = true) },
+            onClear = { vm.clearSearch() },
+            onSelectHit = { hit ->
+                showSearchSheet = false
+                onOpenReader(bookId, hit.chapterIndex, hit.paragraphIndex)
+            },
+            onDismiss = { showSearchSheet = false },
         )
     }
 
@@ -525,80 +559,297 @@ private fun ChapterRowCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ExportOptionsDialog(
+private fun ExportOptionsBottomSheet(
     initial: ExportOptions,
     onConfirm: (ExportOptions) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val palette = LocalYiYuePalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var format by remember { mutableStateOf(initial.format) }
     var content by remember { mutableStateOf(initial.content) }
     var includeGlossary by remember { mutableStateOf(initial.includeGlossaryPage) }
     var includeImages by remember { mutableStateOf(initial.includeImages) }
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("打包导出电子书") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("导出格式", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ExportFormat.entries.forEach { f ->
-                        FilterChip(
-                            selected = format == f,
-                            onClick = { format = f },
-                            label = { Text(f.label) },
-                            colors = FilterChipDefaults.filterChipColors(),
-                        )
-                    }
+        sheetState = sheetState,
+        containerColor = palette.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "打包导出电子书",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary,
+            )
+            Text("导出格式", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ExportFormat.entries.forEach { f ->
+                    FilterChip(
+                        selected = format == f,
+                        onClick = { format = f },
+                        label = { Text(f.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.accent,
+                            selectedLabelColor = palette.onAccent,
+                        ),
+                    )
                 }
-                Text("正文内容", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ExportContent.entries.forEach { c ->
-                        FilterChip(
-                            selected = content == c,
-                            onClick = { content = c },
-                            label = { Text(c.label, fontSize = 12.sp) },
-                        )
-                    }
+            }
+            Text("正文内容", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ExportContent.entries.forEach { c ->
+                    FilterChip(
+                        selected = content == c,
+                        onClick = { content = c },
+                        label = { Text(c.label, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.accent,
+                            selectedLabelColor = palette.onAccent,
+                        ),
+                    )
                 }
-                HorizontalDivider()
+            }
+            HorizontalDivider(color = palette.divider)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { includeGlossary = !includeGlossary },
+            ) {
+                Checkbox(checked = includeGlossary, onCheckedChange = { includeGlossary = it })
+                Text("扉页附带「主要角色与译名表」", fontSize = 13.5.sp, color = palette.textPrimary)
+            }
+            if (format == ExportFormat.EPUB) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { includeGlossary = !includeGlossary },
+                        .clickable { includeImages = !includeImages },
                 ) {
-                    Checkbox(checked = includeGlossary, onCheckedChange = { includeGlossary = it })
-                    Text("扉页附带「主要角色与译名表」", fontSize = 13.5.sp)
+                    Checkbox(checked = includeImages, onCheckedChange = { includeImages = it })
+                    Text("同时打包章节内插画", fontSize = 13.5.sp, color = palette.textPrimary)
                 }
-                if (format == ExportFormat.EPUB) {
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(0.8f),
+                ) { Text("取消") }
+                Button(
+                    onClick = {
+                        onConfirm(
+                            ExportOptions(
+                                format = format,
+                                content = content,
+                                includeGlossaryPage = includeGlossary,
+                                includeImages = includeImages,
+                            ),
+                        )
+                    },
+                    modifier = Modifier.weight(1.4f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent,
+                    ),
+                ) {
+                    Icon(YiYueIcons.Download, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("选择位置并导出")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BookSearchBottomSheet(
+    query: String,
+    isSearching: Boolean,
+    hasSearched: Boolean,
+    results: List<BookSearchHit>,
+    onQueryChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onClear: () -> Unit,
+    onSelectHit: (BookSearchHit) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalYiYuePalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "全书正文检索",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary,
+            )
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = { Text("搜角色名、伏笔线索或外文原词…", fontSize = 13.5.sp) },
+                singleLine = true,
+                leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = onClear) {
+                            Icon(Icons.Rounded.Close, "清空", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            when {
+                isSearching -> {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { includeImages = !includeImages },
+                            .padding(vertical = 20.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Checkbox(checked = includeImages, onCheckedChange = { includeImages = it })
-                        Text("同时打包章节内插画", fontSize = 13.5.sp)
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.accent)
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在检索本书已缓存章节…", fontSize = 13.sp, color = palette.textSecondary)
+                    }
+                }
+                !hasSearched -> {
+                    Text(
+                        text = "支持同时搜索全书已缓存章节的中文译文与外文原文，点击结果可直接跳转到对应段落。",
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                }
+                results.isEmpty() -> {
+                    Text(
+                        text = "未在已缓存章节中找到「${query.trim()}」（仅检索已打开、已导入或已翻译的章节）。",
+                        fontSize = 13.sp,
+                        color = palette.textSecondary,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                }
+                else -> {
+                    Text(
+                        text = "找到 ${results.size} 处匹配（点击跳转至对应段落）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.accent,
+                    )
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(results, key = { "${it.chapterIndex}_${it.paragraphIndex}" }) { hit ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectHit(hit) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.surfaceVariant,
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = hit.chapterTitle,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = (if (hit.matchedInTranslation) palette.accent else palette.quoteBar).copy(alpha = 0.14f),
+                                        ) {
+                                            Text(
+                                                text = if (hit.matchedInTranslation) "译文" else "原文",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (hit.matchedInTranslation) palette.accent else palette.quoteBar,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = buildHighlightedSnippet(hit.snippet, query.trim(), palette.accent),
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
+                                        color = palette.textSecondary,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                onConfirm(
-                    ExportOptions(
-                        format = format,
-                        content = content,
-                        includeGlossaryPage = includeGlossary,
-                        includeImages = includeImages,
-                    ),
-                )
-            }) { Text("选择位置并导出") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
+        }
+    }
+}
+
+private fun buildHighlightedSnippet(
+    snippet: String,
+    query: String,
+    highlightColor: androidx.compose.ui.graphics.Color,
+) = buildAnnotatedString {
+    if (query.isEmpty()) {
+        append(snippet)
+        return@buildAnnotatedString
+    }
+    var cursor = 0
+    while (cursor < snippet.length) {
+        val idx = snippet.indexOf(query, startIndex = cursor, ignoreCase = true)
+        if (idx < 0) {
+            append(snippet.substring(cursor))
+            break
+        }
+        if (idx > cursor) {
+            append(snippet.substring(cursor, idx))
+        }
+        withStyle(SpanStyle(color = highlightColor, fontWeight = FontWeight.Bold)) {
+            append(snippet.substring(idx, idx + query.length))
+        }
+        cursor = idx + query.length
+    }
 }

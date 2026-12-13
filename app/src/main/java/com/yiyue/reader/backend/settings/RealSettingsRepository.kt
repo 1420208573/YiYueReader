@@ -72,6 +72,7 @@ class RealSettingsRepository(
     private val persistLock = Any()
     private val _settings = MutableStateFlow(vault.loadSettings())
     override val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+    override val isUsingFallbackKeyStorage: StateFlow<Boolean> = vault.isUsingFallbackStorage
 
     override suspend fun update(transform: (AppSettings) -> AppSettings) {
         withContext(Dispatchers.IO) {

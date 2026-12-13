@@ -6,10 +6,12 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.JsonWriter
 import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.domain.model.BookLanguage
+import com.yiyue.reader.domain.model.BookSearchHit
 import com.yiyue.reader.domain.model.BookStatus
 import com.yiyue.reader.domain.model.BookUsage
 import com.yiyue.reader.domain.model.Bookmark
@@ -168,6 +170,25 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                         ),
                     )
                 }
+            }
+        }
+
+        internal fun escapeSqlLike(raw: String): String =
+            raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+        internal fun buildSearchSnippet(text: String, query: String, radius: Int = 36): String {
+            val normalized = text.replace(Regex("""\s+"""), " ").trim()
+            if (normalized.isEmpty()) return ""
+            val q = query.trim()
+            if (q.isEmpty()) return normalized.take(radius * 2)
+            val idx = normalized.indexOf(q, ignoreCase = true)
+            if (idx < 0) return normalized.take(radius * 2)
+            val start = (idx - radius).coerceAtLeast(0)
+            val end = (idx + q.length + radius).coerceAtMost(normalized.length)
+            return buildString {
+                if (start > 0) append('…')
+                append(normalized.substring(start, end))
+                if (end < normalized.length) append('…')
             }
         }
     }
@@ -493,10 +514,33 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         db.execSQL("CREATE TABLE IF NOT EXISTS $T_META (meta_key TEXT PRIMARY KEY, meta_val TEXT NOT NULL)")
     }
 
+    private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, alterSql: String) {
+        var exists = false
+        runCatching {
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    val colName = if (nameIdx >= 0) c.getString(nameIdx) else c.getString(1)
+                    if (colName == column) {
+                        exists = true
+                        break
+                    }
+                }
+            }
+        }.onFailure { err ->
+            YiYueCrashLogger.logWarning("YiYueDatabase", "检查表结构 $table.$column 失败", err)
+        }
+        if (!exists) {
+            runCatching { db.execSQL(alterSql) }.onFailure { err ->
+                YiYueCrashLogger.logWarning("YiYueDatabase", "升级表结构 $table.$column 失败", err)
+            }
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
-            runCatching { db.execSQL("ALTER TABLE $T_BOOKS ADD COLUMN reading_scroll_offset INTEGER NOT NULL DEFAULT 0") }
-            runCatching { db.execSQL("ALTER TABLE $T_BOOKS ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1") }
+            addColumnIfMissing(db, T_BOOKS, "reading_scroll_offset", "ALTER TABLE $T_BOOKS ADD COLUMN reading_scroll_offset INTEGER NOT NULL DEFAULT 0")
+            addColumnIfMissing(db, T_BOOKS, "in_shelf", "ALTER TABLE $T_BOOKS ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1")
             db.execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS $T_WEB_CACHE (
@@ -517,7 +561,7 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_chapters_url ON $T_CHAPTERS(url)")
         }
         if (oldVersion < 4) {
-            runCatching { db.execSQL("ALTER TABLE $T_BOOKS ADD COLUMN worldview_note TEXT") }
+            addColumnIfMissing(db, T_BOOKS, "worldview_note", "ALTER TABLE $T_BOOKS ADD COLUMN worldview_note TEXT")
         }
         if (oldVersion < 5) {
             var hasNextPos = false
@@ -3438,5 +3482,51 @@ class YiYueDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             skipTranslated = getInt(getColumnIndexOrThrow("skip_translated")) == 1,
             nextPos = nextPos,
         )
+    }
+
+    /**
+     * 全书全文检索：同时在已缓存章节的译文与外文原文中按关键字匹配，按章节与段落正序返回带上下文摘录的结果。
+     */
+    fun searchBlocksInBook(bookId: String, query: String, limit: Int = 80): List<BookSearchHit> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val pattern = "%${escapeSqlLike(trimmed)}%"
+        val safeLimit = limit.coerceIn(1, 200)
+        val db = readableDatabase
+        val hits = mutableListOf<BookSearchHit>()
+        db.rawQuery(
+            """
+            SELECT b.chapter_index, b.block_index, b.original, b.translation,
+                   COALESCE(NULLIF(c.title_zh, ''), c.title_original) AS ch_title
+            FROM $T_BLOCKS b
+            JOIN $T_CHAPTERS c ON b.book_id = c.book_id AND b.chapter_index = c.chapter_index
+            WHERE b.book_id = ? AND b.block_type = 'TEXT'
+              AND (b.translation LIKE ? ESCAPE '\' OR b.original LIKE ? ESCAPE '\')
+            ORDER BY b.chapter_index ASC, b.block_index ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(bookId, pattern, pattern, safeLimit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val chIdx = c.getInt(0)
+                val blkIdx = c.getInt(1)
+                val orig = c.getString(2).orEmpty()
+                val trans = c.getString(3).orEmpty()
+                val chTitle = c.getString(4)?.takeIf { it.isNotBlank() } ?: "第 ${chIdx + 1} 章"
+                val matchedTrans = trans.isNotBlank() && trans.contains(trimmed, ignoreCase = true)
+                val sourceText = if (matchedTrans) trans else orig
+                hits.add(
+                    BookSearchHit(
+                        bookId = bookId,
+                        chapterIndex = chIdx,
+                        chapterTitle = chTitle,
+                        paragraphIndex = blkIdx,
+                        snippet = buildSearchSnippet(sourceText, trimmed),
+                        matchedInTranslation = matchedTrans,
+                    ),
+                )
+            }
+        }
+        return hits
     }
 }
