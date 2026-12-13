@@ -108,7 +108,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 data class BlockedRedirectNotice(
     val host: String,
@@ -1290,7 +1291,9 @@ private fun isAllowedAuthOrSecurityHost(host: String): Boolean {
 
 private fun applyNightModeCss(webView: WebView, enabled: Boolean, css: String) {
     val script = if (enabled) {
-        val quoted = JSONObject.quote(css)
+        val quoted = Json.encodeToString(css)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
         """
         (function(){
           var s=document.getElementById('yiyue-night-style');

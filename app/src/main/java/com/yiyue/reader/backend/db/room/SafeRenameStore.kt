@@ -11,7 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
  * 仅对原文确实命中该外文词的正文段落、章节标题与网页直译缓存执行精准替换，防止误伤无关汉字，
  * 并保留最近 10 次操作快照以支持一键撤销。
  */
-internal class SafeRenameStore(
+class SafeRenameStore(
     private val roomDb: YiYueRoomDatabase,
 ) {
     private val bookChapterDao: BookChapterDao get() = roomDb.bookChapterDao()
@@ -143,11 +143,20 @@ internal class SafeRenameStore(
                 if (!blk.translation.contains(oldText)) continue
                 if (matcher(blk.original)) {
                     blockUndos.add(BlockUndoEntry(blk.chapterIndex, blk.blockIndex, blk.translation))
+                    val updated = blk.translation.replace(oldText, newText)
                     bookChapterDao.updateBlockTranslationText(
                         bookId = bookId,
                         chapterIndex = blk.chapterIndex,
                         blockIndex = blk.blockIndex,
-                        translation = blk.translation.replace(oldText, newText),
+                        translation = updated,
+                    )
+                    BlockFtsIndexer.reindexBlock(
+                        bookChapterDao,
+                        bookId,
+                        blk.chapterIndex,
+                        blk.blockIndex,
+                        blk.original,
+                        updated,
                     )
                 } else {
                     skippedNonOriginalCount++
@@ -246,6 +255,7 @@ internal class SafeRenameStore(
                     b.blockIndex,
                     b.oldTranslation,
                 )
+                BlockFtsIndexer.reindexBlockFromDb(bookChapterDao, snapshot.bookId, b.chapterIndex, b.blockIndex)
             }
             for (t in snapshot.chapterTitles) {
                 restored += bookChapterDao.updateChapterTitleZh(snapshot.bookId, t.chapterIndex, t.oldTitleZh)
@@ -266,11 +276,20 @@ internal class SafeRenameStore(
         roomDb.runInTransaction {
             for (blk in bookChapterDao.listTranslatedBlocksInBook(bookId)) {
                 if (blk.translation.contains(oldText)) {
+                    val updated = blk.translation.replace(oldText, newText)
                     bookChapterDao.updateBlockTranslationText(
                         bookId,
                         blk.chapterIndex,
                         blk.blockIndex,
-                        blk.translation.replace(oldText, newText),
+                        updated,
+                    )
+                    BlockFtsIndexer.reindexBlock(
+                        bookChapterDao,
+                        bookId,
+                        blk.chapterIndex,
+                        blk.blockIndex,
+                        blk.original,
+                        updated,
                     )
                     updatedBlocks++
                 }

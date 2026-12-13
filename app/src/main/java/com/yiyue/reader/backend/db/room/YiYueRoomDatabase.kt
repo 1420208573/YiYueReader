@@ -7,16 +7,17 @@ import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
- * 《译阅》AndroidX Room 数据库定义（v9）：
- * - 完整替代历史手写 SQLiteOpenHelper，涵盖全部 12 张核心数据表；
- * - 内置 v1..v8 -> v9 无损迁移器，老用户覆盖升级保留全部书架、译文、世界观与词典；
- * - 启用 WAL 模式、外键级联约束与 5 秒 busy_timeout，保障高并发翻译与批量入库零锁冲突。
+ * 《译阅》AndroidX Room 数据库定义（v10）：
+ * - 完整替代历史手写 SQLiteOpenHelper，涵盖全部 12 张核心数据表与 1 张 FTS4 全文检索虚拟表；
+ * - 内置 v1..v8 -> v9 -> v10 无损迁移链，老用户覆盖升级保留全部书架、译文、世界观与词典并自动建立 FTS4 倒排索引；
+ * - 启用 WAL 模式、外键级联约束，保障高并发翻译与批量入库零锁冲突。
  */
 @Database(
     entities = [
         BookEntity::class,
         ChapterEntity::class,
         BlockEntity::class,
+        BlockFtsEntity::class,
         TagEntity::class,
         GlossaryEntity::class,
         SitePatchEntity::class,
@@ -27,7 +28,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChapterPreReadEntity::class,
         AppMetaEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class YiYueRoomDatabase : RoomDatabase() {

@@ -2,9 +2,9 @@ package com.yiyue.reader.backend.extractor
 
 import android.content.Context
 import android.net.Uri
+import com.yiyue.reader.backend.db.AppJson
 import com.yiyue.reader.backend.db.WebInlineCacheItem
 import com.yiyue.reader.backend.db.YiYueDatabase
-import com.yiyue.reader.backend.db.optNullableString
 import com.yiyue.reader.backend.translator.RealTranslationEngine
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.JsEvaluator
@@ -30,10 +30,88 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+
+@Serializable
+private data class BridgeAnalysisDto(
+    val isNovelChapter: Boolean = false,
+    val title: String? = null,
+    val paragraphCount: Int = 0,
+    val siteRuleId: String? = null,
+    val supportsInline: Boolean = true,
+    val bookTitle: String? = null,
+    val isAgeGate: Boolean = false,
+)
+
+@Serializable
+private data class SandboxTestDto(
+    val oldParagraphs: Int = 0,
+    val oldEffChars: Double = 0.0,
+    val newParagraphs: Int = 0,
+    val newEffChars: Double = 0.0,
+)
+
+@Serializable
+private data class InlineScanItemDto(
+    val index: Int = -1,
+    val text: String = "",
+)
+
+@Serializable
+private data class InlinePrepareDto(
+    val firstVisibleIndex: Int = 0,
+    val items: List<InlineScanItemDto> = emptyList(),
+)
+
+@Serializable
+private data class InlineApplyItemDto(
+    val idx: Int,
+    val text: String,
+    val isPreview: Boolean,
+    val viaBackup: Boolean,
+)
+
+@Serializable
+private data class BridgeBlockDto(
+    val type: String = "TEXT",
+    val url: String = "",
+    val caption: String? = null,
+    val text: String = "",
+    val kind: String = "BODY",
+)
+
+@Serializable
+private data class BridgeChoiceDto(
+    val text: String = "",
+    val url: String = "",
+)
+
+@Serializable
+private data class BridgeChapterItemDto(
+    val url: String = "",
+    val title: String = "",
+)
+
+@Serializable
+private data class BridgeExtractionDto(
+    val title: String? = null,
+    val bookTitle: String? = null,
+    val author: String? = null,
+    val blocks: List<BridgeBlockDto> = emptyList(),
+    val choices: List<BridgeChoiceDto> = emptyList(),
+    val chapterList: List<BridgeChapterItemDto> = emptyList(),
+    val prevUrl: String? = null,
+    val nextUrl: String? = null,
+    val intraNextUrl: String? = null,
+)
+
+private fun jsQuote(raw: String): String =
+    AppJson.lenient.encodeToString(raw)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
 
 /**
  * 真实内置浏览器桥接：
@@ -201,7 +279,7 @@ class RealWebPageBridge(
         val ready = unquoteJs(js.evaluate("typeof window.__YiYue === 'object' && window.__YiYue.__version === '1.5'"))
         if (ready != "true") {
             js.evaluate(loadBridgeScript())
-            js.evaluate("window.__YiYue && window.__YiYue.setBuiltinRules(${JSONObject.quote(SiteRules.builtinRulesJson())});")
+            js.evaluate("window.__YiYue && window.__YiYue.setBuiltinRules(${jsQuote(SiteRules.builtinRulesJson())});")
         }
         val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
         val patch = if (host.isNotEmpty()) {
@@ -210,7 +288,7 @@ class RealWebPageBridge(
             null
         }
         if (patch != null) {
-            js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${JSONObject.quote(patch.ruleJson)});")
+            js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${jsQuote(patch.ruleJson)});")
         } else {
             js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(null);")
         }
@@ -222,16 +300,16 @@ class RealWebPageBridge(
         return runCatching {
             val hasPatch = ensureInjected(url, js)
             val raw = unquoteJs(js.evaluate("window.__YiYue.analyze()"))
-            val obj = JSONObject(raw)
+            val dto = AppJson.lenient.decodeFromString<BridgeAnalysisDto>(raw)
             PageAnalysis(
-                isNovelChapter = obj.optBoolean("isNovelChapter", false),
-                title = obj.optNullableString("title"),
-                paragraphCount = obj.optInt("paragraphCount", 0),
-                siteRuleId = obj.optNullableString("siteRuleId"),
-                supportsInline = obj.optBoolean("supportsInline", true),
-                bookTitle = obj.optNullableString("bookTitle"),
+                isNovelChapter = dto.isNovelChapter,
+                title = dto.title?.takeIf { it.isNotBlank() },
+                paragraphCount = dto.paragraphCount,
+                siteRuleId = dto.siteRuleId?.takeIf { it.isNotBlank() },
+                supportsInline = dto.supportsInline,
+                bookTitle = dto.bookTitle?.takeIf { it.isNotBlank() },
                 hasCustomPatch = hasPatch,
-                isAgeGate = obj.optBoolean("isAgeGate", false),
+                isAgeGate = dto.isAgeGate,
             )
         }.getOrDefault(PageAnalysis(isNovelChapter = false))
     }
@@ -314,13 +392,14 @@ class RealWebPageBridge(
             newEffChars = newScore.second
         } else {
             val sandboxRaw = unquoteJs(
-                js.evaluate("window.__YiYue ? window.__YiYue.sandboxTestRule(${JSONObject.quote(patch.ruleJson)}) : '{}'"),
+                js.evaluate("window.__YiYue ? window.__YiYue.sandboxTestRule(${jsQuote(patch.ruleJson)}) : '{}'"),
             )
-            val sb = runCatching { JSONObject(sandboxRaw) }.getOrNull() ?: JSONObject()
-            oldParagraphs = sb.optInt("oldParagraphs", 0)
-            oldEffChars = sb.optDouble("oldEffChars", 0.0)
-            newParagraphs = sb.optInt("newParagraphs", 0)
-            newEffChars = sb.optDouble("newEffChars", 0.0)
+            val sb = runCatching { AppJson.lenient.decodeFromString<SandboxTestDto>(sandboxRaw) }
+                .getOrDefault(SandboxTestDto())
+            oldParagraphs = sb.oldParagraphs
+            oldEffChars = sb.oldEffChars
+            newParagraphs = sb.newParagraphs
+            newEffChars = sb.newEffChars
         }
 
         if (newParagraphs <= 0 || (oldParagraphs >= 3 && newParagraphs < oldParagraphs && newEffChars < oldEffChars * 0.75)) {
@@ -330,7 +409,7 @@ class RealWebPageBridge(
         }
 
         withContext(Dispatchers.IO) { db.upsertSitePatch(patch) }
-        js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${JSONObject.quote(patch.ruleJson)});")
+        js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${jsQuote(patch.ruleJson)});")
         val updated = analyzePage(url, js)
         return if (updated.paragraphCount > 0) {
             "AI 优化已通过沙盒验证并生效（${patch.reason}）：识别到 ${updated.paragraphCount} 段正文"
@@ -348,7 +427,7 @@ class RealWebPageBridge(
         val rolledBack = withContext(Dispatchers.IO) { db.rollbackSitePatch(host) }
         return if (rolledBack != null) {
             runCatching {
-                js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${JSONObject.quote(rolledBack.ruleJson)});")
+                js.evaluate("window.__YiYue && window.__YiYue.setCustomRule(${jsQuote(rolledBack.ruleJson)});")
             }
             "已回滚 $host 至上一版可用规则"
         } else {
@@ -363,19 +442,19 @@ class RealWebPageBridge(
             ensureInjected(url, js)
             val raw = unquoteJs(js.evaluate("window.__YiYue.prepareInline($sessionId)")).trim()
             var firstVisibleIndex = 0
-            val arr: JSONArray = when {
+            val scanItems: List<InlineScanItemDto> = when {
                 raw.startsWith("{") -> {
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    firstVisibleIndex = obj?.optInt("firstVisibleIndex", 0) ?: 0
-                    obj?.optJSONArray("items") ?: JSONArray()
+                    val dto = runCatching { AppJson.lenient.decodeFromString<InlinePrepareDto>(raw) }.getOrNull()
+                    firstVisibleIndex = dto?.firstVisibleIndex ?: 0
+                    dto?.items.orEmpty()
                 }
                 raw.startsWith("[") -> {
-                    runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+                    runCatching { AppJson.lenient.decodeFromString<List<InlineScanItemDto>>(raw) }.getOrDefault(emptyList())
                 }
-                else -> JSONArray()
+                else -> emptyList()
             }
 
-            if (arr.length() == 0) {
+            if (scanItems.isEmpty()) {
                 val isGate = analyzePage(url, js).isAgeGate
                 send(
                     TranslationEvent.Failed(
@@ -386,13 +465,9 @@ class RealWebPageBridge(
                 return@channelFlow
             }
 
-            val allItems = buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val idx = obj.optInt("index", -1)
-                    val txt = obj.optString("text", "").trim()
-                    if (idx >= 0 && txt.isNotEmpty()) add(idx to txt)
-                }
+            val allItems = scanItems.mapNotNull { item ->
+                val txt = item.text.trim()
+                if (item.index >= 0 && txt.isNotEmpty()) item.index to txt else null
             }
 
             val cleanUrl = SiteRules.cleanUrl(url)
@@ -443,24 +518,26 @@ class RealWebPageBridge(
             }
 
             // 单次批量写回已缓存译文，秒级渲染且零重复扣费
-            val cachedBatch = JSONArray()
+            val cachedBatch = mutableListOf<InlineApplyItemDto>()
             val uncachedItems = mutableListOf<Pair<Int, String>>()
             for ((idx, txt) in allItems) {
                 val hit = cachedMap[txt]
                 if (hit != null) {
-                    cachedBatch.put(
-                        JSONObject()
-                            .put("idx", idx)
-                            .put("text", hit.first)
-                            .put("isPreview", false)
-                            .put("viaBackup", hit.third),
+                    cachedBatch.add(
+                        InlineApplyItemDto(
+                            idx = idx,
+                            text = hit.first,
+                            isPreview = false,
+                            viaBackup = hit.third,
+                        ),
                     )
                 } else {
                     uncachedItems.add(idx to txt)
                 }
             }
-            if (cachedBatch.length() > 0) {
-                js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${JSONObject.quote(cachedBatch.toString())});")
+            if (cachedBatch.isNotEmpty()) {
+                val batchJson = AppJson.lenient.encodeToString(cachedBatch)
+                js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${jsQuote(batchJson)});")
             }
 
             if (uncachedItems.isEmpty()) {
@@ -497,38 +574,38 @@ class RealWebPageBridge(
                     )
                 }.getOrDefault("__STOP__")
                 if (scanRaw == "__STOP__") break
-                val newArr = runCatching { JSONArray(scanRaw) }.getOrNull() ?: continue
-                if (newArr.length() == 0) continue
+                val newScan = runCatching {
+                    AppJson.lenient.decodeFromString<List<InlineScanItemDto>>(scanRaw)
+                }.getOrNull() ?: continue
+                if (newScan.isEmpty()) continue
 
-                val newItems = buildList {
-                    for (i in 0 until newArr.length()) {
-                        val obj = newArr.optJSONObject(i) ?: continue
-                        val idx = obj.optInt("index", -1)
-                        val txt = obj.optString("text", "").trim()
-                        if (idx >= 0 && txt.isNotEmpty()) add(idx to txt)
-                    }
+                val newItems = newScan.mapNotNull { item ->
+                    val txt = item.text.trim()
+                    if (item.index >= 0 && txt.isNotEmpty()) item.index to txt else null
                 }
                 if (newItems.isEmpty()) continue
 
                 val latestCache = withContext(Dispatchers.IO) { db.getWebInlineTranslations(cleanUrl) }
-                val hitBatch = JSONArray()
+                val hitBatch = mutableListOf<InlineApplyItemDto>()
                 val toTranslate = mutableListOf<Pair<Int, String>>()
                 for ((idx, txt) in newItems) {
                     val hit = latestCache[txt]
                     if (hit != null) {
-                        hitBatch.put(
-                            JSONObject()
-                                .put("idx", idx)
-                                .put("text", hit.first)
-                                .put("isPreview", false)
-                                .put("viaBackup", hit.third),
+                        hitBatch.add(
+                            InlineApplyItemDto(
+                                idx = idx,
+                                text = hit.first,
+                                isPreview = false,
+                                viaBackup = hit.third,
+                            ),
                         )
                     } else {
                         toTranslate.add(idx to txt)
                     }
                 }
-                if (hitBatch.length() > 0) {
-                    js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${JSONObject.quote(hitBatch.toString())});")
+                if (hitBatch.isNotEmpty()) {
+                    val hitJson = AppJson.lenient.encodeToString(hitBatch)
+                    js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${jsQuote(hitJson)});")
                 }
                 if (toTranslate.isNotEmpty()) {
                     streamInlineBatchToPage(
@@ -582,17 +659,17 @@ class RealWebPageBridge(
                 list
             }
             if (snapshot.isEmpty()) return
-            val batchArr = JSONArray()
-            for (u in snapshot) {
-                batchArr.put(
-                    JSONObject()
-                        .put("idx", u.idx)
-                        .put("text", u.text)
-                        .put("isPreview", u.isPreview)
-                        .put("viaBackup", u.viaBackup),
-                )
-            }
-            js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${JSONObject.quote(batchArr.toString())});")
+            val batchJson = AppJson.lenient.encodeToString(
+                snapshot.map { u ->
+                    InlineApplyItemDto(
+                        idx = u.idx,
+                        text = u.text,
+                        isPreview = u.isPreview,
+                        viaBackup = u.viaBackup,
+                    )
+                },
+            )
+            js.evaluate("window.__YiYue && window.__YiYue.applyInlineBatch($sessionId, ${jsQuote(batchJson)});")
         }
 
         suspend fun flushDb() {
@@ -698,25 +775,21 @@ class RealWebPageBridge(
     }
 
     private fun parseJsExtraction(rawJson: String, fallbackUrl: String): ExtractedChapterPayload {
-        val obj = JSONObject(rawJson)
-        val title = obj.optNullableString("title") ?: "未命名章节"
-        val bookTitle = obj.optNullableString("bookTitle") ?: title
-        val author = obj.optNullableString("author") ?: (Uri.parse(fallbackUrl).host ?: "unknown")
+        val dto = AppJson.lenient.decodeFromString<BridgeExtractionDto>(rawJson)
+        val title = dto.title?.takeIf { it.isNotBlank() } ?: "未命名章节"
+        val bookTitle = dto.bookTitle?.takeIf { it.isNotBlank() } ?: title
+        val author = dto.author?.takeIf { it.isNotBlank() } ?: (Uri.parse(fallbackUrl).host ?: "unknown")
 
-        val blocksArr = obj.optJSONArray("blocks") ?: JSONArray()
         val blocks = buildList {
-            for (i in 0 until blocksArr.length()) {
-                val b = blocksArr.optJSONObject(i) ?: continue
-                val type = b.optString("type", "TEXT")
-                if (type == "IMAGE") {
-                    val imgUrl = b.optString("url", "")
-                    if (imgUrl.isNotBlank()) {
-                        add(ContentBlock.Image(size, imgUrl, b.optNullableString("caption")))
+            for (b in dto.blocks) {
+                if (b.type == "IMAGE") {
+                    if (b.url.isNotBlank()) {
+                        add(ContentBlock.Image(size, b.url, b.caption?.takeIf { it.isNotBlank() }))
                     }
                 } else {
-                    val text = b.optString("text", "").trim()
+                    val text = b.text.trim()
                     if (text.isNotEmpty()) {
-                        val kind = runCatching { TextKind.valueOf(b.optString("kind", "BODY")) }.getOrDefault(TextKind.BODY)
+                        val kind = runCatching { TextKind.valueOf(b.kind) }.getOrDefault(TextKind.BODY)
                         if (kind == TextKind.DIVIDER) {
                             add(ContentBlock.Text(size, text, text, TextKind.DIVIDER))
                         } else {
@@ -737,24 +810,16 @@ class RealWebPageBridge(
             }
         }
 
-        val choicesArr = obj.optJSONArray("choices") ?: JSONArray()
-        val choices = buildList {
-            for (i in 0 until choicesArr.length()) {
-                val c = choicesArr.optJSONObject(i) ?: continue
-                val t = c.optString("text", "").trim()
-                val u = c.optString("url", "").trim()
-                if (t.isNotEmpty() && u.isNotEmpty()) add(ChoiceLink(t, null, u))
-            }
+        val choices = dto.choices.mapNotNull { c ->
+            val t = c.text.trim()
+            val u = c.url.trim()
+            if (t.isNotEmpty() && u.isNotEmpty()) ChoiceLink(t, null, u) else null
         }
 
-        val listArr = obj.optJSONArray("chapterList") ?: JSONArray()
-        val chapterList = buildList {
-            for (i in 0 until listArr.length()) {
-                val item = listArr.optJSONObject(i) ?: continue
-                val u = item.optString("url", "").trim()
-                val t = item.optString("title", "").trim()
-                if (u.isNotEmpty()) add(u to t.ifEmpty { "Chapter ${i + 1}" })
-            }
+        val chapterList = dto.chapterList.mapIndexedNotNull { i, item ->
+            val u = item.url.trim()
+            val t = item.title.trim()
+            if (u.isNotEmpty()) u to t.ifEmpty { "Chapter ${i + 1}" } else null
         }
 
         return ExtractedChapterPayload(
@@ -763,9 +828,9 @@ class RealWebPageBridge(
             author = author,
             blocks = blocks,
             choices = choices,
-            prevUrl = obj.optNullableString("prevUrl"),
-            nextUrl = obj.optNullableString("nextUrl"),
-            intraNextUrl = obj.optNullableString("intraNextUrl"),
+            prevUrl = dto.prevUrl?.takeIf { it.isNotBlank() },
+            nextUrl = dto.nextUrl?.takeIf { it.isNotBlank() },
+            intraNextUrl = dto.intraNextUrl?.takeIf { it.isNotBlank() },
             chapterList = chapterList,
         )
     }
@@ -774,7 +839,7 @@ class RealWebPageBridge(
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || trimmed == "null" || trimmed == "undefined") return ""
         return if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
-            runCatching { JSONObject("{\"v\":$trimmed}").getString("v") }.getOrDefault(trimmed)
+            runCatching { AppJson.lenient.decodeFromString<String>(trimmed) }.getOrDefault(trimmed)
         } else {
             trimmed
         }

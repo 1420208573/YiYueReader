@@ -2,13 +2,16 @@ package com.yiyue.reader
 
 import com.yiyue.reader.backend.db.choicesToJsonString
 import com.yiyue.reader.backend.db.optNullableString
+import com.yiyue.reader.backend.db.parseAppSettingsJson
 import com.yiyue.reader.backend.db.parseChoices
 import com.yiyue.reader.backend.db.parseIntList
 import com.yiyue.reader.backend.db.parseStringList
+import com.yiyue.reader.backend.db.room.FtsTokenizer
 import com.yiyue.reader.backend.db.toAppSettings
 import com.yiyue.reader.backend.db.toIntJsonArrayString
 import com.yiyue.reader.backend.db.toJsonArrayString
 import com.yiyue.reader.backend.db.toSafeJson
+import com.yiyue.reader.backend.db.toSafeJsonString
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.Book
@@ -232,5 +235,38 @@ class JsonAndModelTest {
 
         val glossaryRoute = YiYueRoute.Glossary(bookId = "book-123")
         assertEquals(glossaryRoute, Json.decodeFromString<YiYueRoute.Glossary>(Json.encodeToString(glossaryRoute)))
+    }
+
+    @Test
+    fun `FtsTokenizer segments CJK characters and sanitizes FTS4 operators safely`() {
+        assertEquals("hello star 你 好 星 辰", FtsTokenizer.tokenizeForIndex("Hello, Star! 你好，星辰"))
+        assertEquals("lv99 の 異 世 界", FtsTokenizer.tokenizeForIndex("LV99の異世界"))
+
+        val zhQuery = FtsTokenizer.buildMatchQuery("book-1", "星辰之剑")
+        assertTrue(zhQuery != null && zhQuery.contains("\"星 辰 之 剑\""))
+        assertTrue(zhQuery!!.startsWith("book_token:bk_"))
+
+        val mixedQuery = FtsTokenizer.buildMatchQuery("book-1", "LV99 魔剑")
+        assertTrue(mixedQuery != null && mixedQuery.contains("lv99*") && mixedQuery.contains("\"魔 剑\""))
+
+        // FTS4 大写运算符输入必须被安全转小写，避免查询语法崩溃
+        val opQuery = FtsTokenizer.buildMatchQuery("book-1", "OR NOT NEAR")
+        assertTrue(opQuery != null && opQuery.contains("or*") && opQuery.contains("not*") && opQuery.contains("near*"))
+
+        // 纯标点查询返回 null 以触发 LIKE 兜底
+        assertNull(FtsTokenizer.buildMatchQuery("book-1", "——...！？"))
+    }
+
+    @Test
+    fun `kotlinx serialization AppSettings round trip works directly without org json`() {
+        val original = AppSettings(
+            reading = ReadingPrefs(theme = ReaderThemeMode.DARK, fontSizeSp = 20f, bookshelfGrid = true),
+        )
+        val encoded = original.toSafeJsonString()
+        val restored = encoded.parseAppSettingsJson(primaryKey = "sk-direct", backupKey = "sk-bak")
+        assertEquals(ReaderThemeMode.DARK, restored.reading.theme)
+        assertEquals(20f, restored.reading.fontSizeSp)
+        assertTrue(restored.reading.bookshelfGrid)
+        assertEquals("sk-direct", restored.translation.primary.apiKey)
     }
 }

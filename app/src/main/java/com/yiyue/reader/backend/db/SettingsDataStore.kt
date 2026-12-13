@@ -36,7 +36,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import org.json.JSONObject
 
 /**
  * 基于 AndroidX Preferences DataStore 的类型安全配置存储：
@@ -150,7 +149,7 @@ class SettingsDataStore(
                 override suspend fun migrate(currentData: Preferences): Preferences {
                     val legacy = appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
                     val raw = legacy.getString(LEGACY_KEY_SETTINGS_JSON, null) ?: return currentData
-                    val parsed = runCatching { JSONObject(raw).toAppSettings("", "", "") }
+                    val parsed = runCatching { raw.parseAppSettingsJson("", "", "") }
                         .onFailure { err ->
                             YiYueCrashLogger.logWarning("SettingsDataStore", "解析旧版配置 JSON 失败，使用默认配置", err)
                         }

@@ -1,13 +1,6 @@
 package com.yiyue.reader.ui.reader
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.graphics.Typeface as AndroidTypeface
-import android.net.Uri
-import android.os.BatteryManager
-import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,10 +12,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -31,7 +22,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -40,44 +30,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.automirrored.rounded.List
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,20 +56,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -110,30 +74,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil.compose.AsyncImage
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.AppSettings
-import com.yiyue.reader.domain.model.ChapterContent
-import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.DisplayMode
 import com.yiyue.reader.domain.model.PageMode
 import com.yiyue.reader.domain.model.ReaderFont
-import com.yiyue.reader.domain.model.ReadingPrefs
 import com.yiyue.reader.domain.model.TextKind
-import com.yiyue.reader.ui.theme.ChineseTypesetter
 import com.yiyue.reader.ui.theme.LocalReaderFontFamily
 import com.yiyue.reader.ui.theme.LocalYiYuePalette
-import com.yiyue.reader.ui.theme.YiYueIcons
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** 供 MainActivity 把物理音量键事件转发给当前正在阅读的页面 */
 class VolumeKeyDispatcher {
@@ -661,86 +612,16 @@ fun ReaderScreen(
         }
 
         if (!uiState.isLoading && chapter != null) {
-            // 翻译进行中：只在最顶边走一条极细的流光进度线，绝不弹窗打断
-            if (uiState.isTranslating) {
-                val frac = (uiState.doneCount.toFloat() / uiState.totalCount.coerceAtLeast(1)).coerceIn(0.06f, 1f)
-                LinearProgressIndicator(
-                    progress = { frac },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .align(Alignment.TopCenter),
-                    color = palette.accent,
-                    trackColor = Color.Transparent,
-                )
-            }
-
-            // 第一步（开翻前预读提取）：顶部轻量状态胶囊，随时可点「跳过直翻」不阻塞阅读
-            if (uiState.isPreReading) {
-                val topPad = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = topPad + 10.dp, start = 16.dp, end = 16.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    color = palette.surface.copy(alpha = 0.96f),
-                    shadowElevation = 6.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = palette.accent,
-                        )
-                        Text(
-                            text = "AI 正在预读本章专业术语与设定…",
-                            fontSize = 12.sp,
-                            color = palette.textPrimary,
-                        )
-                        TextButton(
-                            onClick = { vm.skipPreReadAndTranslate() },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        ) {
-                            Text("跳过直翻", fontSize = 12.sp, color = palette.accent)
-                        }
-                    }
-                }
-            }
-
-            // 屏幕最底端一行极细小字：章节名 · 进度% · 时间 · 电量（点击亦可呼出控制面板）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { showControls = !showControls }
-                    .padding(horizontal = 20.dp, vertical = 6.dp)
-                    .padding(bottom = navBottomPad),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = chapter.displayTitle,
-                    fontSize = 11.sp,
-                    color = palette.textSecondary.copy(alpha = 0.72f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = "${(currentProgress.third * 100).toInt()}% · $clockText · ${batteryPct}%",
-                    fontSize = 11.sp,
-                    color = palette.textSecondary.copy(alpha = 0.72f),
-                    maxLines = 1,
-                )
-            }
+            ReaderStatusChromeOverlays(
+                chapter = chapter,
+                uiState = uiState,
+                progressFraction = currentProgress.third,
+                clockText = clockText,
+                batteryPct = batteryPct,
+                navBottomPad = navBottomPad,
+                onSkipPreRead = { vm.skipPreReadAndTranslate() },
+                onToggleControls = { showControls = !showControls },
+            )
         }
 
         // 点击呼出的顶部 & 底部沉浸控制面板
@@ -760,65 +641,18 @@ fun ReaderScreen(
             )
         }
 
-        // 顶栏
-        AnimatedVisibility(
+        ReaderTopControlBar(
             visible = showControls && chapter != null,
-            enter = slideInVertically { -it } + fadeIn(),
-            exit = slideOutVertically { -it } + fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter),
-        ) {
-            val statusPad = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-            Surface(
-                color = palette.surface.copy(alpha = 0.97f),
-                shadowElevation = 6.dp,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = statusPad + 6.dp, bottom = 8.dp, start = 6.dp, end = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = palette.textPrimary)
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = chapter?.displayTitle ?: "",
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = uiState.book?.displayTitle ?: "",
-                            fontSize = 11.5.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    IconButton(onClick = { vm.toggleTranslate(currentProgress.first) }) {
-                        Icon(
-                            imageVector = if (uiState.isTranslating) YiYueIcons.Pause else YiYueIcons.Translate,
-                            contentDescription = if (uiState.isTranslating) "暂停翻译" else "翻译本章",
-                            tint = palette.accent,
-                        )
-                    }
-                    if (uiState.book?.inShelf == false) {
-                        IconButton(onClick = { vm.addBookToShelf() }) {
-                            Icon(YiYueIcons.BookmarkAdd, "收入书架", tint = palette.accent)
-                        }
-                    }
-                    IconButton(onClick = { showControls = false; vm.onNavigateToGlossary(); onOpenGlossary(bookId) }) {
-                        Icon(YiYueIcons.Book, "世界观与词典", tint = palette.textPrimary)
-                    }
-                    IconButton(onClick = { showControls = false; onOpenDetail(bookId) }) {
-                        Icon(Icons.AutoMirrored.Rounded.List, "章节目录", tint = palette.textPrimary)
-                    }
-                }
-            }
-        }
+            chapterTitle = chapter?.displayTitle ?: "",
+            bookTitle = uiState.book?.displayTitle ?: "",
+            isTranslating = uiState.isTranslating,
+            showAddToShelf = uiState.book?.inShelf == false,
+            onBack = onBack,
+            onToggleTranslate = { vm.toggleTranslate(currentProgress.first) },
+            onAddToShelf = { vm.addBookToShelf() },
+            onOpenGlossary = { showControls = false; vm.onNavigateToGlossary(); onOpenGlossary(bookId) },
+            onOpenCatalog = { showControls = false; onOpenDetail(bookId) },
+        )
 
         // 底部设置控制板
         AnimatedVisibility(
@@ -902,584 +736,19 @@ fun ReaderScreen(
         )
     }
 
-    // 长按段落底部操作表
-    actionTargetBlock?.let { block ->
-        ParagraphActionSheet(
-            block = block,
-            onDismiss = { actionTargetBlock = null },
-            onRetranslate = {
-                actionTargetBlock = null
-                vm.retranslateSingle(block.index, forceBackup = false)
-            },
-            onRetranslateBackup = {
-                actionTargetBlock = null
-                vm.retranslateSingle(block.index, forceBackup = true)
-            },
-            onEdit = {
-                editingBlock = block
-                actionTargetBlock = null
-            },
-            onRename = {
-                renamingBlock = block
-                actionTargetBlock = null
-            },
-            onCopy = {
-                val txt = buildString {
-                    if (!block.translation.isNullOrBlank()) appendLine(block.translation)
-                    append(block.original)
-                }
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.setPrimaryClip(ClipData.newPlainText("yiyue", txt))
-                actionTargetBlock = null
-                scope.launch { snackbarHostState.showSnackbar("已复制到剪贴板") }
-            },
-        )
-    }
-
-    // 手动微调译文弹窗
-    editingBlock?.let { block ->
-        EditTranslationDialog(
-            block = block,
-            onSave = { editedText ->
-                vm.saveManualEdit(block.index, editedText)
-                editingBlock = null
-            },
-            onDismiss = { editingBlock = null },
-        )
-    }
-
-    // 全书统一修改角色译名弹窗（支持安全预览、旧译名自动带出/手填、例句核对与一键撤销）
-    renamingBlock?.let { block ->
-        SafeRenameAcrossBookDialog(
-            block = block,
-            glossaryEntries = uiState.glossaryEntries,
-            onPreviewRename = { orig, oldZh, newZh ->
-                vm.previewRename(
-                    original = orig,
-                    oldTranslation = oldZh,
-                    newTranslation = newZh,
-                )
-            },
-            onConfirmRename = { orig, oldZh, newZh ->
-                renamingBlock = null
-                vm.applySafeRename(
-                    original = orig,
-                    oldTranslation = oldZh,
-                    newTranslation = newZh,
-                ) { result ->
-                    scope.launch {
-                        val summary = buildString {
-                            append("已将「$orig」统一为「$newZh」")
-                            if (result.totalReplaced > 0) {
-                                append("（同步 ${result.totalReplaced} 处")
-                                if (result.skippedNonOriginalCount > 0) {
-                                    append("，跳过 ${result.skippedNonOriginalCount} 处无关段")
-                                }
-                                append("）")
-                            } else {
-                                append("（已记入本书词典）")
-                            }
-                        }
-                        val undoId = result.undoId
-                        if (!undoId.isNullOrBlank() && result.totalReplaced > 0) {
-                            val action = snackbarHostState.showSnackbar(
-                                message = summary,
-                                actionLabel = "撤销",
-                                duration = SnackbarDuration.Long,
-                            )
-                            if (action == SnackbarResult.ActionPerformed) {
-                                vm.undoRename(undoId) { restored ->
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar("已撤销本次统一改名（恢复 $restored 处）")
-                                    }
-                                }
-                            }
-                        } else {
-                            snackbarHostState.showSnackbar(summary)
-                        }
-                    }
-                }
-            },
-            onDismiss = { renamingBlock = null },
-        )
-    }
-
-    // 插画点击全屏缩放查看
-    zoomedImage?.let { img ->
-        ZoomedImageDialog(
-            image = img,
-            onDismiss = { zoomedImage = null },
-        )
-    }
-
-    // 新章开翻前「第一步：专业术语/俚语双关与世界观生长增量」审校确认弹窗
-    uiState.preReadResult?.let { preResult ->
-        PreReadConfirmDialog(
-            result = preResult,
-            hasExistingWorldview = !uiState.book?.worldviewNote.isNullOrBlank(),
-            onConfirm = { bookTerms, chapterTerms, applyDelta, editedDelta ->
-                vm.confirmPreRead(
-                    bookGlossaryTerms = bookTerms,
-                    chapterOnlyTerms = chapterTerms,
-                    applyWorldviewDelta = applyDelta,
-                    editedWorldviewDelta = editedDelta,
-                )
-            },
-            onSkip = { vm.skipPreReadAndTranslate() },
-            onDismiss = { vm.dismissPreReadDialog() },
-        )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ReaderBlockItem(
-    block: ContentBlock,
-    readingPrefs: ReadingPrefs,
-    previewText: String?,
-    isOriginalExpanded: Boolean,
-    isPagedMode: Boolean = false,
-    onPagedTapAt: ((globalX: Float) -> Unit)? = null,
-    onTapText: (ContentBlock.Text) -> Unit,
-    onLongPressText: (ContentBlock.Text) -> Unit,
-    onTapImage: (ContentBlock.Image) -> Unit,
-) {
-    val palette = LocalYiYuePalette.current
-    val fontFamily = LocalReaderFontFamily.current
-    val latestBlock by rememberUpdatedState(block)
-    val latestOnPagedTapAt by rememberUpdatedState(onPagedTapAt)
-    val latestOnLongPressText by rememberUpdatedState(onLongPressText)
-
-    when (block) {
-        is ContentBlock.Image -> {
-            var imgLeftPx by remember { mutableFloatStateOf(0f) }
-            val imageTapModifier = if (isPagedMode && onPagedTapAt != null) {
-                Modifier
-                    .onGloballyPositioned { coords -> imgLeftPx = coords.positionInRoot().x }
-                    .pointerInput(isPagedMode) {
-                        detectTapGestures(
-                            onTap = { localOffset ->
-                                latestOnPagedTapAt?.invoke(imgLeftPx + localOffset.x)
-                            },
-                        )
-                    }
-            } else {
-                Modifier.clickable { onTapImage(block) }
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                AsyncImage(
-                    model = block.url,
-                    contentDescription = block.caption,
-                    contentScale = ContentScale.FillWidth,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .then(imageTapModifier),
-                )
-                if (!block.caption.isNullOrBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = block.caption,
-                        fontSize = 12.sp,
-                        color = palette.textSecondary,
-                    )
-                }
-            }
-        }
-
-        is ContentBlock.Text -> {
-            if (block.kind == TextKind.DIVIDER) {
-                var divLeftPx by remember { mutableFloatStateOf(0f) }
-                val dividerTapModifier = if (isPagedMode && onPagedTapAt != null) {
-                    Modifier
-                        .onGloballyPositioned { coords -> divLeftPx = coords.positionInRoot().x }
-                        .pointerInput(isPagedMode) {
-                            detectTapGestures(
-                                onTap = { localOffset ->
-                                    latestOnPagedTapAt?.invoke(divLeftPx + localOffset.x)
-                                },
-                            )
-                        }
-                } else {
-                    Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { onTapText(block) }
-                }
-                Text(
-                    text = "✦   ✦   ✦",
-                    fontSize = 14.sp,
-                    color = palette.textSecondary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 10.dp)
-                        .then(dividerTapModifier),
-                )
-                return
-            }
-
-            val isHeading = block.kind == TextKind.HEADING
-            val effectiveTranslation = block.translation ?: previewText
-            val isPreview = block.translation == null && previewText != null
-            val fontSize = if (isHeading) (readingPrefs.fontSizeSp + 3f).sp else readingPrefs.fontSizeSp.sp
-            val lineHeight = if (isHeading) ((readingPrefs.fontSizeSp + 3f) * 1.45f).sp else (readingPrefs.fontSizeSp * readingPrefs.lineHeight).sp
-
-            val formattedZh = remember(
-                effectiveTranslation,
-                readingPrefs.indentFirstLine,
-                readingPrefs.smartPunctuation,
-                isHeading,
-            ) {
-                effectiveTranslation?.let {
-                    ChineseTypesetter.format(
-                        text = it,
-                        indentFirstLine = readingPrefs.indentFirstLine,
-                        smartPunctuation = readingPrefs.smartPunctuation,
-                        isBody = !isHeading,
-                    )
-                }
-            }
-
-            var itemLeftPx by remember { mutableFloatStateOf(0f) }
-            val blockGestureModifier = if (isPagedMode && onPagedTapAt != null) {
-                Modifier
-                    .onGloballyPositioned { coords -> itemLeftPx = coords.positionInRoot().x }
-                    .pointerInput(isPagedMode) {
-                        detectTapGestures(
-                            onLongPress = {
-                                (latestBlock as? ContentBlock.Text)?.let { latestOnLongPressText(it) }
-                            },
-                            onTap = { localOffset ->
-                                latestOnPagedTapAt?.invoke(itemLeftPx + localOffset.x)
-                            },
-                        )
-                    }
-            } else {
-                Modifier.combinedClickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = { onTapText(block) },
-                    onLongClick = { onLongPressText(block) },
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(blockGestureModifier),
-            ) {
-                when (readingPrefs.displayMode) {
-                    DisplayMode.ORIGINAL -> {
-                        Text(
-                            text = block.original,
-                            fontFamily = fontFamily,
-                            fontSize = fontSize,
-                            lineHeight = lineHeight,
-                            fontWeight = if (isHeading) FontWeight.Bold else FontWeight.Normal,
-                            textAlign = if (isHeading) TextAlign.Center else TextAlign.Start,
-                            color = palette.textPrimary,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-
-                    DisplayMode.TRANSLATED -> {
-                        if (formattedZh != null) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.Bottom,
-                            ) {
-                                Text(
-                                    text = formattedZh,
-                                    fontFamily = fontFamily,
-                                    fontSize = fontSize,
-                                    lineHeight = lineHeight,
-                                    fontWeight = if (isHeading) FontWeight.Bold else FontWeight.Normal,
-                                    textAlign = if (isHeading) TextAlign.Center else TextAlign.Start,
-                                    color = palette.textPrimary,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .alpha(if (isPreview) 0.78f else 1f),
-                                )
-                                if (block.viaBackup) {
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(start = 4.dp, bottom = 6.dp)
-                                            .size(5.dp)
-                                            .clip(CircleShape)
-                                            .background(palette.quoteBar.copy(alpha = 0.75f)),
-                                    )
-                                }
-                            }
-                            // 「纯净中文 + 点按查原文」：轻点译文在下方柔和展开外文原句
-                            AnimatedVisibility(visible = isOriginalExpanded) {
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 6.dp),
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = palette.surfaceVariant.copy(alpha = 0.65f),
-                                ) {
-                                    Text(
-                                        text = block.original,
-                                        fontSize = (readingPrefs.fontSizeSp - 2.5f).coerceAtLeast(12f).sp,
-                                        lineHeight = ((readingPrefs.fontSizeSp - 2.5f).coerceAtLeast(12f) * 1.55f).sp,
-                                        color = palette.textSecondary,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    )
-                                }
-                            }
-                        } else {
-                            // 未翻完时用浅色原文等高占位，避免译文出现后画面跳动
-                            Text(
-                                text = block.original,
-                                fontFamily = fontFamily,
-                                fontSize = fontSize,
-                                lineHeight = lineHeight,
-                                fontWeight = if (isHeading) FontWeight.Bold else FontWeight.Normal,
-                                textAlign = if (isHeading) TextAlign.Center else TextAlign.Start,
-                                color = palette.textSecondary.copy(alpha = 0.65f),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-
-                    DisplayMode.BILINGUAL -> {
-                        Text(
-                            text = block.original,
-                            fontFamily = fontFamily,
-                            fontSize = (readingPrefs.fontSizeSp - 2f).coerceAtLeast(13f).sp,
-                            lineHeight = ((readingPrefs.fontSizeSp - 2f).coerceAtLeast(13f) * 1.6f).sp,
-                            fontWeight = if (isHeading) FontWeight.SemiBold else FontWeight.Normal,
-                            textAlign = if (isHeading) TextAlign.Center else TextAlign.Start,
-                            color = palette.textSecondary,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (formattedZh != null) {
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (!isHeading) {
-                                    Box(
-                                        modifier = Modifier
-                                            .width(2.5.dp)
-                                            .height(22.dp)
-                                            .background(palette.quoteBar, RoundedCornerShape(2.dp)),
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                }
-                                Text(
-                                    text = formattedZh,
-                                    fontFamily = fontFamily,
-                                    fontSize = fontSize,
-                                    lineHeight = lineHeight,
-                                    fontWeight = if (isHeading) FontWeight.Bold else FontWeight.Normal,
-                                    textAlign = if (isHeading) TextAlign.Center else TextAlign.Start,
-                                    color = palette.textPrimary,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .alpha(if (isPreview) 0.78f else 1f),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChapterFooterSection(
-    chapter: ChapterContent,
-    onChoiceClick: (ChoiceLink) -> Unit,
-    onPrev: () -> Unit,
-    onCatalog: () -> Unit,
-    onNext: () -> Unit,
-) {
-    val palette = LocalYiYuePalette.current
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 18.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        HorizontalDivider(color = palette.divider)
-
-        if (chapter.choices.isNotEmpty()) {
-            Text(
-                text = "剧情分支选择",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textSecondary,
-            )
-            chapter.choices.forEach { choice ->
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onChoiceClick(choice) },
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.surface,
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text(
-                            text = "➤ ${choice.textZh ?: choice.text}",
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.textPrimary,
-                        )
-                        if (!choice.textZh.isNullOrBlank()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(choice.text, fontSize = 12.sp, color = palette.textSecondary)
-                        }
-                    }
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            OutlinedButton(
-                onClick = onPrev,
-                enabled = chapter.hasPrev,
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("上一章")
-            }
-            OutlinedButton(
-                onClick = onCatalog,
-                modifier = Modifier.weight(0.9f),
-            ) {
-                Text("目录")
-            }
-            Button(
-                onClick = onNext,
-                enabled = chapter.hasNext,
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.onAccent,
-                ),
-            ) {
-                Text("下一章")
-                Spacer(Modifier.width(4.dp))
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, modifier = Modifier.size(16.dp))
-            }
-        }
-    }
-}
-
-private val clockFormatterThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
-    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
-}
-
-private fun formatClock(): String =
-    (clockFormatterThreadLocal.get() ?: SimpleDateFormat("HH:mm", Locale.getDefault())).format(Date())
-
-private fun readBatteryPercent(context: Context): Int {
-    val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return 100
-    val lvl = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-    return if (lvl in 1..100) lvl else 100
-}
-
-private const val MAX_CUSTOM_FONT_BYTES = 60L * 1024L * 1024L
-
-private fun hasValidFontMagicHeader(header: ByteArray): Boolean {
-    if (header.size < 4) return false
-    val isTtf = header[0] == 0x00.toByte() && header[1] == 0x01.toByte() && header[2] == 0x00.toByte() && header[3] == 0x00.toByte()
-    val isOtf = header[0] == 'O'.code.toByte() && header[1] == 'T'.code.toByte() && header[2] == 'T'.code.toByte() && header[3] == 'O'.code.toByte()
-    val isTrue = header[0] == 't'.code.toByte() && header[1] == 'r'.code.toByte() && header[2] == 'u'.code.toByte() && header[3] == 'e'.code.toByte()
-    val isTtc = header[0] == 't'.code.toByte() && header[1] == 't'.code.toByte() && header[2] == 'c'.code.toByte() && header[3] == 'f'.code.toByte()
-    return isTtf || isOtf || isTrue || isTtc
-}
-
-private suspend fun copyFontToPrivateDir(context: Context, uri: Uri): Pair<String, String>? = withContext(Dispatchers.IO) {
-    var tempFile: File? = null
-    try {
-        val fontsDir = File(context.filesDir, "fonts").apply { mkdirs() }
-        var displayName = "自定义字体.ttf"
-        var declaredSize = -1L
-        context.contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx >= 0) {
-                    displayName = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: displayName
-                }
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                    declaredSize = cursor.getLong(sizeIdx)
-                }
-            }
-        }
-        if (declaredSize > MAX_CUSTOM_FONT_BYTES) return@withContext null
-
-        val safeName = displayName.replace(Regex("""[^A-Za-z0-9._\-\u4e00-\u9fa5]"""), "_")
-        val staged = File(fontsDir, "staging_${System.currentTimeMillis()}_$safeName")
-        tempFile = staged
-
-        var totalBytes = 0L
-        var exceededLimit = false
-        val opened = context.contentResolver.openInputStream(uri)?.use { input ->
-            staged.outputStream().use { output ->
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    totalBytes += read
-                    if (totalBytes > MAX_CUSTOM_FONT_BYTES) {
-                        exceededLimit = true
-                        break
-                    }
-                    output.write(buffer, 0, read)
-                }
-            }
-            true
-        } ?: false
-
-        if (!opened || exceededLimit || totalBytes < 4L || totalBytes > MAX_CUSTOM_FONT_BYTES) {
-            staged.delete()
-            return@withContext null
-        }
-
-        val header = ByteArray(4)
-        val headerRead = staged.inputStream().use { it.read(header) }
-        if (headerRead < 4 || !hasValidFontMagicHeader(header)) {
-            staged.delete()
-            return@withContext null
-        }
-
-        val validated = runCatching { AndroidTypeface.createFromFile(staged) }.getOrNull()
-        if (validated == null) {
-            staged.delete()
-            return@withContext null
-        }
-
-        val dest = File(fontsDir, "${System.currentTimeMillis()}_$safeName")
-        val finalFile = if (staged.renameTo(dest)) dest else staged
-        finalFile.absolutePath to displayName.substringBeforeLast('.')
-    } catch (ce: CancellationException) {
-        tempFile?.delete()
-        throw ce
-    } catch (_: Throwable) {
-        tempFile?.delete()
-        null
-    }
+    ReaderModalHosts(
+        context = context,
+        vm = vm,
+        uiState = uiState,
+        scope = scope,
+        snackbarHostState = snackbarHostState,
+        actionTargetBlock = actionTargetBlock,
+        onSetActionTarget = { actionTargetBlock = it },
+        editingBlock = editingBlock,
+        onSetEditingBlock = { editingBlock = it },
+        renamingBlock = renamingBlock,
+        onSetRenamingBlock = { renamingBlock = it },
+        zoomedImage = zoomedImage,
+        onSetZoomedImage = { zoomedImage = it },
+    )
 }

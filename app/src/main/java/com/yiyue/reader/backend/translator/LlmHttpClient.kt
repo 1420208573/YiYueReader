@@ -1,5 +1,11 @@
 package com.yiyue.reader.backend.translator
 
+import com.yiyue.reader.backend.db.AppJson
+import com.yiyue.reader.backend.db.asJsonArrayOrNull
+import com.yiyue.reader.backend.db.asJsonObjectOrNull
+import com.yiyue.reader.backend.db.asStringOrNull
+import com.yiyue.reader.backend.db.optIntVal
+import com.yiyue.reader.backend.db.optStr
 import com.yiyue.reader.backend.net.SharedHttpClient
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ConnectionTestResult
@@ -18,6 +24,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -25,8 +39,59 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import org.json.JSONArray
-import org.json.JSONObject
+
+@Serializable
+private data class ChatMessagePayload(
+    val role: String,
+    val content: String,
+)
+
+@Serializable
+private data class ChatCompletionRequest(
+    val model: String,
+    val temperature: Double,
+    val stream: Boolean,
+    @SerialName("max_tokens")
+    val maxTokens: Int? = null,
+    val messages: List<ChatMessagePayload>,
+)
+
+@Serializable
+private data class ChatUsageDto(
+    @SerialName("prompt_tokens")
+    val promptTokens: Long = 0L,
+    @SerialName("completion_tokens")
+    val completionTokens: Long = 0L,
+)
+
+@Serializable
+private data class ChatMessageContentDto(
+    val content: JsonElement? = null,
+    @SerialName("reasoning_content")
+    val reasoningContent: JsonElement? = null,
+)
+
+@Serializable
+private data class ChatChoiceDto(
+    val message: ChatMessageContentDto? = null,
+    val delta: ChatMessageContentDto? = null,
+    val text: String? = null,
+    @SerialName("finish_reason")
+    val finishReason: String? = null,
+)
+
+@Serializable
+private data class ChatCompletionEnvelope(
+    val choices: List<ChatChoiceDto>? = null,
+    val usage: ChatUsageDto? = null,
+    val error: JsonElement? = null,
+)
+
+@Serializable
+private data class ModelsListEnvelope(
+    val data: List<JsonElement>? = null,
+    val models: List<JsonElement>? = null,
+)
 
 class LlmRefusalException(message: String) : Exception(message)
 class LlmFatalException(message: String) : Exception(message)
@@ -98,14 +163,13 @@ class LlmHttpClient {
             if (!resp.isSuccessful) {
                 throw IllegalStateException(parseErrorMessage(body, resp.code))
             }
-            val root = JSONObject(body)
-            val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+            val envelope = AppJson.lenient.decodeFromString<ModelsListEnvelope>(body)
+            val items = envelope.data ?: envelope.models ?: emptyList()
             val out = linkedSetOf<String>()
-            for (i in 0 until arr.length()) {
-                val item = arr.opt(i)
+            for (item in items) {
                 val id = when (item) {
-                    is String -> item
-                    is JSONObject -> item.optString("id").ifBlank { item.optString("name") }
+                    is JsonPrimitive -> item.asStringOrNull().orEmpty()
+                    is JsonObject -> item.optStr("id").ifBlank { item.optStr("name") }
                     else -> ""
                 }.trim().removePrefix("models/")
                 if (id.isNotEmpty()) out.add(id)
@@ -311,24 +375,23 @@ class LlmHttpClient {
         maxTokens: Int?,
         httpClient: OkHttpClient = client,
     ): LlmCompletionResult = withContext(Dispatchers.IO) {
-        val payload = JSONObject().apply {
-            put("model", config.model.trim())
-            put("temperature", temperature)
-            put("stream", false)
-            if (maxTokens != null) put("max_tokens", maxTokens)
-            put(
-                "messages",
-                JSONArray().apply {
-                    put(JSONObject().put("role", "system").put("content", systemPrompt))
-                    put(JSONObject().put("role", "user").put("content", userPrompt))
-                },
-            )
-        }
+        val payload = AppJson.lenient.encodeToString(
+            ChatCompletionRequest(
+                model = config.model.trim(),
+                temperature = temperature,
+                stream = false,
+                maxTokens = maxTokens,
+                messages = listOf(
+                    ChatMessagePayload(role = "system", content = systemPrompt),
+                    ChatMessagePayload(role = "user", content = userPrompt),
+                ),
+            ),
+        )
         val req = Request.Builder()
             .url(chatEndpoint(config.baseUrl))
             .header("Authorization", "Bearer ${config.apiKey.trim()}")
             .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody(jsonMediaType))
+            .post(payload.toRequestBody(jsonMediaType))
             .build()
 
         httpClient.newCall(req).awaitExecute().use { resp ->
@@ -336,20 +399,18 @@ class LlmHttpClient {
             if (!resp.isSuccessful) {
                 throw classifyHttpError(resp.code, parseErrorMessage(raw, resp.code))
             }
-            val data = runCatching { JSONObject(raw) }.getOrElse {
+            val data = runCatching { AppJson.lenient.decodeFromString<ChatCompletionEnvelope>(raw) }.getOrElse {
                 throw LlmTransientException("解析接口返回 JSON 失败")
             }
-            if (data.has("error") && !data.isNull("error")) {
-                val errMsg = data.optJSONObject("error")?.optString("message") ?: "接口返回错误"
+            extractEnvelopeError(data.error)?.let { (errMsg, _) ->
                 throw classifyHttpError(resp.code, errMsg)
             }
-            val choice = data.optJSONArray("choices")?.optJSONObject(0)
+            val choice = data.choices?.firstOrNull()
                 ?: throw LlmTransientException("接口未返回 choices")
-            val finishReason = choice.optString("finish_reason", "")
-            val msgObj = choice.optJSONObject("message")
-            val contentText = extractMessageText(msgObj?.opt("content")).trim()
+            val finishReason = choice.finishReason.orEmpty()
+            val contentText = extractMessageText(choice.message?.content).trim()
             // 兼容部分网关把结果放在 text 字段，并自动剥离推理模型的 <think>...</think> 思考过程
-            val rawText = contentText.ifBlank { choice.optString("text", "").trim() }
+            val rawText = contentText.ifBlank { choice.text.orEmpty().trim() }
             val text = stripThinkingTags(rawText)
 
             if (finishReason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
@@ -365,10 +426,10 @@ class LlmHttpClient {
                 throw LlmRefusalException("模型拒绝翻译：$text")
             }
 
-            val usage = data.optJSONObject("usage")
-            val inTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0 }
+            val usage = data.usage
+            val inTok = usage?.promptTokens?.takeIf { it > 0 }
                 ?: ((systemPrompt.length + userPrompt.length) / 3L + 12L)
-            val outTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0 }
+            val outTok = usage?.completionTokens?.takeIf { it > 0 }
                 ?: (text.length / 2L + 10L)
 
             LlmCompletionResult(
@@ -390,24 +451,23 @@ class LlmHttpClient {
         httpClient: OkHttpClient = client,
         onThinking: (suspend () -> Unit)? = null,
     ): LlmCompletionResult {
-        val payload = JSONObject().apply {
-            put("model", config.model.trim())
-            put("temperature", temperature)
-            put("stream", true)
-            put(
-                "messages",
-                JSONArray().apply {
-                    put(JSONObject().put("role", "system").put("content", systemPrompt))
-                    put(JSONObject().put("role", "user").put("content", userPrompt))
-                },
-            )
-        }
+        val payload = AppJson.lenient.encodeToString(
+            ChatCompletionRequest(
+                model = config.model.trim(),
+                temperature = temperature,
+                stream = true,
+                messages = listOf(
+                    ChatMessagePayload(role = "system", content = systemPrompt),
+                    ChatMessagePayload(role = "user", content = userPrompt),
+                ),
+            ),
+        )
         val req = Request.Builder()
             .url(chatEndpoint(config.baseUrl))
             .header("Authorization", "Bearer ${config.apiKey.trim()}")
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
-            .post(payload.toString().toRequestBody(jsonMediaType))
+            .post(payload.toRequestBody(jsonMediaType))
             .build()
 
         val call = httpClient.newCall(req)
@@ -430,21 +490,18 @@ class LlmHttpClient {
                 if (contentType.contains("application/json", ignoreCase = true)) {
                     // 个别中转站即便 stream=true 也直接返回 JSON
                     val raw = withContext(Dispatchers.IO) { body.string() }
-                    val data = runCatching { JSONObject(raw) }.getOrNull() ?: throw FallbackToNonStreamException()
-                    if (data.has("error") && !data.isNull("error")) {
-                        val errObj = data.optJSONObject("error")
-                        val errMsg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
-                            ?: data.optString("error").takeIf { it.isNotBlank() }
-                            ?: "接口返回错误"
-                        val errCode = errObj?.optInt("code", 0)?.takeIf { it >= 400 }
+                    val data = runCatching { AppJson.lenient.decodeFromString<ChatCompletionEnvelope>(raw) }
+                        .getOrNull() ?: throw FallbackToNonStreamException()
+                    extractEnvelopeError(data.error)?.let { (errMsg, errObjCode) ->
+                        val errCode = errObjCode?.takeIf { it >= 400 }
                             ?: if (resp.code in 200..299) 400 else resp.code
                         throw classifyHttpError(errCode, errMsg)
                     }
-                    val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: throw FallbackToNonStreamException()
-                    val contentText = extractMessageText(choice.optJSONObject("message")?.opt("content")).trim()
-                    val rawText = contentText.ifBlank { choice.optString("text", "").trim() }
+                    val choice = data.choices?.firstOrNull() ?: throw FallbackToNonStreamException()
+                    val contentText = extractMessageText(choice.message?.content).trim()
+                    val rawText = contentText.ifBlank { choice.text.orEmpty().trim() }
                     val text = stripThinkingTags(rawText)
-                    val reason = choice.optString("finish_reason", "")
+                    val reason = choice.finishReason.orEmpty()
                     if (reason in setOf("content_filter", "safety", "PROHIBITED_CONTENT")) {
                         throw LlmRefusalException("触发内容审查过滤 ($reason)")
                     }
@@ -453,10 +510,10 @@ class LlmHttpClient {
                         throw LlmRefusalException("模型拒绝翻译：$text")
                     }
                     onPreview(text)
-                    val usage = data.optJSONObject("usage")
-                    val inTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0 }
+                    val usage = data.usage
+                    val inTok = usage?.promptTokens?.takeIf { it > 0 }
                         ?: ((systemPrompt.length + userPrompt.length) / 3L + 12L)
-                    val outTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0 }
+                    val outTok = usage?.completionTokens?.takeIf { it > 0 }
                         ?: (text.length / 2L + 10L)
                     return@use LlmCompletionResult(
                         text = text,
@@ -492,21 +549,19 @@ class LlmHttpClient {
                             sawDone = true
                             break
                         }
-                        val ev = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                        val ev = runCatching { AppJson.lenient.decodeFromString<ChatCompletionEnvelope>(dataStr) }
+                            .getOrNull() ?: continue
                         sawEvent = true
-                        if (ev.has("error") && !ev.isNull("error")) {
-                            val msg = ev.optJSONObject("error")?.optString("message") ?: "流式接口错误"
+                        extractEnvelopeError(ev.error)?.let { (msg, _) ->
                             throw classifyHttpError(400, msg)
                         }
-                        ev.optJSONObject("usage")?.let { u ->
-                            val pt = u.optLong("prompt_tokens", 0L)
-                            val ct = u.optLong("completion_tokens", 0L)
-                            if (pt > 0L) streamPromptTokens = pt
-                            if (ct > 0L) streamCompletionTokens = ct
+                        ev.usage?.let { u ->
+                            if (u.promptTokens > 0L) streamPromptTokens = u.promptTokens
+                            if (u.completionTokens > 0L) streamCompletionTokens = u.completionTokens
                         }
-                        val choice = ev.optJSONArray("choices")?.optJSONObject(0) ?: continue
-                        val delta = choice.optJSONObject("delta")
-                        val piece = extractMessageText(delta?.opt("content"))
+                        val choice = ev.choices?.firstOrNull() ?: continue
+                        val delta = choice.delta
+                        val piece = extractMessageText(delta?.content)
                         if (piece.isNotEmpty()) {
                             sb.append(piece)
                             val now = System.currentTimeMillis()
@@ -520,10 +575,10 @@ class LlmHttpClient {
                                 }
                             }
                         } else if (onThinking != null) {
-                            val reasoning = extractMessageText(delta?.opt("reasoning_content"))
+                            val reasoning = extractMessageText(delta?.reasoningContent)
                             if (reasoning.isNotEmpty()) onThinking()
                         }
-                        val reason = choice.optString("finish_reason", "")
+                        val reason = choice.finishReason.orEmpty()
                         if (reason.isNotEmpty() && reason != "null") finishReason = reason
                     }
                 }
@@ -588,19 +643,34 @@ class LlmHttpClient {
         return s.trim()
     }
 
-    private fun extractMessageText(raw: Any?): String = when (raw) {
-        is String -> raw
-        is JSONArray -> buildString {
-            for (i in 0 until raw.length()) {
-                val part = raw.optJSONObject(i) ?: continue
-                if (part.optString("type") == "text") append(part.optString("text", ""))
+    private fun extractEnvelopeError(errorEl: JsonElement?): Pair<String, Int?>? {
+        if (errorEl == null || errorEl is JsonNull) return null
+        val obj = errorEl.asJsonObjectOrNull()
+        if (obj != null) {
+            val msg = obj.optStr("message").takeIf { it.isNotBlank() } ?: "接口返回错误"
+            val code = obj.optIntVal("code", 0).takeIf { it > 0 }
+            return msg to code
+        }
+        val str = errorEl.asStringOrNull()?.takeIf { it.isNotBlank() } ?: "接口返回错误"
+        return str to null
+    }
+
+    private fun extractMessageText(raw: JsonElement?): String = when (raw) {
+        is JsonPrimitive -> raw.asStringOrNull().orEmpty()
+        is JsonArray -> buildString {
+            for (part in raw) {
+                val obj = part.asJsonObjectOrNull() ?: continue
+                if (obj.optStr("type") == "text") append(obj.optStr("text"))
             }
         }
         else -> ""
     }
 
     private fun parseErrorMessage(raw: String, code: Int): String {
-        val parsed = runCatching { JSONObject(raw).optJSONObject("error")?.optString("message") }.getOrNull()
+        val parsed = runCatching {
+            val env = AppJson.lenient.decodeFromString<ChatCompletionEnvelope>(raw)
+            extractEnvelopeError(env.error)?.first
+        }.getOrNull()
         return parsed?.takeIf { it.isNotBlank() } ?: "HTTP $code"
     }
 

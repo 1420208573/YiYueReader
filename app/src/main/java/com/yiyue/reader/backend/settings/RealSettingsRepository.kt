@@ -12,6 +12,11 @@ import com.yiyue.reader.backend.db.SettingsDataStore
 import com.yiyue.reader.backend.db.SitePatchRecord
 import com.yiyue.reader.backend.db.StoredSecrets
 import com.yiyue.reader.backend.db.YiYueDatabase
+import com.yiyue.reader.backend.db.room.AppSupportDao
+import com.yiyue.reader.backend.db.room.AppSupportDataStore
+import com.yiyue.reader.backend.db.room.BackupDataStore
+import com.yiyue.reader.backend.db.room.BookChapterDao
+import com.yiyue.reader.backend.db.room.GlossaryDataStore
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.translator.LlmHttpClient
 import com.yiyue.reader.domain.contract.SettingsRepository
@@ -50,8 +55,53 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Serializable
+private data class SharePatchDto(
+    val hostname: String,
+    val ruleJson: String,
+    val reason: String,
+)
+
+@Serializable
+private data class ShareWorldviewDto(
+    val bookId: String,
+    val sourceUrl: String,
+    val titleOriginal: String,
+    val worldviewNote: String?,
+)
+
+@Serializable
+private data class ShareGlossaryDto(
+    val bookId: String,
+    val sourceUrl: String,
+    val titleOriginal: String,
+    val original: String,
+    val translation: String,
+    val category: String,
+    val gender: String? = null,
+    val note: String,
+)
+
+@Serializable
+private data class ShareBundleDto(
+    val type: String,
+    val exportedAt: Long,
+    val sitePatches: List<SharePatchDto>,
+    val worldviews: List<ShareWorldviewDto>,
+    val glossary: List<ShareGlossaryDto>,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+private val SHARE_PRETTY_JSON: Json = Json {
+    prettyPrint = true
+    encodeDefaults = true
+    explicitNulls = false
+}
 
 /**
  * 真实设置、测速、字数账单、防社死脱敏分享与个人备份仓库。
@@ -62,6 +112,11 @@ class RealSettingsRepository(
     private val vault: KeystoreVault,
     private val db: YiYueDatabase,
     private val llmClient: LlmHttpClient,
+    private val bookChapterDao: BookChapterDao = db.bookChapterDao,
+    private val appSupportDao: AppSupportDao = db.appSupportDao,
+    private val backupStore: BackupDataStore = db.backupStore,
+    private val glossaryStore: GlossaryDataStore = db.glossaryStore,
+    private val supportStore: AppSupportDataStore = db.supportStore,
 ) : SettingsRepository {
 
     internal data class FullBackupStats(
@@ -132,21 +187,21 @@ class RealSettingsRepository(
         llmClient.testConnection(config)
 
     override fun observeUsage(): Flow<UsageStats> =
-        db.observe(YiYueDatabase.T_USAGE) { it.readUsageStats() }
+        db.observeTables(YiYueDatabase.T_USAGE) { supportStore.readUsageStats() }
 
     override suspend fun resetUsage() = withContext(Dispatchers.IO) {
-        db.resetUsageStats()
+        supportStore.resetUsageStats()
     }
 
     override fun observeCacheStats(): Flow<CacheStats> =
-        db.observe(
+        db.observeTables(
             YiYueDatabase.T_BOOKS,
             YiYueDatabase.T_CHAPTERS,
             YiYueDatabase.T_BLOCKS,
             YiYueDatabase.T_WEB_CACHE,
             debounceMs = 1000L,
         ) {
-            it.readCacheStats()
+            supportStore.readCacheStats()
         }
 
     private fun clearSafeCacheSubdirs() {
@@ -163,7 +218,7 @@ class RealSettingsRepository(
     }
 
     override suspend fun clearUncollectedCache(): String = withContext(Dispatchers.IO) {
-        val (removedBooks, removedInline) = db.clearUncollectedCache()
+        val (removedBooks, removedInline) = supportStore.clearUncollectedCache()
         // 仅清理可控的图片缓存与临时导出子目录内容，严禁删除 cacheDir 根目录以免破坏运行中的 WebView / OkHttp 状态
         clearSafeCacheSubdirs()
         if (removedBooks == 0 && removedInline == 0) {
@@ -179,71 +234,46 @@ class RealSettingsRepository(
      * 绝不包含 API Key、私密书架藏书、未入书架临时记录、私密站点补丁、个人书签与阅读记录。
      */
     override suspend fun exportShareable(target: Uri): String = withContext(Dispatchers.IO) {
-        val publicBooks = db.listBooks().filter { it.inShelf && !it.isPrivate }
+        val publicBooks = bookChapterDao.listBooks().map { it.toDomain() }.filter { it.inShelf && !it.isPrivate }
         val publicBookDomains = publicBooks.mapNotNull { extractNormalizedHost(it.sourceUrl) }.toSet()
         val allowedPatchDomains = publicBookDomains + BUILTIN_PUBLIC_DOMAINS
-        val patches = db.listSitePatches().filter { patch ->
+        val patches = supportStore.listSitePatches().filter { patch ->
             val host = normalizeHost(patch.hostname)
             host.isNotEmpty() && allowedPatchDomains.any { allowed ->
                 host == allowed || host.endsWith(".$allowed")
             }
         }
-        val publicGlossary = db.listAllPublicGlossaryWithMeta()
+        val publicGlossary = glossaryStore.listAllPublicGlossaryWithMeta()
         val publicWorldviews = publicBooks.filter { !it.worldviewNote.isNullOrBlank() }
-        val root = JSONObject().apply {
-            put("type", "yiyue_share_v1")
-            put("exportedAt", System.currentTimeMillis())
-            put(
-                "sitePatches",
-                JSONArray().apply {
-                    patches.forEach { p ->
-                        put(
-                            JSONObject().apply {
-                                put("hostname", p.hostname)
-                                put("ruleJson", p.ruleJson)
-                                put("reason", p.reason)
-                            },
-                        )
-                    }
-                },
-            )
-            put(
-                "worldviews",
-                JSONArray().apply {
-                    publicWorldviews.forEach { b ->
-                        put(
-                            JSONObject().apply {
-                                put("bookId", b.id)
-                                put("sourceUrl", SiteRules.cleanUrl(b.sourceUrl))
-                                put("titleOriginal", b.titleOriginal)
-                                put("worldviewNote", b.worldviewNote)
-                            },
-                        )
-                    }
-                },
-            )
-            put(
-                "glossary",
-                JSONArray().apply {
-                    publicGlossary.forEach { (g, srcUrl, origTitle) ->
-                        put(
-                            JSONObject().apply {
-                                put("bookId", g.bookId)
-                                put("sourceUrl", SiteRules.cleanUrl(srcUrl))
-                                put("titleOriginal", origTitle)
-                                put("original", g.original)
-                                put("translation", g.translation)
-                                put("category", g.category.name)
-                                if (g.gender != null) put("gender", g.gender.name)
-                                put("note", g.note)
-                            },
-                        )
-                    }
-                },
-            )
-        }
+        val shareBundle = ShareBundleDto(
+            type = "yiyue_share_v1",
+            exportedAt = System.currentTimeMillis(),
+            sitePatches = patches.map { p ->
+                SharePatchDto(hostname = p.hostname, ruleJson = p.ruleJson, reason = p.reason)
+            },
+            worldviews = publicWorldviews.map { b ->
+                ShareWorldviewDto(
+                    bookId = b.id,
+                    sourceUrl = SiteRules.cleanUrl(b.sourceUrl),
+                    titleOriginal = b.titleOriginal,
+                    worldviewNote = b.worldviewNote,
+                )
+            },
+            glossary = publicGlossary.map { (g, srcUrl, origTitle) ->
+                ShareGlossaryDto(
+                    bookId = g.bookId,
+                    sourceUrl = SiteRules.cleanUrl(srcUrl),
+                    titleOriginal = origTitle,
+                    original = g.original,
+                    translation = g.translation,
+                    category = g.category.name,
+                    gender = g.gender?.name,
+                    note = g.note,
+                )
+            },
+        )
         context.contentResolver.openOutputStream(target)?.use { out ->
-            out.write(root.toString(2).toByteArray(Charsets.UTF_8))
+            out.write(SHARE_PRETTY_JSON.encodeToString(shareBundle).toByteArray(Charsets.UTF_8))
         } ?: error("无法写入分享文件")
 
         "已生成脱敏分享包（含 ${patches.size} 条站点规则、${publicWorldviews.size} 本世界观设定、${publicGlossary.size} 条公开词典，已自动剔除密钥与私密记录）"
@@ -259,10 +289,10 @@ class RealSettingsRepository(
 
     /** 将全部书架书籍、译文、世界观、词典、书签与站点规则流式写入目标输出流（供本地备份与 WebDAV 云同步共用） */
     internal fun writeFullBackupToStream(rawOut: OutputStream): FullBackupStats {
-        val books = db.listBooks().filter { it.inShelf }
-        val tags = db.listTags()
-        val bookmarks = db.listBookmarks()
-        val patches = db.listSitePatches()
+        val books = bookChapterDao.listBooks().map { it.toDomain() }.filter { it.inShelf }
+        val tags = bookChapterDao.listTagNames()
+        val bookmarks = appSupportDao.listBookmarks().map { it.toDomain() }
+        val patches = supportStore.listSitePatches()
         var totalExportedChapters = 0
 
         val writer = JsonWriter(BufferedWriter(OutputStreamWriter(rawOut, Charsets.UTF_8), 32 * 1024))
@@ -303,7 +333,7 @@ class RealSettingsRepository(
                 writer.name("books")
                 writer.beginArray()
                 for (b in books) {
-                    val gloss = db.listGlossary(b.id)
+                    val gloss = glossaryStore.listGlossary(b.id)
                     writer.beginObject()
                     writer.name("id").value(b.id)
                     if (b.titleZh != null) writer.name("titleZh").value(b.titleZh)
@@ -344,7 +374,7 @@ class RealSettingsRepository(
                     writer.endArray()
 
                     writer.name("chapters")
-                    totalExportedChapters += db.streamBookChaptersJson(b.id, writer)
+                    totalExportedChapters += backupStore.streamBookChaptersJson(b.id, writer)
                     writer.endObject()
                 }
                 writer.endArray()

@@ -39,9 +39,13 @@
     public static ** valueOf(java.lang.String);
 }
 
-# Navigation Compose 类型安全路由（@Serializable）在 R8 Full Mode 下保留序列化器与路由类
+# kotlinx.serialization（含类型安全路由、API、站点规则、备份与设置 DTO）在 R8 Full Mode 下保留生成的序列化器
 -keep,includedescriptorclasses class com.yiyue.reader.ui.YiYueRoute** { *; }
--keepclassmembers class com.yiyue.reader.ui.YiYueRoute** {
+-keep,includedescriptorclasses class com.yiyue.reader.**$$serializer { *; }
+-keepclassmembers class com.yiyue.reader.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.yiyue.reader.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 

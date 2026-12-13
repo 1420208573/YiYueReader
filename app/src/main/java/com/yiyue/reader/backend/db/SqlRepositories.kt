@@ -2,6 +2,11 @@ package com.yiyue.reader.backend.db
 
 import android.content.Context
 import android.net.Uri
+import com.yiyue.reader.backend.db.room.AppSupportDao
+import com.yiyue.reader.backend.db.room.BlockFtsIndexer
+import com.yiyue.reader.backend.db.room.BookChapterDao
+import com.yiyue.reader.backend.db.room.BookmarkEntity
+import com.yiyue.reader.backend.db.room.TagEntity
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.importer.LocalBookImporter
@@ -59,13 +64,14 @@ class SqlBookshelfRepository(
     private val extractorProvider: () -> NovelExtractorService,
     private val translatorProvider: () -> TranslationEngine,
     private val healScope: CoroutineScope = AppContainer.appScope,
+    private val bookChapterDao: BookChapterDao = db.bookChapterDao,
 ) : BookshelfRepository {
 
     init {
         // 启动后静默自愈旧版本入库的年龄验证污染书名（如「需要年龄验证」）
         healScope.launch {
             runCatchingCancellable {
-                val polluted = db.listBooks().filter {
+                val polluted = bookChapterDao.listBooks().map { it.toDomain() }.filter {
                     SiteRules.isAgeGateOrErrorText(it.titleOriginal) || SiteRules.isAgeGateOrErrorText(it.titleZh)
                 }
                 for (b in polluted) {
@@ -80,25 +86,27 @@ class SqlBookshelfRepository(
     }
 
     override fun observeBooks(): Flow<List<Book>> =
-        db.observe(YiYueDatabase.T_BOOKS) { it.listBooks() }
+        db.observeTables(YiYueDatabase.T_BOOKS) { bookChapterDao.listBooks().map { it.toDomain() } }
 
     override fun observeBook(bookId: String): Flow<Book?> =
-        db.observe(YiYueDatabase.T_BOOKS) { it.getBook(bookId) }
+        db.observeTables(YiYueDatabase.T_BOOKS) { bookChapterDao.getBook(bookId)?.toDomain() }
 
     override suspend fun getBookSnapshot(bookId: String): Book? = withContext(Dispatchers.IO) {
-        db.getBook(bookId)
+        bookChapterDao.getBook(bookId)?.toDomain()
     }
 
     override fun observeTags(): Flow<List<String>> =
-        db.observe(YiYueDatabase.T_TAGS) { it.listTags() }
+        db.observeTables(YiYueDatabase.T_TAGS) { bookChapterDao.listTagNames() }
 
     override fun observeChapters(bookId: String): Flow<List<ChapterInfo>> =
-        db.observe(YiYueDatabase.T_CHAPTERS, YiYueDatabase.T_BLOCKS, debounceMs = 150L) {
-            it.listChapters(bookId)
+        db.observeTables(YiYueDatabase.T_CHAPTERS, YiYueDatabase.T_BLOCKS, debounceMs = 150L) {
+            db.listChapters(bookId)
         }
 
     override suspend fun checkForUpdates(): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val books = db.listBooks().filter { it.inShelf && !it.isPrivate && it.status != BookStatus.COMPLETED }
+        val books = bookChapterDao.listBooks().map { it.toDomain() }.filter {
+            it.inShelf && !it.isPrivate && it.status != BookStatus.COMPLETED
+        }
         val extractor = extractorProvider()
         val translator = translatorProvider()
         val autoTranslate = settingsProvider().settings.value.translation.autoTranslateUpdates
@@ -149,7 +157,7 @@ class SqlBookshelfRepository(
     }
 
     override suspend fun setInShelf(bookId: String, inShelf: Boolean) = withContext(Dispatchers.IO) {
-        db.setBookInShelf(bookId, inShelf)
+        bookChapterDao.setBookInShelf(bookId, if (inShelf) 1 else 0)
     }
 
     override suspend fun renameBook(bookId: String, newTitle: String) = withContext(Dispatchers.IO) {
@@ -161,11 +169,14 @@ class SqlBookshelfRepository(
     }
 
     override suspend fun setTags(bookId: String, tags: List<String>) = withContext(Dispatchers.IO) {
-        db.setBookTags(bookId, tags)
+        bookChapterDao.setBookTags(bookId, tags.distinct().toJsonArrayString())
     }
 
     override suspend fun createTag(name: String) = withContext(Dispatchers.IO) {
-        db.createTag(name)
+        val clean = name.trim()
+        if (clean.isNotEmpty()) {
+            bookChapterDao.insertTagIgnore(TagEntity(clean, System.currentTimeMillis()))
+        }
     }
 
     override suspend fun deleteTag(name: String) = withContext(Dispatchers.IO) {
@@ -177,7 +188,7 @@ class SqlBookshelfRepository(
     }
 
     override suspend fun markFreshUpdateSeen(bookId: String) = withContext(Dispatchers.IO) {
-        db.markBookFreshUpdateSeen(bookId)
+        bookChapterDao.markBookFreshUpdateSeen(bookId)
     }
 
     override suspend fun updateReadingProgress(bookId: String, chapterIndex: Int, paragraphIndex: Int, scrollOffset: Int) =
@@ -191,7 +202,7 @@ class SqlBookshelfRepository(
 
     override suspend fun searchInBook(bookId: String, query: String, limit: Int): List<BookSearchHit> =
         withContext(Dispatchers.IO) {
-            db.searchBlocksInBook(bookId, query, limit)
+            BlockFtsIndexer.searchInBook(bookChapterDao, bookId, query, limit)
         }
 }
 
@@ -408,25 +419,27 @@ class SqlReaderRepository(
 
 class SqlBookmarkRepository(
     private val db: YiYueDatabase,
+    private val appSupportDao: AppSupportDao = db.appSupportDao,
 ) : BookmarkRepository {
 
     override fun observeBookmarks(): Flow<List<Bookmark>> =
-        db.observe(YiYueDatabase.T_BOOKMARKS) { it.listBookmarks() }
+        db.observeTables(YiYueDatabase.T_BOOKMARKS) { appSupportDao.listBookmarks().map { it.toDomain() } }
 
     override suspend fun add(title: String, url: String) = withContext(Dispatchers.IO) {
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return@withContext
-        db.addBookmark(
-            Bookmark(
+        appSupportDao.insertBookmarkIgnore(
+            BookmarkEntity(
                 id = UUID.randomUUID().toString(),
                 title = title.trim().ifEmpty { cleanUrl },
                 url = cleanUrl,
                 createdAt = System.currentTimeMillis(),
             ),
         )
+        Unit
     }
 
     override suspend fun remove(url: String) = withContext(Dispatchers.IO) {
-        db.removeBookmark(url)
+        appSupportDao.deleteBookmarkByUrl(url)
     }
 }

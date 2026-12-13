@@ -22,6 +22,9 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.yiyue.reader.backend.db.BatchJobRecord
 import com.yiyue.reader.backend.db.YiYueDatabase
+import com.yiyue.reader.backend.db.room.AppSupportDao
+import com.yiyue.reader.backend.db.room.BatchJobEntity
+import com.yiyue.reader.backend.db.room.BookChapterDao
 import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.BatchTranslationScheduler
@@ -349,6 +352,8 @@ class RealBatchScheduler(
     private val context: Context,
     private val db: YiYueDatabase,
     private val appScope: CoroutineScope = AppContainer.appScope,
+    private val appSupportDao: AppSupportDao = db.appSupportDao,
+    private val bookChapterDao: BookChapterDao = db.bookChapterDao,
 ) : BatchTranslationScheduler {
 
     init {
@@ -356,7 +361,7 @@ class RealBatchScheduler(
         appScope.launch {
             runCatching {
                 val wm = WorkManager.getInstance(context)
-                for (job in db.listBatchJobs()) {
+                for (job in appSupportDao.listBatchJobs().map { it.toRecord().job }) {
                     if (job.status == BatchStatus.RUNNING || job.status == BatchStatus.QUEUED) {
                         val infos = runCatching { wm.getWorkInfosForUniqueWork("yiyue_${job.id}").get() }
                             .getOrDefault(emptyList())
@@ -364,12 +369,13 @@ class RealBatchScheduler(
                             it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
                         }
                         if (!stillAlive) {
-                            db.updateBatchJobProgress(
+                            appSupportDao.updateBatchJobProgress(
                                 jobId = job.id,
                                 doneChapters = job.doneChapters,
                                 failedChapters = job.failedChapters,
+                                nextPos = null,
                                 currentTitle = job.currentChapterTitle,
-                                status = BatchStatus.PAUSED,
+                                status = BatchStatus.PAUSED.name,
                             )
                         }
                     }
@@ -379,14 +385,14 @@ class RealBatchScheduler(
     }
 
     override fun observeJobs(): Flow<List<BatchJob>> =
-        db.observe(YiYueDatabase.T_BATCH) { it.listBatchJobs() }
+        db.observeTables(YiYueDatabase.T_BATCH) { appSupportDao.listBatchJobs().map { it.toRecord().job } }
 
     override suspend fun enqueue(
         bookId: String,
         chapterIndices: List<Int>,
         skipTranslated: Boolean,
     ): String = withContext(Dispatchers.IO) {
-        val book = db.getBook(bookId)
+        val book = bookChapterDao.getBook(bookId)?.toDomain()
         val isPrivateBook = book?.isPrivate == true
         val safeBookTitle = if (isPrivateBook) "私密书架书籍" else (book?.displayTitle ?: "未命名书籍")
         val filtered = if (skipTranslated) {
@@ -413,12 +419,14 @@ class RealBatchScheduler(
                 status = BatchStatus.DONE,
                 startedAt = System.currentTimeMillis(),
             )
-            db.upsertBatchJob(
-                BatchJobRecord(
-                    job = doneJob,
-                    chapterIndices = emptyList(),
-                    skipTranslated = skipTranslated,
-                    nextPos = 0,
+            appSupportDao.upsertBatchJob(
+                BatchJobEntity.fromRecord(
+                    BatchJobRecord(
+                        job = doneJob,
+                        chapterIndices = emptyList(),
+                        skipTranslated = skipTranslated,
+                        nextPos = 0,
+                    ),
                 ),
             )
             return@withContext jobId
@@ -427,7 +435,9 @@ class RealBatchScheduler(
         val firstTitle = if (isPrivateBook) {
             "正在后台翻译…"
         } else {
-            db.getChapterMetaTitle(bookId, filtered.first())
+            bookChapterDao.getChapter(bookId, filtered.first())?.let { ch ->
+                ch.titleZh?.takeIf { it.isNotBlank() } ?: ch.titleOriginal
+            }
         }
         val job = BatchJob(
             id = jobId,
@@ -440,12 +450,14 @@ class RealBatchScheduler(
             status = BatchStatus.RUNNING,
             startedAt = System.currentTimeMillis(),
         )
-        db.upsertBatchJob(
-            BatchJobRecord(
-                job = job,
-                chapterIndices = filtered,
-                skipTranslated = skipTranslated,
-                nextPos = 0,
+        appSupportDao.upsertBatchJob(
+            BatchJobEntity.fromRecord(
+                BatchJobRecord(
+                    job = job,
+                    chapterIndices = filtered,
+                    skipTranslated = skipTranslated,
+                    nextPos = 0,
+                ),
             ),
         )
         enqueueWorker(jobId)
@@ -453,33 +465,35 @@ class RealBatchScheduler(
     }
 
     override suspend fun pause(jobId: String) = withContext(Dispatchers.IO) {
-        val rec = db.getBatchJobRecord(jobId) ?: return@withContext
-        db.updateBatchJobProgress(
+        val rec = appSupportDao.getBatchJob(jobId)?.toRecord() ?: return@withContext
+        appSupportDao.updateBatchJobProgress(
             jobId = jobId,
             doneChapters = rec.job.doneChapters,
             failedChapters = rec.job.failedChapters,
+            nextPos = null,
             currentTitle = rec.job.currentChapterTitle,
-            status = BatchStatus.PAUSED,
+            status = BatchStatus.PAUSED.name,
         )
         WorkManager.getInstance(context).cancelUniqueWork("yiyue_$jobId")
         Unit
     }
 
     override suspend fun resume(jobId: String) = withContext(Dispatchers.IO) {
-        val rec = db.getBatchJobRecord(jobId) ?: return@withContext
-        db.updateBatchJobProgress(
+        val rec = appSupportDao.getBatchJob(jobId)?.toRecord() ?: return@withContext
+        appSupportDao.updateBatchJobProgress(
             jobId = jobId,
             doneChapters = rec.job.doneChapters,
             failedChapters = rec.job.failedChapters,
+            nextPos = null,
             currentTitle = rec.job.currentChapterTitle,
-            status = BatchStatus.RUNNING,
+            status = BatchStatus.RUNNING.name,
         )
         enqueueWorker(jobId)
     }
 
     override suspend fun cancel(jobId: String) = withContext(Dispatchers.IO) {
         WorkManager.getInstance(context).cancelUniqueWork("yiyue_$jobId")
-        db.deleteBatchJob(jobId)
+        appSupportDao.deleteBatchJob(jobId)
     }
 
     private fun enqueueWorker(jobId: String) {

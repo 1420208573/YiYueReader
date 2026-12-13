@@ -35,13 +35,66 @@ object YiYueRoomMigrations {
             if (name.lowercase(Locale.ROOT) in existing) "`$name`" else fallbackSql
         }
 
-    val ALL: Array<Migration> = (1..8).map { fromVersion ->
+    val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV9ToV10Fts(db)
+        }
+    }
+
+    val ALL: Array<Migration> = ((1..8).map { fromVersion ->
         object : Migration(fromVersion, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 migrateLegacyToRoomV9(db, fromVersion)
             }
         }
-    }.toTypedArray()
+    } + MIGRATION_9_10).toTypedArray()
+
+    /**
+     * v9 -> v10 增量迁移：建立 Room FTS4 全文检索虚拟表 `blocks_fts` 并将已有正文/译文无损回填至倒排索引。
+     */
+    internal fun migrateV9ToV10Fts(db: SupportSQLiteDatabase) {
+        db.execSQL("DROP TABLE IF EXISTS `blocks_fts`")
+        db.execSQL(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS `blocks_fts` USING FTS4(" +
+                "`book_id` TEXT NOT NULL, " +
+                "`chapter_index` INTEGER NOT NULL, " +
+                "`block_index` INTEGER NOT NULL, " +
+                "`book_token` TEXT NOT NULL, " +
+                "`search_text` TEXT NOT NULL, " +
+                "notindexed=`book_id`, " +
+                "notindexed=`chapter_index`, " +
+                "notindexed=`block_index`, " +
+                "tokenize=unicode61" +
+            ")",
+        )
+        if (!tableExists(db, "blocks")) return
+        val tokenCache = HashMap<String, String>()
+        db.compileStatement(
+            "INSERT INTO `blocks_fts` (`book_id`, `chapter_index`, `block_index`, `book_token`, `search_text`) VALUES (?, ?, ?, ?, ?)",
+        ).use { stmt ->
+            db.query(
+                "SELECT book_id, chapter_index, block_index, original, translation FROM `blocks` WHERE block_type = 'TEXT'",
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val bookId = c.getString(0) ?: continue
+                    val chIdx = c.getInt(1)
+                    val blkIdx = c.getInt(2)
+                    val orig = c.getString(3).orEmpty()
+                    val trans = if (c.isNull(4)) null else c.getString(4)
+                    val searchText = FtsTokenizer.indexText(orig, trans)
+                    if (searchText.isEmpty()) continue
+                    val token = tokenCache.getOrPut(bookId) { FtsTokenizer.bookToken(bookId) }
+                    stmt.clearBindings()
+                    stmt.bindString(1, bookId)
+                    stmt.bindLong(2, chIdx.toLong())
+                    stmt.bindLong(3, blkIdx.toLong())
+                    stmt.bindString(4, token)
+                    stmt.bindString(5, searchText)
+                    stmt.executeInsert()
+                }
+            }
+        }
+    }
 
     internal fun migrateLegacyToRoomV9(db: SupportSQLiteDatabase, @Suppress("UNUSED_PARAMETER") oldVersion: Int) {
         // 第一步：将全部 4 张持有 books(id) 外键的子表（同时兼容旧版表名与 v9 表名）无损暂存至无外键临时表并移除原表，

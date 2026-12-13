@@ -1,14 +1,51 @@
 package com.yiyue.reader.backend.extractor
 
 import android.content.Context
+import com.yiyue.reader.backend.db.AppJson
 import com.yiyue.reader.backend.db.YiYueDatabase
-import com.yiyue.reader.backend.db.optNullableString
 import com.yiyue.reader.domain.model.BookLanguage
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+
+@Serializable
+private data class SiteRuleDto(
+    val id: String = "",
+    val hostPattern: String = "",
+    val bookTitleSelector: String? = null,
+    val titleSelector: String? = null,
+    val authorSelector: String? = null,
+    val contentSelector: String? = null,
+    val nextPageSelector: String? = null,
+    val nextChapterSelector: String? = null,
+    val prevChapterSelector: String? = null,
+    val choiceSelector: String? = null,
+    val bodyParagraphs: Boolean = false,
+    val metaFilter: Boolean = false,
+    val strictVisibility: Boolean = false,
+    val multiPageChapter: Boolean = false,
+    val unwrapPre: Boolean = false,
+    val metaContent: Boolean = false,
+    val guessNextChapter: Boolean = false,
+    val defaultLanguage: String = BookLanguage.ENGLISH.name,
+)
+
+@Serializable
+private data class SitePatchRuleDto(
+    val id: String? = null,
+    val bookTitleSelector: String? = null,
+    val titleSelector: String? = null,
+    val authorSelector: String? = null,
+    val contentSelector: String? = null,
+    val nextChapterSelector: String? = null,
+    val prevChapterSelector: String? = null,
+    val bodyParagraphs: Boolean? = null,
+    val metaFilter: Boolean? = null,
+    val unwrapPre: Boolean? = null,
+    val guessNextChapter: Boolean? = null,
+)
 
 internal data class ParsedUrl(
     val scheme: String,
@@ -272,69 +309,59 @@ object SiteRules {
     }
 
     private fun parseRulesJson(rawJson: String): List<SiteRule> {
-        val arr = JSONArray(rawJson)
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optNullableString("id") ?: continue
-                val hostPattern = obj.optNullableString("hostPattern") ?: continue
-                val hostRegex = runCatching { Regex(hostPattern, RegexOption.IGNORE_CASE) }.getOrNull() ?: continue
-                val lang = obj.optNullableString("defaultLanguage")
-                    ?.let { runCatching { BookLanguage.valueOf(it) }.getOrNull() }
-                    ?: BookLanguage.ENGLISH
-                add(
-                    SiteRule(
-                        id = id,
-                        hostRegex = hostRegex,
-                        bookTitleSelector = obj.optNullableString("bookTitleSelector"),
-                        titleSelector = obj.optNullableString("titleSelector"),
-                        authorSelector = obj.optNullableString("authorSelector"),
-                        contentSelector = obj.optNullableString("contentSelector"),
-                        nextPageSelector = obj.optNullableString("nextPageSelector"),
-                        nextChapterSelector = obj.optNullableString("nextChapterSelector"),
-                        prevChapterSelector = obj.optNullableString("prevChapterSelector"),
-                        choiceSelector = obj.optNullableString("choiceSelector"),
-                        bodyParagraphs = obj.optBoolean("bodyParagraphs", false),
-                        metaFilter = obj.optBoolean("metaFilter", false),
-                        strictVisibility = obj.optBoolean("strictVisibility", false),
-                        multiPageChapter = obj.optBoolean("multiPageChapter", false),
-                        unwrapPre = obj.optBoolean("unwrapPre", false),
-                        metaContent = obj.optBoolean("metaContent", false),
-                        guessNextChapter = obj.optBoolean("guessNextChapter", false),
-                        defaultLanguage = lang,
-                    ),
-                )
-            }
+        val dtos = AppJson.lenient.decodeFromString<List<SiteRuleDto>>(rawJson)
+        return dtos.mapNotNull { dto ->
+            val id = dto.id.trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val hostPattern = dto.hostPattern.trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val hostRegex = runCatching { Regex(hostPattern, RegexOption.IGNORE_CASE) }.getOrNull() ?: return@mapNotNull null
+            val lang = runCatching { BookLanguage.valueOf(dto.defaultLanguage) }.getOrDefault(BookLanguage.ENGLISH)
+            SiteRule(
+                id = id,
+                hostRegex = hostRegex,
+                bookTitleSelector = dto.bookTitleSelector?.takeIf { it.isNotBlank() },
+                titleSelector = dto.titleSelector?.takeIf { it.isNotBlank() },
+                authorSelector = dto.authorSelector?.takeIf { it.isNotBlank() },
+                contentSelector = dto.contentSelector?.takeIf { it.isNotBlank() },
+                nextPageSelector = dto.nextPageSelector?.takeIf { it.isNotBlank() },
+                nextChapterSelector = dto.nextChapterSelector?.takeIf { it.isNotBlank() },
+                prevChapterSelector = dto.prevChapterSelector?.takeIf { it.isNotBlank() },
+                choiceSelector = dto.choiceSelector?.takeIf { it.isNotBlank() },
+                bodyParagraphs = dto.bodyParagraphs,
+                metaFilter = dto.metaFilter,
+                strictVisibility = dto.strictVisibility,
+                multiPageChapter = dto.multiPageChapter,
+                unwrapPre = dto.unwrapPre,
+                metaContent = dto.metaContent,
+                guessNextChapter = dto.guessNextChapter,
+                defaultLanguage = lang,
+            )
         }
     }
 
     private fun serializeRulesToJson(rules: List<SiteRule>): String {
-        val arr = JSONArray()
-        for (rule in rules) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", rule.id)
-                    put("hostPattern", rule.hostRegex.pattern)
-                    put("bookTitleSelector", rule.bookTitleSelector ?: JSONObject.NULL)
-                    put("titleSelector", rule.titleSelector ?: JSONObject.NULL)
-                    put("authorSelector", rule.authorSelector ?: JSONObject.NULL)
-                    put("contentSelector", rule.contentSelector ?: JSONObject.NULL)
-                    put("nextPageSelector", rule.nextPageSelector ?: JSONObject.NULL)
-                    put("nextChapterSelector", rule.nextChapterSelector ?: JSONObject.NULL)
-                    put("prevChapterSelector", rule.prevChapterSelector ?: JSONObject.NULL)
-                    put("choiceSelector", rule.choiceSelector ?: JSONObject.NULL)
-                    put("bodyParagraphs", rule.bodyParagraphs)
-                    put("metaFilter", rule.metaFilter)
-                    put("strictVisibility", rule.strictVisibility)
-                    put("multiPageChapter", rule.multiPageChapter)
-                    put("unwrapPre", rule.unwrapPre)
-                    put("metaContent", rule.metaContent)
-                    put("guessNextChapter", rule.guessNextChapter)
-                    put("defaultLanguage", rule.defaultLanguage.name)
-                },
+        val dtos = rules.map { rule ->
+            SiteRuleDto(
+                id = rule.id,
+                hostPattern = rule.hostRegex.pattern,
+                bookTitleSelector = rule.bookTitleSelector,
+                titleSelector = rule.titleSelector,
+                authorSelector = rule.authorSelector,
+                contentSelector = rule.contentSelector,
+                nextPageSelector = rule.nextPageSelector,
+                nextChapterSelector = rule.nextChapterSelector,
+                prevChapterSelector = rule.prevChapterSelector,
+                choiceSelector = rule.choiceSelector,
+                bodyParagraphs = rule.bodyParagraphs,
+                metaFilter = rule.metaFilter,
+                strictVisibility = rule.strictVisibility,
+                multiPageChapter = rule.multiPageChapter,
+                unwrapPre = rule.unwrapPre,
+                metaContent = rule.metaContent,
+                guessNextChapter = rule.guessNextChapter,
+                defaultLanguage = rule.defaultLanguage.name,
             )
         }
-        return arr.toString()
+        return AppJson.fullWithNulls.encodeToString(dtos)
     }
 
     val contentSelectorHints = listOf(
@@ -370,25 +397,25 @@ object SiteRules {
         if (host.isEmpty()) return null
         val base = builtinRules.firstOrNull { it.hostRegex.containsMatchIn(host) }
         val patch = db?.getSitePatch(host) ?: return base
-        val obj = runCatching { JSONObject(patch.ruleJson) }.getOrNull() ?: return base
+        val dto = runCatching { AppJson.lenient.decodeFromString<SitePatchRuleDto>(patch.ruleJson) }.getOrNull() ?: return base
         return SiteRule(
-            id = obj.optNullableString("id") ?: base?.id ?: "$host-ai",
+            id = dto.id?.takeIf { it.isNotBlank() } ?: base?.id ?: "$host-ai",
             hostRegex = base?.hostRegex ?: Regex("(^|\\.)${Regex.escape(host)}$", RegexOption.IGNORE_CASE),
-            bookTitleSelector = obj.optNullableString("bookTitleSelector") ?: base?.bookTitleSelector,
-            titleSelector = obj.optNullableString("titleSelector") ?: base?.titleSelector,
-            authorSelector = obj.optNullableString("authorSelector") ?: base?.authorSelector,
-            contentSelector = obj.optNullableString("contentSelector") ?: base?.contentSelector,
+            bookTitleSelector = dto.bookTitleSelector?.takeIf { it.isNotBlank() } ?: base?.bookTitleSelector,
+            titleSelector = dto.titleSelector?.takeIf { it.isNotBlank() } ?: base?.titleSelector,
+            authorSelector = dto.authorSelector?.takeIf { it.isNotBlank() } ?: base?.authorSelector,
+            contentSelector = dto.contentSelector?.takeIf { it.isNotBlank() } ?: base?.contentSelector,
             nextPageSelector = base?.nextPageSelector,
-            nextChapterSelector = obj.optNullableString("nextChapterSelector") ?: base?.nextChapterSelector,
-            prevChapterSelector = obj.optNullableString("prevChapterSelector") ?: base?.prevChapterSelector,
+            nextChapterSelector = dto.nextChapterSelector?.takeIf { it.isNotBlank() } ?: base?.nextChapterSelector,
+            prevChapterSelector = dto.prevChapterSelector?.takeIf { it.isNotBlank() } ?: base?.prevChapterSelector,
             choiceSelector = base?.choiceSelector,
-            bodyParagraphs = if (obj.has("bodyParagraphs")) obj.optBoolean("bodyParagraphs") else (base?.bodyParagraphs ?: false),
-            metaFilter = if (obj.has("metaFilter")) obj.optBoolean("metaFilter") else (base?.metaFilter ?: false),
+            bodyParagraphs = dto.bodyParagraphs ?: base?.bodyParagraphs ?: false,
+            metaFilter = dto.metaFilter ?: base?.metaFilter ?: false,
             strictVisibility = base?.strictVisibility ?: false,
             multiPageChapter = base?.multiPageChapter ?: false,
-            unwrapPre = if (obj.has("unwrapPre")) obj.optBoolean("unwrapPre") else (base?.unwrapPre ?: false),
+            unwrapPre = dto.unwrapPre ?: base?.unwrapPre ?: false,
             metaContent = base?.metaContent ?: false,
-            guessNextChapter = if (obj.has("guessNextChapter")) obj.optBoolean("guessNextChapter") else (base?.guessNextChapter ?: false),
+            guessNextChapter = dto.guessNextChapter ?: base?.guessNextChapter ?: false,
             defaultLanguage = base?.defaultLanguage ?: BookLanguage.ENGLISH,
         )
     }

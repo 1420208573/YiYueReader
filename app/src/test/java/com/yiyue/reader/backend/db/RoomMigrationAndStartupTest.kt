@@ -10,9 +10,11 @@ import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.domain.model.BookLanguage
 import com.yiyue.reader.domain.model.BookStatus
+import com.yiyue.reader.domain.model.ChapterContent
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
+import com.yiyue.reader.domain.model.TextKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -630,6 +632,14 @@ class RoomMigrationAndStartupTest {
                     ).use { it.moveToFirst() }
                     assertFalse("Legacy table $oldName should be dropped after migration", stillExists)
                 }
+
+                // 确认 v8 -> v9 -> v10 级联迁移已自动建立并回填 Room FTS4 倒排索引
+                val zhFtsHits = db.searchBlocksInBook("bk-v8-1", "星辰")
+                assertEquals(1, zhFtsHits.size)
+                assertTrue(zhFtsHits[0].matchedInTranslation)
+                val enFtsHits = db.searchBlocksInBook("bk-v8-1", "Hello")
+                assertEquals(1, enFtsHits.size)
+                assertFalse(enFtsHits[0].matchedInTranslation)
             }
         } finally {
             roomDb.close()
@@ -733,6 +743,221 @@ class RoomMigrationAndStartupTest {
             }
             val observedBooks = withTimeout(10_000L) { observedDeferred.await() }
             assertEquals(1, observedBooks.size)
+        } finally {
+            roomDb.close()
+            deleteExistingDb(ctx)
+        }
+    }
+
+    @Test
+    fun upgradeFromRoomV9ToV10_createsAndBackfillsFts4Index() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        deleteExistingDb(ctx)
+        val helper = object : SQLiteOpenHelper(ctx, YiYueRoomDatabase.DB_NAME, null, 9) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE `books` (
+                        `id` TEXT NOT NULL, `title_zh` TEXT, `title_original` TEXT NOT NULL,
+                        `author` TEXT NOT NULL, `source_site` TEXT NOT NULL, `source_url` TEXT NOT NULL,
+                        `cover_url` TEXT, `language` TEXT NOT NULL, `status` TEXT NOT NULL,
+                        `tags_json` TEXT NOT NULL, `is_private` INTEGER NOT NULL, `total_chapters` INTEGER NOT NULL,
+                        `translated_chapters` INTEGER NOT NULL, `reading_chapter_index` INTEGER NOT NULL,
+                        `reading_paragraph_index` INTEGER NOT NULL, `reading_scroll_offset` INTEGER NOT NULL,
+                        `in_shelf` INTEGER NOT NULL, `worldview_note` TEXT, `reading_chapter_title` TEXT,
+                        `has_fresh_update` INTEGER NOT NULL, `new_chapter_count` INTEGER NOT NULL,
+                        `last_read_at` INTEGER NOT NULL, PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE UNIQUE INDEX `idx_books_source_url` ON `books` (`source_url`)")
+                db.execSQL("CREATE INDEX `idx_books_shelf_read` ON `books` (`in_shelf` ASC, `is_private` ASC, `last_read_at` DESC)")
+                db.execSQL(
+                    """
+                    CREATE TABLE `chapters` (
+                        `book_id` TEXT NOT NULL, `chapter_index` INTEGER NOT NULL, `title_original` TEXT NOT NULL,
+                        `title_zh` TEXT, `url` TEXT NOT NULL, `choices_json` TEXT NOT NULL, `fetched` INTEGER NOT NULL,
+                        PRIMARY KEY(`book_id`, `chapter_index`),
+                        FOREIGN KEY(`book_id`) REFERENCES `books`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX `idx_chapters_url` ON `chapters` (`url`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE `blocks` (
+                        `book_id` TEXT NOT NULL, `chapter_index` INTEGER NOT NULL, `block_index` INTEGER NOT NULL,
+                        `block_type` TEXT NOT NULL, `original` TEXT NOT NULL, `translation` TEXT,
+                        `text_kind` TEXT NOT NULL, `translated_by` TEXT, `via_backup` INTEGER NOT NULL,
+                        `manually_edited` INTEGER NOT NULL, `image_url` TEXT, `image_caption` TEXT,
+                        PRIMARY KEY(`book_id`, `chapter_index`, `block_index`),
+                        FOREIGN KEY(`book_id`) REFERENCES `books`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX `idx_blocks_book_ch` ON `blocks` (`book_id`, `chapter_index`)")
+                db.execSQL("CREATE TABLE `tags` (`name` TEXT NOT NULL, `created_at` INTEGER NOT NULL, PRIMARY KEY(`name`))")
+                db.execSQL(
+                    """
+                    CREATE TABLE `glossary` (
+                        `id` TEXT NOT NULL, `book_id` TEXT NOT NULL, `original` TEXT NOT NULL,
+                        `translation` TEXT NOT NULL, `category` TEXT NOT NULL, `gender` TEXT,
+                        `note` TEXT NOT NULL, `auto_added` INTEGER NOT NULL, PRIMARY KEY(`id`),
+                        FOREIGN KEY(`book_id`) REFERENCES `books`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX `idx_glossary_book` ON `glossary` (`book_id`)")
+                db.execSQL("CREATE INDEX `idx_glossary_book_orig` ON `glossary` (`book_id`, `original`)")
+                db.execSQL("CREATE TABLE `site_patches` (`hostname` TEXT NOT NULL, `rule_json` TEXT NOT NULL, `reason` TEXT NOT NULL, `updated_at` INTEGER NOT NULL, `prev_rule_json` TEXT, PRIMARY KEY(`hostname`))")
+                db.execSQL("CREATE TABLE `bookmarks` (`id` TEXT NOT NULL, `title` TEXT NOT NULL, `url` TEXT NOT NULL, `created_at` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+                db.execSQL("CREATE UNIQUE INDEX `idx_bookmarks_url` ON `bookmarks` (`url`)")
+                db.execSQL("CREATE TABLE `batch_jobs` (`id` TEXT NOT NULL, `book_id` TEXT NOT NULL, `book_title` TEXT NOT NULL, `indices_json` TEXT NOT NULL, `skip_translated` INTEGER NOT NULL, `total_chapters` INTEGER NOT NULL, `done_chapters` INTEGER NOT NULL, `failed_chapters` INTEGER NOT NULL, `next_pos` INTEGER NOT NULL, `current_chapter_title` TEXT, `status` TEXT NOT NULL, `started_at` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+                db.execSQL("CREATE INDEX `idx_batch_book` ON `batch_jobs` (`book_id` ASC, `started_at` DESC)")
+                db.execSQL("CREATE TABLE `usage_stats` (`book_id` TEXT NOT NULL, `book_title` TEXT NOT NULL, `source_chars` INTEGER NOT NULL, `translated_chars` INTEGER NOT NULL, `input_tokens` INTEGER NOT NULL, `output_tokens` INTEGER NOT NULL, `cost_cny` REAL NOT NULL, PRIMARY KEY(`book_id`))")
+                db.execSQL("CREATE TABLE `web_inline_cache` (`url_key` TEXT NOT NULL, `orig_hash` TEXT NOT NULL, `original` TEXT NOT NULL, `translation` TEXT NOT NULL, `model_name` TEXT, `via_backup` INTEGER NOT NULL, `updated_at` INTEGER NOT NULL, PRIMARY KEY(`url_key`, `orig_hash`))")
+                db.execSQL("CREATE INDEX `idx_web_cache_ts` ON `web_inline_cache` (`updated_at`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE `chapter_preread` (
+                        `book_id` TEXT NOT NULL, `chapter_index` INTEGER NOT NULL, `terms_json` TEXT NOT NULL,
+                        `worldview_delta` TEXT NOT NULL, `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`book_id`, `chapter_index`),
+                        FOREIGN KEY(`book_id`) REFERENCES `books`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE TABLE `app_meta` (`meta_key` TEXT NOT NULL, `meta_val` TEXT NOT NULL, PRIMARY KEY(`meta_key`))")
+
+                db.execSQL(
+                    """
+                    INSERT INTO books VALUES (
+                        'bk-v9-1', '星海编年史', 'Starlight Chronicle', 'Author', 'example.com',
+                        'https://example.com/starlight', NULL, 'ENGLISH', 'SERIALIZING', '[]',
+                        0, 1, 1, 0, 0, 0, 1, NULL, NULL, 0, 0, 1761000000000
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("INSERT INTO chapters VALUES ('bk-v9-1', 0, 'Ch 1', '第一章', 'https://example.com/starlight/1', '[]', 1)")
+                db.execSQL(
+                    """
+                    INSERT INTO blocks VALUES (
+                        'bk-v9-1', 0, 0, 'TEXT', 'Allen drew the Clockwork Blade in 異世界.',
+                        '艾伦在异世界拔出了发条星辰之剑。', 'BODY', 'deepseek-chat', 0, 0, NULL, NULL
+                    )
+                    """.trimIndent(),
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        helper.writableDatabase.close()
+        helper.close()
+
+        val roomDb = YiYueRoomDatabase.create(ctx)
+        try {
+            val db = YiYueDatabase(roomDb)
+            withContext(Dispatchers.IO) {
+                // 验证中文任意位置子串、日文汉字子串与英文词元均能通过 FTS4 倒排索引秒出结果
+                assertEquals(1, db.searchBlocksInBook("bk-v9-1", "星辰之剑").size)
+                assertEquals(1, db.searchBlocksInBook("bk-v9-1", "異世界").size)
+                assertEquals(1, db.searchBlocksInBook("bk-v9-1", "Clockwork Blade").size)
+                assertEquals(0, db.searchBlocksInBook("bk-v9-1", "不存在的词").size)
+            }
+        } finally {
+            roomDb.close()
+            deleteExistingDb(ctx)
+        }
+    }
+
+    @Test
+    fun fts4Search_staysInSyncAcrossSaveTranslateRenameUndoAndDelete() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        deleteExistingDb(ctx)
+
+        val roomDb = YiYueRoomDatabase.create(ctx)
+        try {
+            val db = YiYueDatabase(roomDb)
+            withContext(Dispatchers.IO) {
+                db.upsertBook(
+                    Book(
+                        id = "bk-fts-1",
+                        titleZh = "魔导纪元",
+                        titleOriginal = "Arcane Era",
+                        author = "Tester",
+                        sourceSite = "example.com",
+                        sourceUrl = "https://example.com/arcane",
+                        language = BookLanguage.ENGLISH,
+                        status = BookStatus.SERIALIZING,
+                        tags = emptyList(),
+                        isPrivate = false,
+                        totalChapters = 1,
+                        translatedChapters = 0,
+                        readingChapterIndex = 0,
+                        readingParagraphIndex = 0,
+                        readingChapterTitle = null,
+                        inShelf = true,
+                    ),
+                )
+                db.saveChapterContent(
+                    ChapterContent(
+                        bookId = "bk-fts-1",
+                        chapterIndex = 0,
+                        titleOriginal = "Chapter 1",
+                        titleZh = "第一章",
+                        url = "https://example.com/arcane/1",
+                        blocks = listOf(
+                            ContentBlock.Text(
+                                index = 0,
+                                original = "Zorian reached LV99 —— the ancient gate opened.",
+                                translation = null,
+                                kind = TextKind.BODY,
+                            ),
+                        ),
+                        hasPrev = false,
+                        hasNext = false,
+                    ),
+                    preserveExistingTranslations = false,
+                )
+
+                // 原文词元 & 纯标点兜底 & 特殊 FTS 运算符字符安全校验
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "Zorian").size)
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "LV99").size)
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "——").size)
+                assertEquals(0, db.searchBlocksInBook("bk-fts-1", "OR NOT NEAR \"\"''; --").size)
+
+                // 单段译文落库后 FTS4 立即生效
+                db.saveParagraphTranslation(
+                    bookId = "bk-fts-1",
+                    chapterIndex = 0,
+                    paragraphIndex = 0,
+                    translation = "佐里安升至 LV99 魔剑阶位——古老大门轰然开启。",
+                    modelName = "deepseek-chat",
+                    viaBackup = false,
+                    manuallyEdited = false,
+                )
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "佐里安").size)
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "LV99 魔剑").size)
+
+                // 全书安全改译名后 FTS4 同步更新，撤销后恢复原词可搜
+                val applied = db.applySafeRenameInBook("bk-fts-1", "Zorian", "佐里安", "卓里安")
+                assertEquals(1, applied.replacedBlocks)
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "卓里安").size)
+                assertEquals(0, db.searchBlocksInBook("bk-fts-1", "佐里安").size)
+
+                val restoredCount = db.undoSafeRename(applied.undoId!!)
+                assertTrue(restoredCount > 0)
+                assertEquals(1, db.searchBlocksInBook("bk-fts-1", "佐里安").size)
+                assertEquals(0, db.searchBlocksInBook("bk-fts-1", "卓里安").size)
+
+                // 删书同步清理 blocks_fts，零残留索引行
+                db.deleteBook("bk-fts-1")
+                val ftsLeft = roomDb.openHelper.readableDatabase.query(
+                    "SELECT COUNT(*) FROM blocks_fts WHERE book_id = ?",
+                    arrayOf("bk-fts-1"),
+                ).use { c -> if (c.moveToFirst()) c.getInt(0) else -1 }
+                assertEquals(0, ftsLeft)
+            }
         } finally {
             roomDb.close()
             deleteExistingDb(ctx)

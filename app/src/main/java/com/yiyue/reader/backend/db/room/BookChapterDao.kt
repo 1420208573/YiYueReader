@@ -95,6 +95,9 @@ interface BookChapterDao {
     @Query("DELETE FROM books WHERE id = :bookId")
     fun deleteBook(bookId: String): Int
 
+    @Query("SELECT id FROM books WHERE in_shelf = 0")
+    fun listUncollectedBookIds(): List<String>
+
     @Query("DELETE FROM books WHERE in_shelf = 0")
     fun deleteUncollectedBooks(): Int
 
@@ -189,6 +192,9 @@ interface BookChapterDao {
     @Query("SELECT * FROM blocks WHERE book_id = :bookId AND chapter_index = :chapterIndex ORDER BY block_index ASC")
     fun listBlocksForChapter(bookId: String, chapterIndex: Int): List<BlockEntity>
 
+    @Query("SELECT * FROM blocks WHERE book_id = :bookId AND chapter_index = :chapterIndex AND block_index = :blockIndex LIMIT 1")
+    fun getBlock(bookId: String, chapterIndex: Int, blockIndex: Int): BlockEntity?
+
     @Query("SELECT * FROM blocks WHERE book_id = :bookId AND chapter_index = :chapterIndex AND block_type = 'TEXT' AND translation IS NOT NULL ORDER BY block_index ASC")
     fun listTranslatedBlocksForChapter(bookId: String, chapterIndex: Int): List<BlockEntity>
 
@@ -239,6 +245,44 @@ interface BookChapterDao {
         """,
     )
     fun readUncollectedBlockStats(): TextCountAndCharsRow
+
+    // ==================== 全书全文检索（Room FTS4 倒排索引 + LIKE 兜底） ====================
+
+    @Insert
+    fun insertFtsBlocks(entries: List<BlockFtsEntity>)
+
+    @Insert
+    fun insertFtsBlock(entry: BlockFtsEntity)
+
+    @Query("DELETE FROM blocks_fts WHERE blocks_fts MATCH :bookTokenMatch AND book_id = :bookId AND chapter_index = :chapterIndex AND block_index = :blockIndex")
+    fun deleteFtsForBlock(bookTokenMatch: String, bookId: String, chapterIndex: Int, blockIndex: Int)
+
+    @Query("DELETE FROM blocks_fts WHERE blocks_fts MATCH :bookTokenMatch AND book_id = :bookId AND chapter_index = :chapterIndex")
+    fun deleteFtsForChapter(bookTokenMatch: String, bookId: String, chapterIndex: Int)
+
+    @Query("DELETE FROM blocks_fts WHERE blocks_fts MATCH :bookTokenMatch AND book_id = :bookId")
+    fun deleteFtsForBook(bookTokenMatch: String, bookId: String)
+
+    @Query(
+        """
+        SELECT b.chapter_index, b.block_index, b.original, b.translation,
+               COALESCE(NULLIF(c.title_zh, ''), c.title_original) AS ch_title
+        FROM blocks_fts
+        INNER JOIN blocks b
+            ON b.book_id = blocks_fts.book_id
+           AND b.chapter_index = blocks_fts.chapter_index
+           AND b.block_index = blocks_fts.block_index
+        INNER JOIN chapters c
+            ON b.book_id = c.book_id AND b.chapter_index = c.chapter_index
+        WHERE blocks_fts MATCH :ftsQuery
+          AND b.book_id = :bookId
+          AND b.block_type = 'TEXT'
+          AND (b.translation LIKE :pattern ESCAPE '\' OR b.original LIKE :pattern ESCAPE '\')
+        ORDER BY b.chapter_index ASC, b.block_index ASC
+        LIMIT :limit
+        """,
+    )
+    fun searchBlocksInBookFts(bookId: String, ftsQuery: String, pattern: String, limit: Int): List<BlockSearchRow>
 
     @Query(
         """
