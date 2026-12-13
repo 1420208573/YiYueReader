@@ -565,6 +565,13 @@ class RoomMigrationAndStartupTest {
                         sourceUrl = "https://example.com/book/1",
                         language = BookLanguage.ENGLISH,
                         status = BookStatus.SERIALIZING,
+                        tags = emptyList(),
+                        isPrivate = false,
+                        totalChapters = 1,
+                        translatedChapters = 0,
+                        readingChapterIndex = 0,
+                        readingParagraphIndex = 0,
+                        readingChapterTitle = null,
                         inShelf = true,
                     ),
                 )
