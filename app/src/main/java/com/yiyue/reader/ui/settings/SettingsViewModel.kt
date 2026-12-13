@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.AppSettings
+import com.yiyue.reader.domain.model.WebDavPrefs
+import com.yiyue.reader.domain.model.WebDavRemoteSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +26,15 @@ data class ApiSlotState(
     val isBusy: Boolean = false,
 )
 
+data class WebDavUiState(
+    val isBusy: Boolean = false,
+    val busyLabel: String? = null,
+    val statusText: String? = null,
+    val showSnapshotsSheet: Boolean = false,
+    val isLoadingSnapshots: Boolean = false,
+    val snapshots: List<WebDavRemoteSnapshot> = emptyList(),
+)
+
 data class SettingsUiState(
     val isBusyBackup: Boolean = false,
     val backupBusyLabel: String? = null,
@@ -31,6 +42,7 @@ data class SettingsUiState(
     val statusMessage: String? = null,
     val primaryApi: ApiSlotState = ApiSlotState(),
     val backupApi: ApiSlotState = ApiSlotState(),
+    val webDav: WebDavUiState = WebDavUiState(),
 ) {
     fun slotState(slot: ApiSlot): ApiSlotState = when (slot) {
         ApiSlot.PRIMARY -> primaryApi
@@ -243,6 +255,206 @@ class SettingsViewModel : ViewModel() {
             runCatching { AppContainer.batch.cancel(jobId) }
                 .onFailure { if (it is CancellationException) throw it }
         }
+    }
+
+    // ==================== WebDAV 云同步 ====================
+
+    private suspend fun persistWebDavQuietly(config: WebDavPrefs) {
+        runCatching {
+            AppContainer.settings.update { cur ->
+                cur.copy(
+                    webDav = cur.webDav.copy(
+                        serverUrl = config.serverUrl.trim(),
+                        username = config.username.trim(),
+                        password = config.password,
+                        remoteDir = config.remoteDir.trim().ifBlank { "YiYueReader" },
+                    ),
+                )
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+        }
+    }
+
+    fun saveWebDavConfig(config: WebDavPrefs) {
+        viewModelScope.launch {
+            runCatching {
+                AppContainer.settings.update { cur ->
+                    cur.copy(
+                        webDav = cur.webDav.copy(
+                            serverUrl = config.serverUrl.trim(),
+                            username = config.username.trim(),
+                            password = config.password,
+                            remoteDir = config.remoteDir.trim().ifBlank { "YiYueReader" },
+                        ),
+                    )
+                }
+                val hint = if (config.isConfigured) "WebDAV 配置已安全加密保存" else "已保存（请补全地址、账号与密码后启用同步）"
+                _uiState.update { it.copy(webDav = it.webDav.copy(statusText = hint), statusMessage = hint) }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _uiState.update { it.copy(statusMessage = "保存 WebDAV 配置失败：${err.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    fun testWebDavConnection(config: WebDavPrefs) {
+        if (_uiState.value.webDav.isBusy) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(webDav = it.webDav.copy(isBusy = true, busyLabel = "正在测试 WebDAV 连接…", statusText = "正在连接服务器…"))
+            }
+            try {
+                if (config.isConfigured) persistWebDavQuietly(config)
+                val res = AppContainer.webDav.testConnection(config)
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = res.message),
+                        statusMessage = res.message,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                val msg = "连接测试失败：${err.message ?: "请检查网络与服务器地址"}"
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = msg),
+                        statusMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun smartSyncWebDav(config: WebDavPrefs) {
+        if (_uiState.value.webDav.isBusy) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    webDav = it.webDav.copy(
+                        isBusy = true,
+                        busyLabel = "正在执行双向同步（拉取合并 → 压缩回传）…",
+                        statusText = "双向同步进行中…",
+                    ),
+                )
+            }
+            try {
+                persistWebDavQuietly(config)
+                val res = AppContainer.webDav.smartSync(config)
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = res.message),
+                        statusMessage = res.message,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                val msg = "同步失败：${err.message ?: "未知错误"}"
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = msg),
+                        statusMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun pushWebDav(config: WebDavPrefs) {
+        if (_uiState.value.webDav.isBusy) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(webDav = it.webDav.copy(isBusy = true, busyLabel = "正在压缩并上传到 WebDAV…", statusText = "上传中…"))
+            }
+            try {
+                persistWebDavQuietly(config)
+                val res = AppContainer.webDav.pushToCloud(config)
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = res.message),
+                        statusMessage = res.message,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                val msg = "上传失败：${err.message ?: "未知错误"}"
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = msg),
+                        statusMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun pullWebDav(config: WebDavPrefs, fileName: String? = null) {
+        if (_uiState.value.webDav.isBusy) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    webDav = it.webDav.copy(
+                        isBusy = true,
+                        busyLabel = "正在从 WebDAV 拉取并无损合并…",
+                        statusText = "拉取合并中…",
+                        showSnapshotsSheet = false,
+                    ),
+                )
+            }
+            try {
+                persistWebDavQuietly(config)
+                val res = AppContainer.webDav.pullFromCloud(config, fileName)
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = res.message),
+                        statusMessage = res.message,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                val msg = "拉取失败：${err.message ?: "未知错误"}"
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(isBusy = false, busyLabel = null, statusText = msg),
+                        statusMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun openWebDavSnapshots(config: WebDavPrefs) {
+        if (_uiState.value.webDav.isBusy || _uiState.value.webDav.isLoadingSnapshots) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(webDav = it.webDav.copy(showSnapshotsSheet = true, isLoadingSnapshots = true, snapshots = emptyList()))
+            }
+            try {
+                persistWebDavQuietly(config)
+                val list = AppContainer.webDav.listSnapshots(config)
+                _uiState.update {
+                    it.copy(webDav = it.webDav.copy(isLoadingSnapshots = false, snapshots = list))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                val msg = "获取云端快照列表失败：${err.message ?: "请检查连接配置"}"
+                _uiState.update {
+                    it.copy(
+                        webDav = it.webDav.copy(showSnapshotsSheet = false, isLoadingSnapshots = false, statusText = msg),
+                        statusMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissWebDavSnapshots() {
+        _uiState.update { it.copy(webDav = it.webDav.copy(showSnapshotsSheet = false)) }
     }
 
     fun postStatusMessage(message: String) {

@@ -95,12 +95,71 @@ data class PrivacyPrefs(
     val blurInRecents: Boolean = true,
 )
 
+data class WebDavPrefs(
+    val serverUrl: String = "",
+    val username: String = "",
+    /** 由 Android Keystore 硬件加密保存，界面永不回显明文 */
+    val password: String = "",
+    val remoteDir: String = "YiYueReader",
+    val lastSyncAt: Long = 0L,
+    val lastSyncSummary: String = "",
+) {
+    val isConfigured: Boolean
+        get() = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+
+    val hasPassword: Boolean
+        get() = password.isNotBlank()
+
+    override fun toString(): String {
+        val masked = if (password.isBlank()) "" else "***"
+        return "WebDavPrefs(serverUrl=$serverUrl, username=$username, password=$masked, remoteDir=$remoteDir)"
+    }
+}
+
 data class AppSettings(
     val reading: ReadingPrefs = ReadingPrefs(),
     val translation: TranslationPrefs = TranslationPrefs(),
     val browser: BrowserPrefs = BrowserPrefs(),
     val privacy: PrivacyPrefs = PrivacyPrefs(),
+    val webDav: WebDavPrefs = WebDavPrefs(),
 )
+
+data class WebDavPreset(val id: String, val name: String, val serverUrl: String, val hint: String)
+
+object WebDavPresets {
+    val all: List<WebDavPreset> = listOf(
+        WebDavPreset(
+            id = "jianguoyun",
+            name = "坚果云（Nutstore）",
+            serverUrl = "https://dav.jianguoyun.com/dav/",
+            hint = "请使用坚果云网页版「账户信息 → 安全选项 → 第三方应用管理」生成的应用专用密码",
+        ),
+        WebDavPreset(
+            id = "infinicloud",
+            name = "InfiniCLOUD（原 TeraCLOUD）",
+            serverUrl = "https://dav.teracloud.jp/dav/",
+            hint = "请在 InfiniCLOUD 账户页开启 Apps Connection 后填入专属应用密码",
+        ),
+        WebDavPreset(
+            id = "koofr",
+            name = "Koofr",
+            serverUrl = "https://app.koofr.net/dav/Koofr/",
+            hint = "请在 Koofr Preferences → Password 生成应用专用密码",
+        ),
+        WebDavPreset(
+            id = "custom",
+            name = "自定义（Nextcloud / 群晖 NAS / Alist）",
+            serverUrl = "",
+            hint = "填入完整 WebDAV 目录地址，例如 https://your-host/remote.php/dav/files/user/",
+        ),
+    )
+
+    fun matchByUrl(url: String): WebDavPreset {
+        val lower = url.trim().lowercase()
+        return all.firstOrNull { it.serverUrl.isNotEmpty() && lower.startsWith(it.serverUrl.lowercase().trimEnd('/')) }
+            ?: all.last()
+    }
+}
 
 data class ApiProvider(val id: String, val name: String, val baseUrl: String, val defaultModel: String)
 

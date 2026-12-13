@@ -2,6 +2,7 @@ package com.yiyue.reader.domain.contract
 
 import android.content.Context
 import com.yiyue.reader.backend.db.KeystoreVault
+import com.yiyue.reader.backend.db.SettingsDataStore
 import com.yiyue.reader.backend.db.SqlBookmarkRepository
 import com.yiyue.reader.backend.db.SqlBookshelfRepository
 import com.yiyue.reader.backend.db.SqlReaderRepository
@@ -13,6 +14,7 @@ import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.glossary.RealGlossaryRepository
 import com.yiyue.reader.backend.net.YiYueCrashLogger
 import com.yiyue.reader.backend.settings.RealSettingsRepository
+import com.yiyue.reader.backend.sync.RealWebDavSyncService
 import com.yiyue.reader.backend.translator.LlmHttpClient
 import com.yiyue.reader.backend.translator.RealTranslationEngine
 import com.yiyue.reader.backend.worker.RealBatchScheduler
@@ -43,6 +45,8 @@ object AppContainer {
         private set
     lateinit var webBridge: WebPageBridge
         private set
+    lateinit var webDav: WebDavSyncService
+        private set
 
     /** 统一托管的应用级后台协程作用域（带异常日志兜底，避免各处散落无监控 Scope） */
     val appScope: CoroutineScope = CoroutineScope(
@@ -68,9 +72,10 @@ object AppContainer {
             val db = YiYueDatabase(appCtx)
             dbInstance = db
             val vault = KeystoreVault(appCtx)
+            val dataStore = SettingsDataStore(appCtx)
             val llmClient = LlmHttpClient()
 
-            val settingsRepo = RealSettingsRepository(appCtx, vault, db, llmClient)
+            val settingsRepo = RealSettingsRepository(appCtx, dataStore, vault, db, llmClient)
             lateinit var extractor: NovelExtractorService
             lateinit var glossaryRepo: GlossaryRepository
             val translationEngine = RealTranslationEngine(db, settingsRepo, llmClient, { extractor }, { glossaryRepo }, appScope, appScope)
@@ -86,6 +91,7 @@ object AppContainer {
             batch = RealBatchScheduler(appCtx, db, appScope)
             exporter = RealExportService(appCtx, db, settingsRepo) { extractor }
             webBridge = RealWebPageBridge(appCtx, db, extractor, translationEngine, appScope)
+            webDav = RealWebDavSyncService(appCtx, settingsRepo)
 
             initialized = true
         }

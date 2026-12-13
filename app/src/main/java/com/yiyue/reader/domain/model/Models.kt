@@ -314,3 +314,18 @@ data class BookSearchHit(
     val snippet: String,
     val matchedInTranslation: Boolean,
 )
+
+/** WebDAV 云端历史快照条目 */
+data class WebDavRemoteSnapshot(
+    val fileName: String,
+    val href: String,
+    val sizeBytes: Long,
+    val lastModifiedMillis: Long,
+)
+
+/** WebDAV 云同步执行结果 */
+data class WebDavSyncResult(
+    val ok: Boolean,
+    val message: String,
+    val syncedAt: Long = System.currentTimeMillis(),
+)

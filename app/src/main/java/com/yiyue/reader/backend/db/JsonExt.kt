@@ -12,6 +12,7 @@ import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
 import com.yiyue.reader.domain.model.TranslationPrefs
 import com.yiyue.reader.domain.model.TranslationStyle
+import com.yiyue.reader.domain.model.WebDavPrefs
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -144,6 +145,16 @@ fun AppSettings.toSafeJson(): JSONObject = JSONObject().apply {
             put("blurInRecents", privacy.blurInRecents)
         },
     )
+    put(
+        "webDav",
+        JSONObject().apply {
+            put("serverUrl", webDav.serverUrl)
+            put("username", webDav.username)
+            put("remoteDir", webDav.remoteDir)
+            put("lastSyncAt", webDav.lastSyncAt)
+            put("lastSyncSummary", webDav.lastSyncSummary)
+        },
+    )
 }
 
 private fun ApiConfig.toSafeJson(): JSONObject = JSONObject().apply {
@@ -152,12 +163,17 @@ private fun ApiConfig.toSafeJson(): JSONObject = JSONObject().apply {
     put("model", model)
 }
 
-fun JSONObject.toAppSettings(primaryKey: String, backupKey: String): AppSettings {
+fun JSONObject.toAppSettings(
+    primaryKey: String,
+    backupKey: String,
+    webDavPassword: String = "",
+): AppSettings {
     val def = AppSettings()
     val r = optJSONObject("reading")
     val t = optJSONObject("translation")
     val b = optJSONObject("browser")
     val p = optJSONObject("privacy")
+    val w = optJSONObject("webDav")
 
     val reading = if (r == null) def.reading else ReadingPrefs(
         theme = enumOrDefault(r.optString("theme"), def.reading.theme),
@@ -210,7 +226,25 @@ fun JSONObject.toAppSettings(primaryKey: String, backupKey: String): AppSettings
     val privacy = if (p == null) def.privacy else PrivacyPrefs(
         blurInRecents = p.optBoolean("blurInRecents", def.privacy.blurInRecents),
     )
-    return AppSettings(reading = reading, translation = translation, browser = browser, privacy = privacy)
+    val webDav = if (w == null) {
+        def.webDav.copy(password = webDavPassword)
+    } else {
+        WebDavPrefs(
+            serverUrl = w.optString("serverUrl", def.webDav.serverUrl),
+            username = w.optString("username", def.webDav.username),
+            password = webDavPassword,
+            remoteDir = w.optString("remoteDir", def.webDav.remoteDir).ifBlank { def.webDav.remoteDir },
+            lastSyncAt = w.optLong("lastSyncAt", def.webDav.lastSyncAt),
+            lastSyncSummary = w.optString("lastSyncSummary", def.webDav.lastSyncSummary),
+        )
+    }
+    return AppSettings(
+        reading = reading,
+        translation = translation,
+        browser = browser,
+        privacy = privacy,
+        webDav = webDav,
+    )
 }
 
 private inline fun <reified E : Enum<E>> enumOrDefault(name: String?, default: E): E {

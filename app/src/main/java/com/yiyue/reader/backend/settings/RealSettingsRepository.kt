@@ -8,7 +8,9 @@ import android.util.JsonWriter
 import android.util.MalformedJsonException
 import com.yiyue.reader.backend.db.BackupBlockRecord
 import com.yiyue.reader.backend.db.KeystoreVault
+import com.yiyue.reader.backend.db.SettingsDataStore
 import com.yiyue.reader.backend.db.SitePatchRecord
+import com.yiyue.reader.backend.db.StoredSecrets
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.extractor.SiteRules
 import com.yiyue.reader.backend.translator.LlmHttpClient
@@ -31,7 +33,9 @@ import java.io.BufferedWriter
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.util.UUID
 import java.util.zip.GZIPInputStream
@@ -42,6 +46,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,10 +58,23 @@ import org.json.JSONObject
  */
 class RealSettingsRepository(
     private val context: Context,
+    private val dataStore: SettingsDataStore,
     private val vault: KeystoreVault,
     private val db: YiYueDatabase,
     private val llmClient: LlmHttpClient,
 ) : SettingsRepository {
+
+    internal data class FullBackupStats(
+        val bookCount: Int,
+        val chapterCount: Int,
+        val bookmarkCount: Int,
+        val patchCount: Int,
+    )
+
+    internal data class BackupImportOutcome(
+        val success: Boolean,
+        val message: String,
+    )
 
     companion object {
         private val BUILTIN_PUBLIC_DOMAINS = setOf(
@@ -69,16 +89,28 @@ class RealSettingsRepository(
         )
     }
 
-    private val persistLock = Any()
-    private val _settings = MutableStateFlow(vault.loadSettings())
+    private val persistMutex = Mutex()
+    private val _settings = MutableStateFlow(
+        runBlocking(Dispatchers.IO) {
+            val secrets = vault.loadSecrets()
+            dataStore.readSettings(secrets)
+        },
+    )
     override val settings: StateFlow<AppSettings> = _settings.asStateFlow()
     override val isUsingFallbackKeyStorage: StateFlow<Boolean> = vault.isUsingFallbackStorage
 
     override suspend fun update(transform: (AppSettings) -> AppSettings) {
         withContext(Dispatchers.IO) {
-            synchronized(persistLock) {
+            persistMutex.withLock {
                 val next = transform(_settings.value)
-                vault.saveSettings(next)
+                vault.saveSecrets(
+                    StoredSecrets(
+                        primaryApiKey = next.translation.primary.apiKey,
+                        backupApiKey = next.translation.backup.apiKey,
+                        webDavPassword = next.webDav.password,
+                    ),
+                )
+                dataStore.saveSettings(next)
                 _settings.value = next
             }
         }
@@ -218,36 +250,44 @@ class RealSettingsRepository(
     }
 
     override suspend fun exportFullBackup(target: Uri): String = withContext(Dispatchers.IO) {
+        val stats = context.contentResolver.openOutputStream(target)?.use { rawOut ->
+            writeFullBackupToStream(rawOut)
+        } ?: error("无法写入备份文件")
+
+        "已保存完整个人备份（${stats.bookCount} 本书、${stats.chapterCount} 章正文与译文、${stats.bookmarkCount} 个书签、${stats.patchCount} 条站点规则）"
+    }
+
+    /** 将全部书架书籍、译文、世界观、词典、书签与站点规则流式写入目标输出流（供本地备份与 WebDAV 云同步共用） */
+    internal fun writeFullBackupToStream(rawOut: OutputStream): FullBackupStats {
         val books = db.listBooks().filter { it.inShelf }
         val tags = db.listTags()
         val bookmarks = db.listBookmarks()
         val patches = db.listSitePatches()
         var totalExportedChapters = 0
 
-        context.contentResolver.openOutputStream(target)?.use { rawOut ->
-            JsonWriter(BufferedWriter(OutputStreamWriter(rawOut, Charsets.UTF_8), 32 * 1024)).use { writer ->
-                writer.beginObject()
-                writer.name("type").value("yiyue_backup_v2")
-                writer.name("exportedAt").value(System.currentTimeMillis())
+        val writer = JsonWriter(BufferedWriter(OutputStreamWriter(rawOut, Charsets.UTF_8), 32 * 1024))
+        writer.beginObject()
+        writer.name("type").value("yiyue_backup_v2")
+        writer.name("exportedAt").value(System.currentTimeMillis())
 
-                writer.name("tags")
-                writer.beginArray()
-                for (tag in tags) {
-                    writer.value(tag)
-                }
-                writer.endArray()
+        writer.name("tags")
+        writer.beginArray()
+        for (tag in tags) {
+            writer.value(tag)
+        }
+        writer.endArray()
 
-                writer.name("bookmarks")
-                writer.beginArray()
-                for (bm in bookmarks) {
-                    writer.beginObject()
-                    writer.name("id").value(bm.id)
-                    writer.name("title").value(bm.title)
-                    writer.name("url").value(bm.url)
-                    writer.name("createdAt").value(bm.createdAt)
-                    writer.endObject()
-                }
-                writer.endArray()
+        writer.name("bookmarks")
+        writer.beginArray()
+        for (bm in bookmarks) {
+            writer.beginObject()
+            writer.name("id").value(bm.id)
+            writer.name("title").value(bm.title)
+            writer.name("url").value(bm.url)
+            writer.name("createdAt").value(bm.createdAt)
+            writer.endObject()
+        }
+        writer.endArray()
 
                 writer.name("sitePatches")
                 writer.beginArray()
@@ -309,12 +349,14 @@ class RealSettingsRepository(
                 }
                 writer.endArray()
 
-                writer.endObject()
-                writer.flush()
-            }
-        } ?: error("无法写入备份文件")
-
-        "已保存完整个人备份（${books.size} 本书、$totalExportedChapters 章正文与译文、${bookmarks.size} 个书签、${patches.size} 条站点规则）"
+        writer.endObject()
+        writer.flush()
+        return FullBackupStats(
+            bookCount = books.size,
+            chapterCount = totalExportedChapters,
+            bookmarkCount = bookmarks.size,
+            patchCount = patches.size,
+        )
     }
 
     private data class PendingGlossaryItem(
@@ -339,7 +381,11 @@ class RealSettingsRepository(
     override suspend fun importBackup(source: Uri): String = withContext(Dispatchers.IO) {
         val rawStream = context.contentResolver.openInputStream(source)
             ?: return@withContext "无法读取所选文件"
+        importBackupFromStream(rawStream).message
+    }
 
+    /** 流式读取 JSON 或 GZIP 压缩备份并原子事务无损合并入 Room 数据库（供本地恢复与 WebDAV 云拉取共用） */
+    internal fun importBackupFromStream(rawStream: InputStream): BackupImportOutcome {
         var backupType = ""
         var hasKnownSection = false
         var importedPatches = 0
@@ -434,26 +480,27 @@ class RealSettingsRepository(
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: EOFException) {
-            return@withContext "备份文件不完整或已被截断，已自动回滚未修改本地数据"
+            return BackupImportOutcome(false, "备份文件不完整或已被截断，已自动回滚未修改本地数据")
         } catch (_: MalformedJsonException) {
-            return@withContext "备份文件 JSON 格式损坏，已自动回滚未修改本地数据"
+            return BackupImportOutcome(false, "备份文件 JSON 格式损坏，已自动回滚未修改本地数据")
         } catch (_: ZipException) {
-            return@withContext "压缩备份文件已损坏，无法解压，已自动回滚"
+            return BackupImportOutcome(false, "压缩备份文件已损坏，无法解压，已自动回滚")
         } catch (_: IllegalStateException) {
-            return@withContext "文件格式无效，不是有效的译阅 JSON 备份"
+            return BackupImportOutcome(false, "文件格式无效，不是有效的译阅 JSON 备份")
         } catch (e: IllegalArgumentException) {
-            return@withContext e.message ?: "文件格式无效，不是有效的译阅 JSON 备份"
+            return BackupImportOutcome(false, e.message ?: "文件格式无效，不是有效的译阅 JSON 备份")
         } catch (e: IOException) {
-            return@withContext "读取备份文件失败（已自动回滚）：${e.message ?: "请确认文件完整可读"}"
+            return BackupImportOutcome(false, "读取备份文件失败（已自动回滚）：${e.message ?: "请确认文件完整可读"}")
         } catch (e: Exception) {
-            return@withContext "备份导入失败（已自动回滚）：${e.message ?: "文件格式异常"}"
+            return BackupImportOutcome(false, "备份导入失败（已自动回滚）：${e.message ?: "文件格式异常"}")
         }
 
-        if (backupType == "yiyue_share_v1") {
+        val summary = if (backupType == "yiyue_share_v1") {
             "已导入脱敏分享包：$importedPatches 条站点规则，$wvCount 本世界观设定，$shareGlossaryCount 条匹配到本地书籍的词典"
         } else {
-            "备份无损恢复成功：$bookCount 本书、$chapterCount 章目录与译文、$bmCount 个书签、$importedPatches 条站点规则"
+            "无损合并成功：$bookCount 本书、$chapterCount 章目录与译文、$bmCount 个书签、$importedPatches 条站点规则"
         }
+        return BackupImportOutcome(true, summary)
     }
 
     private fun readSitePatchesArray(reader: JsonReader): Int {

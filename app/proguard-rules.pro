@@ -17,6 +17,10 @@
     public <init>(...);
 }
 
+# Room 数据库实现类在 R8 Full Mode 下显式保留（Room 通过反射实例化 *_Impl）
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep class com.yiyue.reader.backend.db.room.**_Impl { *; }
+
 # 领域模型仅保留枚举（枚举 name / valueOf() 被 SQLite 与 JSON 持久化读写），普通数据类全面放开给 R8 Full Mode 优化合并
 -keep enum com.yiyue.reader.domain.model.** { *; }
 -keepclassmembers enum com.yiyue.reader.domain.model.** {

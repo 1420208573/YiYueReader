@@ -30,6 +30,7 @@ import com.yiyue.reader.domain.model.RenameApplyResult
 import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TranslationPrefs
 import com.yiyue.reader.domain.model.TranslationStyle
+import com.yiyue.reader.domain.model.WebDavPrefs
 import com.yiyue.reader.ui.YiYueRoute
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -115,17 +116,30 @@ class JsonAndModelTest {
             ),
             browser = BrowserPrefs(adBlock = false, nightMode = true),
             privacy = PrivacyPrefs(blurInRecents = false),
+            webDav = WebDavPrefs(
+                serverUrl = "https://dav.jianguoyun.com/dav/",
+                username = "sync@example.com",
+                password = "secret-webdav-password",
+                remoteDir = "YiYueReader",
+            ),
         )
 
         val json = original.toSafeJson()
         val raw = json.toString()
         assertFalse("Primary API key must never leak into safe JSON", raw.contains("sk-secret-primary"))
         assertFalse("Backup API key must never leak into safe JSON", raw.contains("sk-secret-backup"))
+        assertFalse("WebDAV password must never leak into safe JSON", raw.contains("secret-webdav-password"))
 
-        val restored = json.toAppSettings(primaryKey = "sk-restored-1", backupKey = "sk-restored-2")
+        val restored = json.toAppSettings(
+            primaryKey = "sk-restored-1",
+            backupKey = "sk-restored-2",
+            webDavPassword = "restored-webdav-pass",
+        )
         assertEquals(original.reading, restored.reading)
         assertEquals(original.browser, restored.browser)
         assertEquals(original.privacy, restored.privacy)
+        assertEquals("restored-webdav-pass", restored.webDav.password)
+        assertEquals("https://dav.jianguoyun.com/dav/", restored.webDav.serverUrl)
         assertEquals("sk-restored-1", restored.translation.primary.apiKey)
         assertEquals("sk-restored-2", restored.translation.backup.apiKey)
         assertEquals(TranslationStyle.LIGHT_NOVEL, restored.translation.style)

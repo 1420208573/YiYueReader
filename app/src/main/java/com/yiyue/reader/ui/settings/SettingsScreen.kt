@@ -565,7 +565,22 @@ fun SettingsScreen() {
                 }
             }
 
-            // 6. 分享、数据备份与维护
+            // 6. WebDAV 云同步
+            item {
+                SectionHeader("WebDAV 云同步")
+                WebDavSyncCard(
+                    config = settings.webDav,
+                    state = uiState.webDav,
+                    onSaveConfig = { cfg -> vm.saveWebDavConfig(cfg) },
+                    onTestConnection = { cfg -> vm.testWebDavConnection(cfg) },
+                    onSmartSync = { cfg -> vm.smartSyncWebDav(cfg) },
+                    onPush = { cfg -> vm.pushWebDav(cfg) },
+                    onPullLatest = { cfg -> vm.pullWebDav(cfg) },
+                    onOpenSnapshots = { cfg -> vm.openWebDavSnapshots(cfg) },
+                )
+            }
+
+            // 7. 分享、数据备份与维护
             item {
                 SectionHeader("数据备份与维护")
                 Card(
@@ -693,6 +708,15 @@ fun SettingsScreen() {
                 }
             }
         }
+    }
+
+    if (uiState.webDav.showSnapshotsSheet) {
+        WebDavSnapshotsBottomSheet(
+            isLoading = uiState.webDav.isLoadingSnapshots,
+            snapshots = uiState.webDav.snapshots,
+            onSelectSnapshot = { snap -> vm.pullWebDav(settings.webDav, snap.fileName) },
+            onDismiss = { vm.dismissWebDavSnapshots() },
+        )
     }
 }
 

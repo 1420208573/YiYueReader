@@ -25,6 +25,9 @@ import com.yiyue.reader.domain.model.RenamePreview
 import com.yiyue.reader.domain.model.TranslationEvent
 import com.yiyue.reader.domain.model.UpdateCheckResult
 import com.yiyue.reader.domain.model.UsageStats
+import com.yiyue.reader.domain.model.WebDavPrefs
+import com.yiyue.reader.domain.model.WebDavRemoteSnapshot
+import com.yiyue.reader.domain.model.WebDavSyncResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -232,4 +235,16 @@ interface WebPageBridge {
     /** 【AI 修复提取】：诊断当前网页 DOM 并生成站点适配补丁 */
     suspend fun repairSiteWithAi(url: String, js: JsEvaluator): String
     suspend fun resetSiteRule(url: String, js: JsEvaluator): String
+}
+
+/** WebDAV 云同步服务（兼容坚果云、InfiniCLOUD、Koofr、Nextcloud 与自建 NAS） */
+interface WebDavSyncService {
+    suspend fun testConnection(config: WebDavPrefs): ConnectionTestResult
+    suspend fun listSnapshots(config: WebDavPrefs): List<WebDavRemoteSnapshot>
+    /** 智能双向同步：先拉取云端最新快照无损合并到本地，再将合并结果压缩上传 */
+    suspend fun smartSync(config: WebDavPrefs): WebDavSyncResult
+    /** 将本地全量书架、进度、译文、世界观与词典压缩上传到 WebDAV */
+    suspend fun pushToCloud(config: WebDavPrefs): WebDavSyncResult
+    /** 从 WebDAV 拉取指定快照（fileName=null 时自动取最新快照）并无损合并入本地 */
+    suspend fun pullFromCloud(config: WebDavPrefs, fileName: String? = null): WebDavSyncResult
 }

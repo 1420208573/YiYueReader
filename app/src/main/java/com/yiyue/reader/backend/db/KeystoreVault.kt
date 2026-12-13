@@ -5,7 +5,6 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.yiyue.reader.backend.net.YiYueCrashLogger
-import com.yiyue.reader.domain.model.AppSettings
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -14,16 +13,20 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
+
+data class StoredSecrets(
+    val primaryApiKey: String = "",
+    val backupApiKey: String = "",
+    val webDavPassword: String = "",
+)
 
 /**
- * 基于 AndroidKeyStore (AES-256-GCM) 的硬件级密钥保险箱 + 非敏感设置持久化。
- * 主力 / 备用 API Key 全程只以密文保存在私有 SharedPreferences 中。
+ * 基于 AndroidKeyStore (AES-256-GCM) 的硬件级密钥保险箱：
+ * 专职加密保存主力 / 备用 API Key 与 WebDAV 应用密码；非敏感配置已全面迁移至 Preferences DataStore。
  */
 class KeystoreVault(context: Context) {
 
     private val secretPrefs = context.getSharedPreferences("yiyue_secure_vault", Context.MODE_PRIVATE)
-    private val settingsPrefs = context.getSharedPreferences("yiyue_app_settings", Context.MODE_PRIVATE)
 
     @Volatile
     private var primaryDecryptFailed = false
@@ -31,15 +34,13 @@ class KeystoreVault(context: Context) {
     @Volatile
     private var backupDecryptFailed = false
 
-    private val _isUsingFallbackStorage = MutableStateFlow(false)
-    /** 当前是否存在因硬件 Keystore 异常而退化为 v0 本地混淆存储的 API Key，供设置页明确告警 */
-    val isUsingFallbackStorage: StateFlow<Boolean> = _isUsingFallbackStorage.asStateFlow()
+    @Volatile
+    private var webDavDecryptFailed = false
 
-    private fun refreshFallbackState() {
-        val p = secretPrefs.getString(PREF_PRIMARY_KEY, null)
-        val b = secretPrefs.getString(PREF_BACKUP_KEY, null)
-        _isUsingFallbackStorage.value = p?.startsWith("v0:") == true || b?.startsWith("v0:") == true
-    }
+    private val _isUsingFallbackStorage = MutableStateFlow(false)
+
+    /** 当前是否存在因硬件 Keystore 异常而退化为 v0 本地混淆存储的密钥，供设置页明确告警 */
+    val isUsingFallbackStorage: StateFlow<Boolean> = _isUsingFallbackStorage.asStateFlow()
 
     private sealed interface DecryptResult {
         data object Empty : DecryptResult
@@ -53,7 +54,15 @@ class KeystoreVault(context: Context) {
         private const val AES_GCM = "AES/GCM/NoPadding"
         private const val PREF_PRIMARY_KEY = "enc_primary_api_key"
         private const val PREF_BACKUP_KEY = "enc_backup_api_key"
-        private const val PREF_SETTINGS_JSON = "settings_json"
+        private const val PREF_WEBDAV_PASSWORD = "enc_webdav_password"
+    }
+
+    private fun refreshFallbackState() {
+        val p = secretPrefs.getString(PREF_PRIMARY_KEY, null)
+        val b = secretPrefs.getString(PREF_BACKUP_KEY, null)
+        val w = secretPrefs.getString(PREF_WEBDAV_PASSWORD, null)
+        _isUsingFallbackStorage.value =
+            p?.startsWith("v0:") == true || b?.startsWith("v0:") == true || w?.startsWith("v0:") == true
     }
 
     private fun getOrCreateMasterKey(): SecretKey {
@@ -104,20 +113,17 @@ class KeystoreVault(context: Context) {
         val firstTry = runCatching { encryptWithKeystore(plain) }
         if (firstTry.isSuccess) return firstTry.getOrThrow()
 
-        // 仅在磁盘上没有任何 v1: 密文依赖旧主密钥时才重置主密钥，避免误毁另一把密钥的密文
         if (!hasAnyV1Ciphertext) {
             resetMasterKey()
         }
         val secondTry = runCatching { encryptWithKeystore(plain) }
         if (secondTry.isSuccess) return secondTry.getOrThrow()
 
-        // 仍失败且磁盘已有 v1: 密文时，绝不用 v0: 明文覆盖
         if (existingStored?.startsWith("v1:") == true) {
             YiYueCrashLogger.logWarning("KeystoreVault", "硬件密钥加密失败，保留既有 v1 密文不覆盖", secondTry.exceptionOrNull())
             return null
         }
-        // 极端机型且无历史 v1 密文时退化为本地私有混淆存储，并向设置页暴露告警横幅
-        YiYueCrashLogger.logWarning("KeystoreVault", "硬件 Keystore 不可用，API Key 降级保存于应用私有存储（v0）", secondTry.exceptionOrNull())
+        YiYueCrashLogger.logWarning("KeystoreVault", "硬件 Keystore 不可用，密钥降级保存于应用私有存储（v0）", secondTry.exceptionOrNull())
         return "v0:" + Base64.encodeToString(plain.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     }
 
@@ -148,73 +154,57 @@ class KeystoreVault(context: Context) {
     }
 
     @Synchronized
-    fun loadSettings(): AppSettings {
+    fun loadSecrets(): StoredSecrets {
         val primaryRes = decryptSecret(secretPrefs.getString(PREF_PRIMARY_KEY, null))
         val backupRes = decryptSecret(secretPrefs.getString(PREF_BACKUP_KEY, null))
+        val webDavRes = decryptSecret(secretPrefs.getString(PREF_WEBDAV_PASSWORD, null))
         primaryDecryptFailed = primaryRes is DecryptResult.Failed
         backupDecryptFailed = backupRes is DecryptResult.Failed
+        webDavDecryptFailed = webDavRes is DecryptResult.Failed
         refreshFallbackState()
-        val primaryKey = (primaryRes as? DecryptResult.Success)?.plain.orEmpty()
-        val backupKey = (backupRes as? DecryptResult.Success)?.plain.orEmpty()
-        val raw = settingsPrefs.getString(PREF_SETTINGS_JSON, null)
-        if (raw.isNullOrBlank()) {
-            return AppSettings().let { def ->
-                def.copy(
-                    translation = def.translation.copy(
-                        primary = def.translation.primary.copy(apiKey = primaryKey),
-                        backup = def.translation.backup.copy(apiKey = backupKey),
-                    ),
-                )
-            }
-        }
-        return runCatching {
-            JSONObject(raw).toAppSettings(primaryKey, backupKey)
-        }.getOrElse {
-            AppSettings().let { def ->
-                def.copy(
-                    translation = def.translation.copy(
-                        primary = def.translation.primary.copy(apiKey = primaryKey),
-                        backup = def.translation.backup.copy(apiKey = backupKey),
-                    ),
-                )
-            }
-        }
+        return StoredSecrets(
+            primaryApiKey = (primaryRes as? DecryptResult.Success)?.plain.orEmpty(),
+            backupApiKey = (backupRes as? DecryptResult.Success)?.plain.orEmpty(),
+            webDavPassword = (webDavRes as? DecryptResult.Success)?.plain.orEmpty(),
+        )
     }
 
     @Synchronized
-    fun saveSettings(settings: AppSettings) {
-        val primaryKey = settings.translation.primary.apiKey
-        val backupKey = settings.translation.backup.apiKey
+    fun saveSecrets(secrets: StoredSecrets) {
         val editor = secretPrefs.edit()
         var secretChanged = false
 
         val existingPrimary = secretPrefs.getString(PREF_PRIMARY_KEY, null)
         val existingBackup = secretPrefs.getString(PREF_BACKUP_KEY, null)
-        val hasAnyV1 = existingPrimary?.startsWith("v1:") == true || existingBackup?.startsWith("v1:") == true
+        val existingWebDav = secretPrefs.getString(PREF_WEBDAV_PASSWORD, null)
+        val hasAnyV1 = existingPrimary?.startsWith("v1:") == true ||
+            existingBackup?.startsWith("v1:") == true ||
+            existingWebDav?.startsWith("v1:") == true
 
-        if (primaryDecryptFailed && primaryKey.isEmpty()) {
-            // 上次解密失败且未重新输入非空 Key：跳过覆盖，保护磁盘原密文
-        } else {
-            val encrypted = encryptSecret(primaryKey, existingPrimary, hasAnyV1)
+        if (!(primaryDecryptFailed && secrets.primaryApiKey.isEmpty())) {
+            val encrypted = encryptSecret(secrets.primaryApiKey, existingPrimary, hasAnyV1)
             if (encrypted != null) {
                 editor.putString(PREF_PRIMARY_KEY, encrypted)
                 secretChanged = true
-                if (primaryKey.isNotEmpty()) {
-                    primaryDecryptFailed = false
-                }
+                if (secrets.primaryApiKey.isNotEmpty()) primaryDecryptFailed = false
             }
         }
 
-        if (backupDecryptFailed && backupKey.isEmpty()) {
-            // 上次解密失败且未重新输入非空 Key：跳过覆盖，保护磁盘原密文
-        } else {
-            val encrypted = encryptSecret(backupKey, existingBackup, hasAnyV1)
+        if (!(backupDecryptFailed && secrets.backupApiKey.isEmpty())) {
+            val encrypted = encryptSecret(secrets.backupApiKey, existingBackup, hasAnyV1)
             if (encrypted != null) {
                 editor.putString(PREF_BACKUP_KEY, encrypted)
                 secretChanged = true
-                if (backupKey.isNotEmpty()) {
-                    backupDecryptFailed = false
-                }
+                if (secrets.backupApiKey.isNotEmpty()) backupDecryptFailed = false
+            }
+        }
+
+        if (!(webDavDecryptFailed && secrets.webDavPassword.isEmpty())) {
+            val encrypted = encryptSecret(secrets.webDavPassword, existingWebDav, hasAnyV1)
+            if (encrypted != null) {
+                editor.putString(PREF_WEBDAV_PASSWORD, encrypted)
+                secretChanged = true
+                if (secrets.webDavPassword.isNotEmpty()) webDavDecryptFailed = false
             }
         }
 
@@ -222,8 +212,5 @@ class KeystoreVault(context: Context) {
             editor.apply()
             refreshFallbackState()
         }
-        settingsPrefs.edit()
-            .putString(PREF_SETTINGS_JSON, settings.toSafeJson().toString())
-            .apply()
     }
 }
