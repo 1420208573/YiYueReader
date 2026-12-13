@@ -10,6 +10,7 @@ import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.domain.model.BookLanguage
 import com.yiyue.reader.domain.model.BookStatus
+import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,8 +32,9 @@ import org.robolectric.annotation.Config
 
 /**
  * 端到端数据库迁移与启动回归测试（Robolectric 真实 Android SQLite + Room 2.8.5 + DataStore 1.2.0）：
- * 完整覆盖老版本 v3（v1.2.0）与 v8（v1.8.0）SQLiteOpenHelper 数据库升级至 Room v9、
- * 并发及频繁取消/重建的响应式观察流、实时写入推送以及旧版 SharedPreferences 迁移至 DataStore。
+ * 严格按照历史版本 v1.0（v1）、v1.2.0（v3）与 v1.8.0（v8）原生 SQLiteOpenHelper 的真实表名
+ * （content_blocks / usage_ledger / web_trans_cache / pre_read_cache / usage_since_ms）构建旧库，
+ * 验证全量 12 张表无损迁移至 Room v9、并发与频繁取消观察流以及 SharedPreferences -> DataStore 迁移。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -45,9 +48,15 @@ class RoomMigrationAndStartupTest {
         context.getDatabasePath("${YiYueRoomDatabase.DB_NAME}-journal").delete()
     }
 
+    /** 100% 还原 v1.2.0（DB v3）真实 SQLite 表名与列结构 */
     private fun seedLegacyV3Database(context: Context) {
         deleteExistingDb(context)
         val helper = object : SQLiteOpenHelper(context, YiYueRoomDatabase.DB_NAME, null, 3) {
+            override fun onConfigure(db: SQLiteDatabase) {
+                super.onConfigure(db)
+                db.setForeignKeyConstraintsEnabled(true)
+            }
+
             override fun onCreate(db: SQLiteDatabase) {
                 db.execSQL(
                     """
@@ -94,7 +103,7 @@ class RoomMigrationAndStartupTest {
                 db.execSQL("CREATE INDEX idx_chapters_url ON chapters(url)")
                 db.execSQL(
                     """
-                    CREATE TABLE blocks (
+                    CREATE TABLE content_blocks (
                         book_id TEXT NOT NULL,
                         chapter_index INTEGER NOT NULL,
                         block_index INTEGER NOT NULL,
@@ -128,6 +137,7 @@ class RoomMigrationAndStartupTest {
                     )
                     """.trimIndent(),
                 )
+                db.execSQL("CREATE INDEX idx_glossary_book ON glossary(book_id)")
                 db.execSQL(
                     """
                     CREATE TABLE site_patches (
@@ -167,7 +177,7 @@ class RoomMigrationAndStartupTest {
                 )
                 db.execSQL(
                     """
-                    CREATE TABLE usage_stats (
+                    CREATE TABLE usage_ledger (
                         book_id TEXT PRIMARY KEY,
                         book_title TEXT NOT NULL,
                         source_chars INTEGER NOT NULL DEFAULT 0,
@@ -180,7 +190,7 @@ class RoomMigrationAndStartupTest {
                 )
                 db.execSQL(
                     """
-                    CREATE TABLE web_inline_cache (
+                    CREATE TABLE web_trans_cache (
                         url_key TEXT NOT NULL,
                         orig_hash TEXT NOT NULL,
                         original TEXT NOT NULL,
@@ -192,6 +202,7 @@ class RoomMigrationAndStartupTest {
                     )
                     """.trimIndent(),
                 )
+                db.execSQL("CREATE INDEX idx_web_cache_ts ON web_trans_cache(updated_at)")
                 db.execSQL(
                     """
                     INSERT INTO books (
@@ -206,8 +217,21 @@ class RoomMigrationAndStartupTest {
                     )
                     """.trimIndent(),
                 )
+                db.execSQL(
+                    """
+                    INSERT INTO chapters (book_id, chapter_index, title_original, title_zh, url, choices_json, fetched)
+                    VALUES ('bk-v3-1', 0, 'Prologue', '序章', 'https://archiveofourown.org/works/12345/chapters/1', '[]', 1)
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO content_blocks (book_id, chapter_index, block_index, block_type, original, translation, text_kind, translated_by, via_backup, manually_edited, image_url, image_caption)
+                    VALUES ('bk-v3-1', 0, 0, 'TEXT', 'Old paragraph', '旧版译文段落', 'BODY', 'gpt-4o-mini', 0, 1, NULL, NULL)
+                    """.trimIndent(),
+                )
                 db.execSQL("INSERT INTO tags (name, created_at) VALUES ('已完结', 1000)")
                 db.execSQL("INSERT INTO batch_jobs (id, book_id, book_title, indices_json, skip_translated, total_chapters, done_chapters, failed_chapters, current_chapter_title, status, started_at) VALUES ('job-v3', 'bk-v3-1', '旧版老书', '[0,1,2]', 1, 3, 2, 0, '第3章', 'PAUSED', 1000)")
+                db.execSQL("INSERT INTO usage_ledger (book_id, book_title, source_chars, translated_chars, input_tokens, output_tokens, cost_cny) VALUES ('bk-v3-1', '旧版老书', 600, 320, 150, 90, 0.005)")
             }
 
             override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -216,6 +240,7 @@ class RoomMigrationAndStartupTest {
         helper.close()
     }
 
+    /** 100% 还原 v1.8.0（DB v8，commit 607d287）真实 SQLite 表名、索引与列结构 */
     private fun seedLegacyV8Database(context: Context) {
         deleteExistingDb(context)
         val helper = object : SQLiteOpenHelper(context, YiYueRoomDatabase.DB_NAME, null, 8) {
@@ -271,7 +296,7 @@ class RoomMigrationAndStartupTest {
                 db.execSQL("CREATE INDEX idx_chapters_url ON chapters(url)")
                 db.execSQL(
                     """
-                    CREATE TABLE blocks (
+                    CREATE TABLE content_blocks (
                         book_id TEXT NOT NULL,
                         chapter_index INTEGER NOT NULL,
                         block_index INTEGER NOT NULL,
@@ -347,7 +372,7 @@ class RoomMigrationAndStartupTest {
                 )
                 db.execSQL(
                     """
-                    CREATE TABLE usage_stats (
+                    CREATE TABLE usage_ledger (
                         book_id TEXT PRIMARY KEY,
                         book_title TEXT NOT NULL,
                         source_chars INTEGER NOT NULL DEFAULT 0,
@@ -360,7 +385,7 @@ class RoomMigrationAndStartupTest {
                 )
                 db.execSQL(
                     """
-                    CREATE TABLE web_inline_cache (
+                    CREATE TABLE web_trans_cache (
                         url_key TEXT NOT NULL,
                         orig_hash TEXT NOT NULL,
                         original TEXT NOT NULL,
@@ -372,10 +397,10 @@ class RoomMigrationAndStartupTest {
                     )
                     """.trimIndent(),
                 )
-                db.execSQL("CREATE INDEX idx_web_cache_ts ON web_inline_cache(updated_at)")
+                db.execSQL("CREATE INDEX idx_web_cache_ts ON web_trans_cache(updated_at)")
                 db.execSQL(
                     """
-                    CREATE TABLE chapter_preread (
+                    CREATE TABLE IF NOT EXISTS pre_read_cache (
                         book_id TEXT NOT NULL,
                         chapter_index INTEGER NOT NULL,
                         terms_json TEXT NOT NULL,
@@ -389,10 +414,10 @@ class RoomMigrationAndStartupTest {
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_shelf_read ON books(in_shelf, is_private, last_read_at DESC)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_glossary_book_orig ON glossary(book_id, original COLLATE NOCASE)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_batch_book ON batch_jobs(book_id, started_at DESC)")
-                db.execSQL("CREATE INDEX IF NOT EXISTS idx_blocks_book_ch ON blocks(book_id, chapter_index)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_blocks_book_ch ON content_blocks(book_id, chapter_index)")
                 db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (meta_key TEXT PRIMARY KEY, meta_val TEXT NOT NULL)")
 
-                // 写入真实书架样本数据（含网页书籍 + 本地导入 EPUB 书籍）
+                // 写入全部 12 张真实业务表的样本数据（含网页书籍 + 私密本地导入书籍）
                 db.execSQL(
                     """
                     INSERT INTO books (
@@ -431,7 +456,7 @@ class RoomMigrationAndStartupTest {
                 )
                 db.execSQL(
                     """
-                    INSERT INTO blocks (book_id, chapter_index, block_index, block_type, original, translation, text_kind, translated_by, via_backup, manually_edited, image_url, image_caption)
+                    INSERT INTO content_blocks (book_id, chapter_index, block_index, block_type, original, translation, text_kind, translated_by, via_backup, manually_edited, image_url, image_caption)
                     VALUES ('bk-v8-1', 0, 0, 'TEXT', 'Hello star', '你好，星辰', 'BODY', 'deepseek-chat', 0, 0, NULL, NULL)
                     """.trimIndent(),
                 )
@@ -445,10 +470,64 @@ class RoomMigrationAndStartupTest {
                 db.execSQL("INSERT INTO bookmarks (id, title, url, created_at) VALUES ('bm-1', 'RR', 'https://www.royalroad.com', 1000)")
                 db.execSQL("INSERT INTO site_patches (hostname, rule_json, reason, updated_at, prev_rule_json) VALUES ('example.com', '{}', 'fix', 1000, NULL)")
                 db.execSQL("INSERT INTO batch_jobs (id, book_id, book_title, indices_json, skip_translated, total_chapters, done_chapters, failed_chapters, next_pos, current_chapter_title, status, started_at) VALUES ('job-1', 'bk-v8-1', '遗失的星图', '[0,1]', 1, 2, 1, 0, 1, '第2章', 'PAUSED', 1000)")
-                db.execSQL("INSERT INTO usage_stats (book_id, book_title, source_chars, translated_chars, input_tokens, output_tokens, cost_cny) VALUES ('bk-v8-1', '遗失的星图', 1000, 500, 300, 200, 0.01)")
-                db.execSQL("INSERT INTO web_inline_cache (url_key, orig_hash, original, translation, model_name, via_backup, updated_at) VALUES ('u1', 'h1', 'orig', 'trans', 'm1', 0, 1000)")
-                db.execSQL("INSERT INTO chapter_preread (book_id, chapter_index, terms_json, worldview_delta, updated_at) VALUES ('bk-v8-1', 0, '[]', 'delta', 1000)")
-                db.execSQL("INSERT INTO app_meta (meta_key, meta_val) VALUES ('usage_since_millis', '1760000000000')")
+                db.execSQL("INSERT INTO usage_ledger (book_id, book_title, source_chars, translated_chars, input_tokens, output_tokens, cost_cny) VALUES ('bk-v8-1', '遗失的星图', 1000, 500, 300, 200, 0.01)")
+                db.execSQL("INSERT INTO web_trans_cache (url_key, orig_hash, original, translation, model_name, via_backup, updated_at) VALUES ('u1', 'h1', 'orig', 'trans', 'm1', 0, 1000)")
+                db.execSQL("INSERT INTO pre_read_cache (book_id, chapter_index, terms_json, worldview_delta, updated_at) VALUES ('bk-v8-1', 0, '[]', 'delta', 1000)")
+                db.execSQL("INSERT INTO app_meta (meta_key, meta_val) VALUES ('usage_since_ms', '1760000000000')")
+                db.execSQL(
+                    """
+                    INSERT INTO app_meta (meta_key, meta_val)
+                    VALUES ('chapter_terms:bk-v8-1:0', '[{"id":"ct-1","original":"Aether","translation":"以太","category":"WORLDVIEW"}]')
+                    """.trimIndent(),
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        helper.writableDatabase.close()
+        helper.close()
+    }
+
+    /** 构造极简早期 v1 库（缺失多张后期新增表与列），验证不会发生 no such table / no such column */
+    private fun seedMinimalLegacyV1Database(context: Context) {
+        deleteExistingDb(context)
+        val helper = object : SQLiteOpenHelper(context, YiYueRoomDatabase.DB_NAME, null, 1) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE books (
+                        id TEXT PRIMARY KEY,
+                        title_zh TEXT,
+                        title_original TEXT NOT NULL,
+                        author TEXT NOT NULL,
+                        source_site TEXT NOT NULL,
+                        source_url TEXT NOT NULL UNIQUE,
+                        cover_url TEXT,
+                        language TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        tags_json TEXT NOT NULL,
+                        is_private INTEGER NOT NULL DEFAULT 0,
+                        total_chapters INTEGER NOT NULL DEFAULT 0,
+                        translated_chapters INTEGER NOT NULL DEFAULT 0,
+                        reading_chapter_index INTEGER NOT NULL DEFAULT 0,
+                        reading_paragraph_index INTEGER NOT NULL DEFAULT 0,
+                        last_read_at INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO books (
+                        id, title_zh, title_original, author, source_site, source_url, cover_url,
+                        language, status, tags_json, is_private, total_chapters, translated_chapters,
+                        reading_chapter_index, reading_paragraph_index, last_read_at
+                    ) VALUES (
+                        'bk-v1-1', '初代书架藏书', 'First Gen Book', 'Pioneer', 'syosetu.com',
+                        'https://ncode.syosetu.com/n0001aa/', NULL, 'JAPANESE', 'SERIALIZING',
+                        '[]', 0, 1, 0, 0, 0, 1740000000000
+                    )
+                    """.trimIndent(),
+                )
             }
 
             override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -458,7 +537,7 @@ class RoomMigrationAndStartupTest {
     }
 
     @Test
-    fun upgradeFromLegacyV8_preservesAllBooksAndSurvivesRapidObserverChurn() = runBlocking {
+    fun upgradeFromLegacyV8_preservesAllTwelveTablesAndSurvivesRapidObserverChurn() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         seedLegacyV8Database(ctx)
 
@@ -492,19 +571,65 @@ class RoomMigrationAndStartupTest {
             @Suppress("UNCHECKED_CAST")
             val jobs = results[2] as List<com.yiyue.reader.domain.model.BatchJob>
 
+            // 1. books
             assertEquals(2, books.size)
             val webBook = books.first { it.id == "bk-v8-1" }
             assertEquals("遗失的星图", webBook.titleZh)
             assertEquals("星海蒸汽朋克世界观", webBook.worldviewNote)
+            assertEquals(120, webBook.readingScrollOffset)
+            assertTrue(books.first { it.id == "bk-v8-local" }.isPrivate)
+            // 2. tags & 3. batch_jobs
             assertTrue("连载中" in tags)
             assertEquals(1, jobs.size)
 
             withContext(Dispatchers.IO) {
+                // 4. chapters & 5. blocks (原 content_blocks)
                 val chapter = db.loadChapterContent("bk-v8-1", 0)
+                assertEquals("第一章", chapter?.titleZh)
                 assertEquals(1, chapter?.blocks?.size)
-                assertEquals(1, db.listGlossary("bk-v8-1").size)
+                val firstBlock = chapter?.blocks?.first() as ContentBlock.Text
+                assertEquals("Hello star", firstBlock.original)
+                assertEquals("你好，星辰", firstBlock.translation)
+                assertEquals("deepseek-chat", firstBlock.translatedBy)
+
+                // 6. glossary
+                val glossary = db.listGlossary("bk-v8-1")
+                assertEquals(1, glossary.size)
+                assertEquals("星图", glossary[0].translation)
+
+                // 7. bookmarks & 8. site_patches
                 assertEquals(1, db.listBookmarks().size)
                 assertEquals(1, db.listSitePatches().size)
+
+                // 9. usage_stats (原 usage_ledger) + 12. app_meta (usage_since_ms -> usage_since_millis)
+                val usage = db.readUsageStats()
+                assertEquals(1000L, usage.sourceChars)
+                assertEquals(500L, usage.translatedChars)
+                assertEquals(1760000000000L, usage.sinceMillis)
+
+                // 10. web_inline_cache (原 web_trans_cache)
+                val webCache = db.getWebInlineTranslations("u1")
+                assertEquals("trans", webCache["orig"]?.first)
+                assertEquals("m1", webCache["orig"]?.second)
+
+                // 11. chapter_preread (原 pre_read_cache)
+                val preread = db.getPreReadCache("bk-v8-1", 0)
+                assertEquals("delta", preread?.worldviewDelta)
+
+                // 12. app_meta 章节级术语
+                val chTerms = db.getChapterScopedTerms("bk-v8-1", 0)
+                assertEquals(1, chTerms.size)
+                assertEquals("以太", chTerms[0].translation)
+
+                // 确认 4 张历史旧名表已被干净移除，不留冗余脏表
+                val rawDb = roomDb.openHelper.readableDatabase
+                listOf("content_blocks", "usage_ledger", "web_trans_cache", "pre_read_cache").forEach { oldName ->
+                    val stillExists = rawDb.query(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        arrayOf(oldName),
+                    ).use { it.moveToFirst() }
+                    assertFalse("Legacy table $oldName should be dropped after migration", stillExists)
+                }
             }
         } finally {
             roomDb.close()
@@ -513,7 +638,7 @@ class RoomMigrationAndStartupTest {
     }
 
     @Test
-    fun upgradeFromLegacyV3_addsMissingTablesColumnsAndPreservesBooks() = runBlocking {
+    fun upgradeFromLegacyV3_addsMissingTablesColumnsAndPreservesBooksAndBlocks() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         seedLegacyV3Database(ctx)
 
@@ -526,9 +651,39 @@ class RoomMigrationAndStartupTest {
             assertEquals(1, books.size)
             assertEquals("旧版老书", books[0].titleZh)
 
-            // 确认旧版缺失的 next_pos 已按 done+failed 自动回填
-            val rec = withContext(Dispatchers.IO) { db.getBatchJobRecord("job-v3") }
-            assertEquals(2, rec?.nextPos)
+            withContext(Dispatchers.IO) {
+                val chapter = db.loadChapterContent("bk-v3-1", 0)
+                assertEquals(1, chapter?.blocks?.size)
+                assertEquals("旧版译文段落", (chapter?.blocks?.first() as ContentBlock.Text).translation)
+
+                val usage = db.readUsageStats()
+                assertEquals(600L, usage.sourceChars)
+                assertEquals(320L, usage.translatedChars)
+
+                // 确认旧版缺失的 next_pos 已按 done+failed 自动回填
+                val rec = db.getBatchJobRecord("job-v3")
+                assertEquals(2, rec?.nextPos)
+            }
+        } finally {
+            roomDb.close()
+            deleteExistingDb(ctx)
+        }
+    }
+
+    @Test
+    fun upgradeFromMinimalLegacyV1_missingOptionalTablesAndColumnsDoesNotCrash() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        seedMinimalLegacyV1Database(ctx)
+
+        val roomDb = YiYueRoomDatabase.create(ctx)
+        try {
+            val db = YiYueDatabase(roomDb)
+            val books = withTimeout(10_000L) {
+                db.observe(YiYueDatabase.T_BOOKS) { it.listBooks() }.first()
+            }
+            assertEquals(1, books.size)
+            assertEquals("初代书架藏书", books[0].titleZh)
+            assertTrue(books[0].inShelf)
         } finally {
             roomDb.close()
             deleteExistingDb(ctx)

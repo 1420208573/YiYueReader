@@ -178,16 +178,28 @@ object YiYueCrashLogger {
 
     fun readLastCrashLog(context: Context): String? {
         val appCtx = context.applicationContext ?: context
-        val file = File(File(appCtx.filesDir, CRASH_DIR_NAME), LAST_CRASH_FILE_NAME)
+        val internalFile = File(File(appCtx.filesDir, CRASH_DIR_NAME), LAST_CRASH_FILE_NAME)
+        readLogFileOrNull(internalFile)?.let { return it }
+        val externalDir = runCatching { appCtx.getExternalFilesDir(null) }.getOrNull() ?: return null
+        return readLogFileOrNull(File(File(externalDir, CRASH_DIR_NAME), LAST_CRASH_FILE_NAME))
+    }
+
+    fun clearCrashLogs(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        clearCrashDir(File(appCtx.filesDir, CRASH_DIR_NAME))
+        runCatching { appCtx.getExternalFilesDir(null) }.getOrNull()?.let { ext ->
+            clearCrashDir(File(ext, CRASH_DIR_NAME))
+        }
+    }
+
+    private fun readLogFileOrNull(file: File): String? {
         if (!file.exists() || !file.isFile) return null
         return runCatching {
             file.readText(Charsets.UTF_8).takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 
-    fun clearCrashLogs(context: Context) {
-        val appCtx = context.applicationContext ?: context
-        val dir = File(appCtx.filesDir, CRASH_DIR_NAME)
+    private fun clearCrashDir(dir: File) {
         if (!dir.exists() || !dir.isDirectory) return
         runCatching {
             dir.listFiles()?.forEach { it.delete() }
@@ -195,17 +207,6 @@ object YiYueCrashLogger {
     }
 
     private fun writeCrashLog(context: Context, thread: Thread, throwable: Throwable) {
-        val dir = File(context.filesDir, CRASH_DIR_NAME)
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
-
-        val lastFile = File(dir, LAST_CRASH_FILE_NAME)
-        val history1 = File(dir, HISTORY_1_FILE_NAME)
-        val history2 = File(dir, HISTORY_2_FILE_NAME)
-
-        rotateSnapshots(lastFile, history1, history2)
-
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())
         val stackTrace = StringWriter().use { sw ->
             PrintWriter(sw).use { pw ->
@@ -221,8 +222,27 @@ object YiYueCrashLogger {
             appendLine()
             append(stackTrace)
         }
-        val sanitized = sanitize(content)
-        lastFile.writeBytes(truncateUtf8(sanitized, MAX_LOG_BYTES))
+        val payload = truncateUtf8(sanitize(content), MAX_LOG_BYTES)
+
+        // 主存储：应用内部私有目录 filesDir/crash_logs/
+        writePayloadToDir(File(context.filesDir, CRASH_DIR_NAME), payload)
+        // 外部镜像：Android/data/<pkg>/files/crash_logs/，方便崩溃无法进应用时直接排查
+        runCatching {
+            context.getExternalFilesDir(null)?.let { ext ->
+                writePayloadToDir(File(ext, CRASH_DIR_NAME), payload)
+            }
+        }
+    }
+
+    private fun writePayloadToDir(dir: File, payload: ByteArray) {
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val lastFile = File(dir, LAST_CRASH_FILE_NAME)
+        val history1 = File(dir, HISTORY_1_FILE_NAME)
+        val history2 = File(dir, HISTORY_2_FILE_NAME)
+        rotateSnapshots(lastFile, history1, history2)
+        lastFile.writeBytes(payload)
     }
 
     private fun rotateSnapshots(lastFile: File, history1: File, history2: File) {

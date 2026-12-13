@@ -3,15 +3,37 @@ package com.yiyue.reader.backend.db.room
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.yiyue.reader.backend.net.YiYueCrashLogger
+import java.util.Locale
 
 /**
- * 历史原生 SQLiteOpenHelper（v1 ~ v8）无损平滑升级至 Room（v9）迁移器：
- * 1. 先补齐 v1 ~ v7 可能缺失的旧列与旧表；
- * 2. 在外键约束保持开启的前提下，先将 4 张子表无损暂存后重建主表 books 与全部独立表，
- *    使所有单列 TEXT PRIMARY KEY 均显式满足 Room 的 NOT NULL 契约及全部命名索引；
- * 3. 完整保留全部书籍、章节、译文、词典、世界观、书签、站点补丁、批量任务与账单数据。
+ * 历史原生 SQLiteOpenHelper（v1 ~ v8，对应 v1.0 ~ v1.8.0）无损平滑升级至 Room（v9）迁移器：
+ *
+ * 历史版本与 Room v9 的表名映射差异（4 张表在 v1.9.0 重构中更名）：
+ * - `content_blocks`  -> `blocks`
+ * - `usage_ledger`    -> `usage_stats`
+ * - `web_trans_cache` -> `web_inline_cache`
+ * - `pre_read_cache`  -> `chapter_preread`
+ * 以及 `app_meta` 中统计起始时间键名：`usage_since_ms` -> `usage_since_millis`。
+ *
+ * 迁移策略：
+ * 1. 通过 `sqlite_master` 与 `PRAGMA table_info` 动态探测旧表（同时兼容历史表名与 v9 表名）及旧列，
+ *    缺失的可选表或旧版增量列自动按默认值补齐，绝不出现 `no such table` / `no such column`；
+ * 2. 在外键约束保持开启的前提下，先将全部 4 张引用 `books(id)` 的子表（含历史旧名与新名）无损暂存并移除，
+ *    再安全重建主表 `books` 与全部子表/独立表，完整对齐 Room 的 NOT NULL 契约及全部命名索引；
+ * 3. 100% 保留老用户的全部书架书籍、章节、译文、世界观、词典、书签、站点补丁、批量任务、网页直译缓存与账单数据。
  */
 object YiYueRoomMigrations {
+
+    private data class MigCol(
+        val name: String,
+        val sqlType: String,
+        val selectExpr: (existingCols: Set<String>) -> String,
+    )
+
+    private fun col(name: String, sqlType: String, fallbackSql: String = "NULL"): MigCol =
+        MigCol(name = name, sqlType = sqlType) { existing ->
+            if (name.lowercase(Locale.ROOT) in existing) "`$name`" else fallbackSql
+        }
 
     val ALL: Array<Migration> = (1..8).map { fromVersion ->
         object : Migration(fromVersion, 9) {
@@ -21,67 +43,107 @@ object YiYueRoomMigrations {
         }
     }.toTypedArray()
 
-    internal fun migrateLegacyToRoomV9(db: SupportSQLiteDatabase, oldVersion: Int) {
-        // 第一步：补齐历史 v1..v7 增量列与表，确保后续统一 SELECT 字段 100% 存在
-        ensureLegacyV8Baseline(db, oldVersion)
-
-        // 第二步：将 4 张持有 books 外键的子表先暂存到无外键临时表并移除原表，
-        //        以便在 foreign_keys=ON 事务中安全重建 books 主表而绝不触发 CASCADE 误删
-        db.execSQL("DROP TABLE IF EXISTS _mig_chapters")
-        db.execSQL(
-            """
-            CREATE TABLE _mig_chapters AS
-            SELECT book_id, chapter_index, title_original, title_zh, url, choices_json, fetched
-            FROM chapters
-            """.trimIndent(),
+    internal fun migrateLegacyToRoomV9(db: SupportSQLiteDatabase, @Suppress("UNUSED_PARAMETER") oldVersion: Int) {
+        // 第一步：将全部 4 张持有 books(id) 外键的子表（同时兼容旧版表名与 v9 表名）无损暂存至无外键临时表并移除原表，
+        //        确保后续在 foreign_keys=ON 事务中 DROP TABLE books 时绝不触发 CASCADE 误删或外键约束错误。
+        stageTable(
+            db = db,
+            tempTable = "_mig_chapters",
+            cols = listOf(
+                col("book_id", "TEXT"),
+                col("chapter_index", "INTEGER"),
+                col("title_original", "TEXT", "''"),
+                col("title_zh", "TEXT", "NULL"),
+                col("url", "TEXT", "''"),
+                col("choices_json", "TEXT", "'[]'"),
+                col("fetched", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("chapters"),
         )
-        db.execSQL("DROP TABLE chapters")
 
-        db.execSQL("DROP TABLE IF EXISTS _mig_blocks")
-        db.execSQL(
-            """
-            CREATE TABLE _mig_blocks AS
-            SELECT book_id, chapter_index, block_index, block_type, original, translation,
-                   text_kind, translated_by, via_backup, manually_edited, image_url, image_caption
-            FROM blocks
-            """.trimIndent(),
+        stageTable(
+            db = db,
+            tempTable = "_mig_blocks",
+            cols = listOf(
+                col("book_id", "TEXT"),
+                col("chapter_index", "INTEGER"),
+                col("block_index", "INTEGER"),
+                col("block_type", "TEXT", "'TEXT'"),
+                col("original", "TEXT", "''"),
+                col("translation", "TEXT", "NULL"),
+                col("text_kind", "TEXT", "'BODY'"),
+                col("translated_by", "TEXT", "NULL"),
+                col("via_backup", "INTEGER", "0"),
+                col("manually_edited", "INTEGER", "0"),
+                col("image_url", "TEXT", "NULL"),
+                col("image_caption", "TEXT", "NULL"),
+            ),
+            sourceCandidates = arrayOf("content_blocks", "blocks"),
         )
-        db.execSQL("DROP TABLE blocks")
 
-        db.execSQL("DROP TABLE IF EXISTS _mig_glossary")
-        db.execSQL(
-            """
-            CREATE TABLE _mig_glossary AS
-            SELECT id, book_id, original, translation, category, gender, note, auto_added
-            FROM glossary
-            """.trimIndent(),
+        stageTable(
+            db = db,
+            tempTable = "_mig_glossary",
+            cols = listOf(
+                col("id", "TEXT"),
+                col("book_id", "TEXT"),
+                col("original", "TEXT", "''"),
+                col("translation", "TEXT", "''"),
+                col("category", "TEXT", "'CHARACTER'"),
+                col("gender", "TEXT", "NULL"),
+                col("note", "TEXT", "''"),
+                col("auto_added", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("glossary"),
         )
-        db.execSQL("DROP TABLE glossary")
 
-        db.execSQL("DROP TABLE IF EXISTS _mig_preread")
-        db.execSQL(
-            """
-            CREATE TABLE _mig_preread AS
-            SELECT book_id, chapter_index, terms_json, worldview_delta, updated_at
-            FROM chapter_preread
-            """.trimIndent(),
+        stageTable(
+            db = db,
+            tempTable = "_mig_preread",
+            cols = listOf(
+                col("book_id", "TEXT"),
+                col("chapter_index", "INTEGER"),
+                col("terms_json", "TEXT", "'[]'"),
+                col("worldview_delta", "TEXT", "''"),
+                col("updated_at", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("pre_read_cache", "chapter_preread"),
         )
-        db.execSQL("DROP TABLE chapter_preread")
 
-        // 第三步：重建主表 books（完全对齐 Room BookEntity DDL + 命名索引）
-        db.execSQL("DROP TABLE IF EXISTS _mig_books")
-        db.execSQL(
-            """
-            CREATE TABLE _mig_books AS
-            SELECT id, title_zh, title_original, author, source_site, source_url, cover_url,
-                   language, status, tags_json, is_private, total_chapters, translated_chapters,
-                   reading_chapter_index, reading_paragraph_index, reading_scroll_offset,
-                   in_shelf, worldview_note, reading_chapter_title, has_fresh_update,
-                   new_chapter_count, last_read_at
-            FROM books
-            """.trimIndent(),
+        // 第二步：暂存并重建主表 books（完全对齐 Room BookEntity DDL + 命名索引）
+        stageTable(
+            db = db,
+            tempTable = "_mig_books",
+            cols = listOf(
+                col("id", "TEXT"),
+                col("title_zh", "TEXT", "NULL"),
+                col("title_original", "TEXT", "''"),
+                col("author", "TEXT", "''"),
+                col("source_site", "TEXT", "''"),
+                col("source_url", "TEXT", "''"),
+                col("cover_url", "TEXT", "NULL"),
+                col("language", "TEXT", "'ENGLISH'"),
+                col("status", "TEXT", "'UNKNOWN'"),
+                col("tags_json", "TEXT", "'[]'"),
+                col("is_private", "INTEGER", "0"),
+                col("total_chapters", "INTEGER", "0"),
+                col("translated_chapters", "INTEGER", "0"),
+                col("reading_chapter_index", "INTEGER", "0"),
+                col("reading_paragraph_index", "INTEGER", "0"),
+                col("reading_scroll_offset", "INTEGER", "0"),
+                col("in_shelf", "INTEGER", "1"),
+                col("worldview_note", "TEXT", "NULL"),
+                col("reading_chapter_title", "TEXT", "NULL"),
+                col("has_fresh_update", "INTEGER", "0"),
+                col("new_chapter_count", "INTEGER", "0"),
+                col("last_read_at", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("books"),
         )
-        db.execSQL("DROP TABLE books")
+
+        // 清理可能残留在旧表名上的同名索引，确保后续 Room 索引建在新表上
+        dropAllManagedIndexes(db)
+
         db.execSQL(
             """
             CREATE TABLE `books` (
@@ -123,7 +185,7 @@ object YiYueRoomMigrations {
                 new_chapter_count, last_read_at
             )
             SELECT id, title_zh, COALESCE(title_original, ''), COALESCE(author, ''),
-                   COALESCE(source_site, ''), COALESCE(source_url, id), cover_url,
+                   COALESCE(source_site, ''), COALESCE(NULLIF(source_url, ''), id), cover_url,
                    COALESCE(language, 'ENGLISH'), COALESCE(status, 'UNKNOWN'), COALESCE(tags_json, '[]'),
                    COALESCE(is_private, 0), COALESCE(total_chapters, 0), COALESCE(translated_chapters, 0),
                    COALESCE(reading_chapter_index, 0), COALESCE(reading_paragraph_index, 0),
@@ -134,9 +196,9 @@ object YiYueRoomMigrations {
             WHERE id IS NOT NULL AND id != ''
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_books")
+        db.execSQL("DROP TABLE IF EXISTS _mig_books")
 
-        // 第四步：按 Room 精确 DDL 重建 4 张子表并回填数据（过滤已失联孤儿行）
+        // 第三步：按 Room 精确 DDL 重建 4 张子表并回填数据（过滤已失联孤儿行）
         db.execSQL(
             """
             CREATE TABLE `chapters` (
@@ -162,7 +224,7 @@ object YiYueRoomMigrations {
             WHERE book_id IN (SELECT id FROM `books`) AND chapter_index IS NOT NULL
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_chapters")
+        db.execSQL("DROP TABLE IF EXISTS _mig_chapters")
 
         db.execSQL(
             """
@@ -199,7 +261,7 @@ object YiYueRoomMigrations {
             WHERE book_id IN (SELECT id FROM `books`) AND chapter_index IS NOT NULL AND block_index IS NOT NULL
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_blocks")
+        db.execSQL("DROP TABLE IF EXISTS _mig_blocks")
 
         db.execSQL(
             """
@@ -228,7 +290,7 @@ object YiYueRoomMigrations {
             WHERE id IS NOT NULL AND id != '' AND book_id IN (SELECT id FROM `books`)
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_glossary")
+        db.execSQL("DROP TABLE IF EXISTS _mig_glossary")
 
         db.execSQL(
             """
@@ -252,27 +314,42 @@ object YiYueRoomMigrations {
             WHERE book_id IN (SELECT id FROM `books`) AND chapter_index IS NOT NULL
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_preread")
+        db.execSQL("DROP TABLE IF EXISTS _mig_preread")
 
-        // 第五步：重建其余 7 张独立表对齐 Room NOT NULL 与命名索引
+        // 第四步：重建其余 7 张独立表对齐 Room NOT NULL 与命名索引
         rebuildStandaloneTables(db)
     }
 
     private fun rebuildStandaloneTables(db: SupportSQLiteDatabase) {
         // tags
-        db.execSQL("DROP TABLE IF EXISTS _mig_tags")
-        db.execSQL("CREATE TABLE _mig_tags AS SELECT name, created_at FROM tags")
-        db.execSQL("DROP TABLE tags")
+        stageTable(
+            db = db,
+            tempTable = "_mig_tags",
+            cols = listOf(
+                col("name", "TEXT"),
+                col("created_at", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("tags"),
+        )
         db.execSQL("CREATE TABLE `tags` (`name` TEXT NOT NULL, `created_at` INTEGER NOT NULL, PRIMARY KEY(`name`))")
         db.execSQL(
             "INSERT OR IGNORE INTO `tags` (name, created_at) SELECT name, COALESCE(created_at, 0) FROM _mig_tags WHERE name IS NOT NULL AND name != ''",
         )
-        db.execSQL("DROP TABLE _mig_tags")
+        db.execSQL("DROP TABLE IF EXISTS _mig_tags")
 
         // site_patches
-        db.execSQL("DROP TABLE IF EXISTS _mig_patches")
-        db.execSQL("CREATE TABLE _mig_patches AS SELECT hostname, rule_json, reason, updated_at, prev_rule_json FROM site_patches")
-        db.execSQL("DROP TABLE site_patches")
+        stageTable(
+            db = db,
+            tempTable = "_mig_patches",
+            cols = listOf(
+                col("hostname", "TEXT"),
+                col("rule_json", "TEXT", "'{}'"),
+                col("reason", "TEXT", "''"),
+                col("updated_at", "INTEGER", "0"),
+                col("prev_rule_json", "TEXT", "NULL"),
+            ),
+            sourceCandidates = arrayOf("site_patches"),
+        )
         db.execSQL(
             """
             CREATE TABLE `site_patches` (
@@ -293,12 +370,21 @@ object YiYueRoomMigrations {
             WHERE hostname IS NOT NULL AND hostname != ''
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_patches")
+        db.execSQL("DROP TABLE IF EXISTS _mig_patches")
 
         // bookmarks
-        db.execSQL("DROP TABLE IF EXISTS _mig_bookmarks")
-        db.execSQL("CREATE TABLE _mig_bookmarks AS SELECT id, title, url, created_at FROM bookmarks")
-        db.execSQL("DROP TABLE bookmarks")
+        stageTable(
+            db = db,
+            tempTable = "_mig_bookmarks",
+            cols = listOf(
+                col("id", "TEXT"),
+                col("title", "TEXT", "''"),
+                col("url", "TEXT", "''"),
+                col("created_at", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("bookmarks"),
+        )
+        db.execSQL("DROP INDEX IF EXISTS `idx_bookmarks_url`")
         db.execSQL(
             """
             CREATE TABLE `bookmarks` (
@@ -314,24 +400,45 @@ object YiYueRoomMigrations {
         db.execSQL(
             """
             INSERT OR IGNORE INTO `bookmarks` (id, title, url, created_at)
-            SELECT id, COALESCE(title, ''), COALESCE(url, id), COALESCE(created_at, 0)
+            SELECT id, COALESCE(title, ''), COALESCE(NULLIF(url, ''), id), COALESCE(created_at, 0)
             FROM _mig_bookmarks
             WHERE id IS NOT NULL AND id != ''
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_bookmarks")
+        db.execSQL("DROP TABLE IF EXISTS _mig_bookmarks")
 
         // batch_jobs
-        db.execSQL("DROP TABLE IF EXISTS _mig_batch")
-        db.execSQL(
-            """
-            CREATE TABLE _mig_batch AS
-            SELECT id, book_id, book_title, indices_json, skip_translated, total_chapters,
-                   done_chapters, failed_chapters, next_pos, current_chapter_title, status, started_at
-            FROM batch_jobs
-            """.trimIndent(),
+        val nextPosCol = MigCol(name = "next_pos", sqlType = "INTEGER") { existing ->
+            val hasNext = "next_pos" in existing
+            val hasDoneAndFailed = "done_chapters" in existing && "failed_chapters" in existing
+            when {
+                hasNext && hasDoneAndFailed ->
+                    "CASE WHEN COALESCE(`next_pos`, 0) = 0 AND (COALESCE(`done_chapters`, 0) + COALESCE(`failed_chapters`, 0)) > 0 THEN COALESCE(`done_chapters`, 0) + COALESCE(`failed_chapters`, 0) ELSE COALESCE(`next_pos`, 0) END"
+                hasNext -> "COALESCE(`next_pos`, 0)"
+                hasDoneAndFailed -> "COALESCE(`done_chapters`, 0) + COALESCE(`failed_chapters`, 0)"
+                else -> "0"
+            }
+        }
+        stageTable(
+            db = db,
+            tempTable = "_mig_batch",
+            cols = listOf(
+                col("id", "TEXT"),
+                col("book_id", "TEXT", "''"),
+                col("book_title", "TEXT", "''"),
+                col("indices_json", "TEXT", "'[]'"),
+                col("skip_translated", "INTEGER", "1"),
+                col("total_chapters", "INTEGER", "0"),
+                col("done_chapters", "INTEGER", "0"),
+                col("failed_chapters", "INTEGER", "0"),
+                nextPosCol,
+                col("current_chapter_title", "TEXT", "NULL"),
+                col("status", "TEXT", "'PAUSED'"),
+                col("started_at", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("batch_jobs"),
         )
-        db.execSQL("DROP TABLE batch_jobs")
+        db.execSQL("DROP INDEX IF EXISTS `idx_batch_book`")
         db.execSQL(
             """
             CREATE TABLE `batch_jobs` (
@@ -366,14 +473,23 @@ object YiYueRoomMigrations {
             WHERE id IS NOT NULL AND id != ''
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_batch")
+        db.execSQL("DROP TABLE IF EXISTS _mig_batch")
 
-        // usage_stats
-        db.execSQL("DROP TABLE IF EXISTS _mig_usage")
-        db.execSQL(
-            "CREATE TABLE _mig_usage AS SELECT book_id, book_title, source_chars, translated_chars, input_tokens, output_tokens, cost_cny FROM usage_stats",
+        // usage_stats（历史表名：usage_ledger）
+        stageTable(
+            db = db,
+            tempTable = "_mig_usage",
+            cols = listOf(
+                col("book_id", "TEXT"),
+                col("book_title", "TEXT", "''"),
+                col("source_chars", "INTEGER", "0"),
+                col("translated_chars", "INTEGER", "0"),
+                col("input_tokens", "INTEGER", "0"),
+                col("output_tokens", "INTEGER", "0"),
+                col("cost_cny", "REAL", "0.0"),
+            ),
+            sourceCandidates = arrayOf("usage_ledger", "usage_stats"),
         )
-        db.execSQL("DROP TABLE usage_stats")
         db.execSQL(
             """
             CREATE TABLE `usage_stats` (
@@ -397,14 +513,24 @@ object YiYueRoomMigrations {
             WHERE book_id IS NOT NULL AND book_id != ''
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_usage")
+        db.execSQL("DROP TABLE IF EXISTS _mig_usage")
 
-        // web_inline_cache
-        db.execSQL("DROP TABLE IF EXISTS _mig_web_cache")
-        db.execSQL(
-            "CREATE TABLE _mig_web_cache AS SELECT url_key, orig_hash, original, translation, model_name, via_backup, updated_at FROM web_inline_cache",
+        // web_inline_cache（历史表名：web_trans_cache）
+        stageTable(
+            db = db,
+            tempTable = "_mig_web_cache",
+            cols = listOf(
+                col("url_key", "TEXT"),
+                col("orig_hash", "TEXT"),
+                col("original", "TEXT", "''"),
+                col("translation", "TEXT", "''"),
+                col("model_name", "TEXT", "NULL"),
+                col("via_backup", "INTEGER", "0"),
+                col("updated_at", "INTEGER", "0"),
+            ),
+            sourceCandidates = arrayOf("web_trans_cache", "web_inline_cache"),
         )
-        db.execSQL("DROP TABLE web_inline_cache")
+        db.execSQL("DROP INDEX IF EXISTS `idx_web_cache_ts`")
         db.execSQL(
             """
             CREATE TABLE `web_inline_cache` (
@@ -429,84 +555,104 @@ object YiYueRoomMigrations {
             WHERE url_key IS NOT NULL AND orig_hash IS NOT NULL
             """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_web_cache")
+        db.execSQL("DROP TABLE IF EXISTS _mig_web_cache")
 
-        // app_meta
-        db.execSQL("DROP TABLE IF EXISTS _mig_meta")
-        db.execSQL("CREATE TABLE _mig_meta AS SELECT meta_key, meta_val FROM app_meta")
-        db.execSQL("DROP TABLE app_meta")
+        // app_meta（保留全部元数据并将历史键 usage_since_ms 同步为 usage_since_millis）
+        stageTable(
+            db = db,
+            tempTable = "_mig_meta",
+            cols = listOf(
+                col("meta_key", "TEXT"),
+                col("meta_val", "TEXT", "''"),
+            ),
+            sourceCandidates = arrayOf("app_meta"),
+        )
         db.execSQL("CREATE TABLE `app_meta` (`meta_key` TEXT NOT NULL, `meta_val` TEXT NOT NULL, PRIMARY KEY(`meta_key`))")
         db.execSQL(
-            "INSERT OR IGNORE INTO `app_meta` (meta_key, meta_val) SELECT meta_key, COALESCE(meta_val, '') FROM _mig_meta WHERE meta_key IS NOT NULL AND meta_key != ''",
+            """
+            INSERT OR IGNORE INTO `app_meta` (meta_key, meta_val)
+            SELECT meta_key, COALESCE(meta_val, '')
+            FROM _mig_meta
+            WHERE meta_key IS NOT NULL AND meta_key != ''
+            """.trimIndent(),
         )
-        db.execSQL("DROP TABLE _mig_meta")
+        db.execSQL(
+            """
+            INSERT OR IGNORE INTO `app_meta` (meta_key, meta_val)
+            SELECT 'usage_since_millis', COALESCE(meta_val, '')
+            FROM _mig_meta
+            WHERE meta_key = 'usage_since_ms' AND meta_val IS NOT NULL AND meta_val != ''
+            """.trimIndent(),
+        )
+        db.execSQL("DROP TABLE IF EXISTS _mig_meta")
     }
 
-    /**
-     * 无条件补齐历史上 v1 ~ v8 可能缺失的任意表与可选列，
-     * 即使某旧库曾跨版本不完整升级，也不会在后续 SELECT 暂存阶段出现 no such table / no such column。
-     */
-    private fun ensureLegacyV8Baseline(db: SupportSQLiteDatabase, @Suppress("UNUSED_PARAMETER") oldVersion: Int) {
-        addColumnIfMissing(db, "books", "reading_scroll_offset", "ALTER TABLE books ADD COLUMN reading_scroll_offset INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(db, "books", "in_shelf", "ALTER TABLE books ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1")
-        addColumnIfMissing(db, "books", "worldview_note", "ALTER TABLE books ADD COLUMN worldview_note TEXT")
-        addColumnIfMissing(db, "books", "reading_chapter_title", "ALTER TABLE books ADD COLUMN reading_chapter_title TEXT")
-        addColumnIfMissing(db, "books", "has_fresh_update", "ALTER TABLE books ADD COLUMN has_fresh_update INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(db, "books", "new_chapter_count", "ALTER TABLE books ADD COLUMN new_chapter_count INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(db, "batch_jobs", "next_pos", "ALTER TABLE batch_jobs ADD COLUMN next_pos INTEGER NOT NULL DEFAULT 0")
-        runCatching {
-            db.execSQL("UPDATE batch_jobs SET next_pos = done_chapters + failed_chapters WHERE next_pos = 0 AND (done_chapters + failed_chapters) > 0")
+    private fun stageTable(
+        db: SupportSQLiteDatabase,
+        tempTable: String,
+        cols: List<MigCol>,
+        vararg sourceCandidates: String,
+    ) {
+        db.execSQL("DROP TABLE IF EXISTS `$tempTable`")
+        val colDefs = cols.joinToString(", ") { "`${it.name}` ${it.sqlType}" }
+        db.execSQL("CREATE TABLE `$tempTable` ($colDefs)")
+
+        val colNames = cols.joinToString(", ") { "`${it.name}`" }
+        for (src in sourceCandidates) {
+            if (!tableExists(db, src)) continue
+            val existingCols = getTableColumns(db, src)
+            if (existingCols.isNotEmpty()) {
+                val selectExprs = cols.joinToString(", ") { it.selectExpr(existingCols) }
+                db.execSQL("INSERT INTO `$tempTable` ($colNames) SELECT $selectExprs FROM `$src`")
+            }
+            db.execSQL("DROP TABLE IF EXISTS `$src`")
         }
-        addColumnIfMissing(db, "site_patches", "prev_rule_json", "ALTER TABLE site_patches ADD COLUMN prev_rule_json TEXT")
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS web_inline_cache (
-                url_key TEXT NOT NULL,
-                orig_hash TEXT NOT NULL,
-                original TEXT NOT NULL,
-                translation TEXT NOT NULL,
-                model_name TEXT,
-                via_backup INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (url_key, orig_hash)
-            )
-            """.trimIndent(),
-        )
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS chapter_preread (
-                book_id TEXT NOT NULL,
-                chapter_index INTEGER NOT NULL,
-                terms_json TEXT NOT NULL,
-                worldview_delta TEXT NOT NULL DEFAULT '',
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (book_id, chapter_index)
-            )
-            """.trimIndent(),
-        )
-        db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (meta_key TEXT PRIMARY KEY, meta_val TEXT NOT NULL)")
     }
 
-    private fun addColumnIfMissing(db: SupportSQLiteDatabase, table: String, column: String, alterSql: String) {
-        var exists = false
+    private fun dropAllManagedIndexes(db: SupportSQLiteDatabase) {
+        listOf(
+            "idx_books_source_url",
+            "idx_books_shelf_read",
+            "idx_chapters_url",
+            "idx_blocks_book_ch",
+            "idx_glossary_book",
+            "idx_glossary_book_orig",
+            "idx_bookmarks_url",
+            "idx_batch_book",
+            "idx_web_cache_ts",
+        ).forEach { idx ->
+            db.execSQL("DROP INDEX IF EXISTS `$idx`")
+        }
+    }
+
+    private fun tableExists(db: SupportSQLiteDatabase, tableName: String): Boolean {
+        return runCatching {
+            db.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+                arrayOf(tableName),
+            ).use { c -> c.moveToFirst() }
+        }.onFailure { err ->
+            YiYueCrashLogger.logWarning("YiYueRoomMigrations", "检测旧表 $tableName 失败", err)
+        }.getOrDefault(false)
+    }
+
+    private fun getTableColumns(db: SupportSQLiteDatabase, tableName: String): Set<String> {
+        val out = linkedSetOf<String>()
         runCatching {
-            db.query("PRAGMA table_info($table)").use { c ->
+            db.query("PRAGMA table_info(`$tableName`)").use { c ->
                 val nameIdx = c.getColumnIndex("name")
                 while (c.moveToNext()) {
-                    val colName = if (nameIdx >= 0) c.getString(nameIdx) else c.getString(1)
-                    if (colName == column) {
-                        exists = true
-                        break
+                    val colName = (if (nameIdx >= 0) c.getString(nameIdx) else c.getString(1))
+                        ?.trim()
+                        ?.lowercase(Locale.ROOT)
+                    if (!colName.isNullOrEmpty()) {
+                        out.add(colName)
                     }
                 }
             }
         }.onFailure { err ->
-            YiYueCrashLogger.logWarning("YiYueRoomMigrations", "检查旧表列 $table.$column 失败", err)
+            YiYueCrashLogger.logWarning("YiYueRoomMigrations", "读取旧表 $tableName 列结构失败", err)
         }
-        if (!exists) {
-            runCatching { db.execSQL(alterSql) }.onFailure { err ->
-                YiYueCrashLogger.logWarning("YiYueRoomMigrations", "补齐旧表列 $table.$column 失败", err)
-            }
-        }
+        return out
     }
 }
