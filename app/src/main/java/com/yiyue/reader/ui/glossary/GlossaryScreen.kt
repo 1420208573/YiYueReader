@@ -103,8 +103,10 @@ fun GlossaryScreen(
     }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val book by AppContainer.bookshelf.observeBook(bookId).collectAsStateWithLifecycle(initialValue = null)
-    val entries by AppContainer.glossary.observeEntries(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val bookFlow = remember(bookId) { AppContainer.bookshelf.observeBook(bookId) }
+    val entriesFlow = remember(bookId) { AppContainer.glossary.observeEntries(bookId) }
+    val book by bookFlow.collectAsStateWithLifecycle(initialValue = null)
+    val entries by entriesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val currentChapterIndex = (book?.readingChapterIndex ?: 0).coerceAtLeast(0)
     val chapterTermsFlow = remember(bookId, currentChapterIndex) {
         AppContainer.glossary.observeChapterTerms(bookId, currentChapterIndex)

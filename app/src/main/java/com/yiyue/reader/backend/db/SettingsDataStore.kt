@@ -28,7 +28,7 @@ import com.yiyue.reader.domain.model.ReadingPrefs
 import com.yiyue.reader.domain.model.TranslationPrefs
 import com.yiyue.reader.domain.model.TranslationStyle
 import com.yiyue.reader.domain.model.WebDavPrefs
-import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,12 +52,9 @@ class SettingsDataStore(
     suspend fun readSettings(secrets: StoredSecrets): AppSettings {
         val prefs = dataStore.data
             .catch { err ->
-                if (err is IOException) {
-                    YiYueCrashLogger.logWarning("SettingsDataStore", "读取 DataStore 失败，回退默认配置", err)
-                    emit(emptyPreferences())
-                } else {
-                    throw err
-                }
+                if (err is CancellationException) throw err
+                YiYueCrashLogger.logWarning("SettingsDataStore", "读取 DataStore 失败，回退默认配置", err)
+                emit(emptyPreferences())
             }
             .first()
         return prefs.toAppSettings(secrets)
@@ -66,12 +63,9 @@ class SettingsDataStore(
     fun observeSettings(secretsProvider: () -> StoredSecrets): Flow<AppSettings> =
         dataStore.data
             .catch { err ->
-                if (err is IOException) {
-                    YiYueCrashLogger.logWarning("SettingsDataStore", "监听 DataStore 失败，回退默认配置", err)
-                    emit(emptyPreferences())
-                } else {
-                    throw err
-                }
+                if (err is CancellationException) throw err
+                YiYueCrashLogger.logWarning("SettingsDataStore", "监听 DataStore 失败，回退默认配置", err)
+                emit(emptyPreferences())
             }
             .map { prefs -> prefs.toAppSettings(secretsProvider()) }
 

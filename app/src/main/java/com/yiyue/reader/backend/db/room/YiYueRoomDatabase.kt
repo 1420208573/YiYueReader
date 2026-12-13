@@ -5,7 +5,6 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
-import com.yiyue.reader.backend.net.YiYueCrashLogger
 
 /**
  * 《译阅》AndroidX Room 数据库定义（v9）：
@@ -48,6 +47,7 @@ abstract class YiYueRoomDatabase : RoomDatabase() {
             )
                 .addMigrations(*YiYueRoomMigrations.ALL)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                .allowMainThreadQueries()
                 .addCallback(
                     object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
@@ -59,16 +59,6 @@ abstract class YiYueRoomDatabase : RoomDatabase() {
                                     "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?, ?)",
                                     arrayOf<Any>(tag, now + idx),
                                 )
-                            }
-                        }
-
-                        override fun onOpen(db: SupportSQLiteDatabase) {
-                            super.onOpen(db)
-                            runCatching {
-                                db.execSQL("PRAGMA foreign_keys = ON")
-                                db.query("PRAGMA busy_timeout = 5000").use { it.moveToFirst() }
-                            }.onFailure { err ->
-                                YiYueCrashLogger.logWarning("YiYueRoomDatabase", "配置 SQLite PRAGMA 失败", err)
                             }
                         }
                     },

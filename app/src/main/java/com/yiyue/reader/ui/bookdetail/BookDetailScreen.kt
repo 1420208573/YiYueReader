@@ -112,8 +112,10 @@ fun BookDetailScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val chapterListState = rememberLazyListState()
 
-    val book by AppContainer.bookshelf.observeBook(bookId).collectAsStateWithLifecycle(initialValue = null)
-    val chapters by AppContainer.bookshelf.observeChapters(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val bookFlow = remember(bookId) { AppContainer.bookshelf.observeBook(bookId) }
+    val chaptersFlow = remember(bookId) { AppContainer.bookshelf.observeChapters(bookId) }
+    val book by bookFlow.collectAsStateWithLifecycle(initialValue = null)
+    val chapters by chaptersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var showExportDialog by rememberSaveable(bookId) { mutableStateOf(false) }
     var showRenameDialog by rememberSaveable(bookId) { mutableStateOf(false) }

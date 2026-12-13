@@ -111,8 +111,8 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE UNIQUE INDEX `idx_books_source_url` ON `books` (`source_url`)")
-        db.execSQL("CREATE INDEX `idx_books_shelf_read` ON `books` (`in_shelf`, `is_private`, `last_read_at` DESC)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `idx_books_source_url` ON `books` (`source_url`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_books_shelf_read` ON `books` (`in_shelf` ASC, `is_private` ASC, `last_read_at` DESC)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `books` (
@@ -152,14 +152,14 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX `idx_chapters_url` ON `chapters` (`url`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_chapters_url` ON `chapters` (`url`)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `chapters` (book_id, chapter_index, title_original, title_zh, url, choices_json, fetched)
             SELECT book_id, chapter_index, COALESCE(title_original, ''), title_zh,
                    COALESCE(url, ''), COALESCE(choices_json, '[]'), COALESCE(fetched, 0)
             FROM _mig_chapters
-            WHERE book_id IN (SELECT id FROM `books`)
+            WHERE book_id IN (SELECT id FROM `books`) AND chapter_index IS NOT NULL
             """.trimIndent(),
         )
         db.execSQL("DROP TABLE _mig_chapters")
@@ -184,7 +184,7 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX `idx_blocks_book_ch` ON `blocks` (`book_id`, `chapter_index`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_blocks_book_ch` ON `blocks` (`book_id`, `chapter_index`)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `blocks` (
@@ -196,7 +196,7 @@ object YiYueRoomMigrations {
                    translated_by, COALESCE(via_backup, 0), COALESCE(manually_edited, 0),
                    image_url, image_caption
             FROM _mig_blocks
-            WHERE book_id IN (SELECT id FROM `books`)
+            WHERE book_id IN (SELECT id FROM `books`) AND chapter_index IS NOT NULL AND block_index IS NOT NULL
             """.trimIndent(),
         )
         db.execSQL("DROP TABLE _mig_blocks")
@@ -217,8 +217,8 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX `idx_glossary_book` ON `glossary` (`book_id`)")
-        db.execSQL("CREATE INDEX `idx_glossary_book_orig` ON `glossary` (`book_id`, `original`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_glossary_book` ON `glossary` (`book_id`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_glossary_book_orig` ON `glossary` (`book_id`, `original`)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `glossary` (id, book_id, original, translation, category, gender, note, auto_added)
@@ -249,7 +249,7 @@ object YiYueRoomMigrations {
             SELECT book_id, chapter_index, COALESCE(terms_json, '[]'),
                    COALESCE(worldview_delta, ''), COALESCE(updated_at, 0)
             FROM _mig_preread
-            WHERE book_id IN (SELECT id FROM `books`)
+            WHERE book_id IN (SELECT id FROM `books`) AND chapter_index IS NOT NULL
             """.trimIndent(),
         )
         db.execSQL("DROP TABLE _mig_preread")
@@ -310,7 +310,7 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE UNIQUE INDEX `idx_bookmarks_url` ON `bookmarks` (`url`)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `idx_bookmarks_url` ON `bookmarks` (`url`)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `bookmarks` (id, title, url, created_at)
@@ -351,7 +351,7 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX `idx_batch_book` ON `batch_jobs` (`book_id`, `started_at` DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_batch_book` ON `batch_jobs` (`book_id` ASC, `started_at` DESC)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `batch_jobs` (
@@ -419,7 +419,7 @@ object YiYueRoomMigrations {
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX `idx_web_cache_ts` ON `web_inline_cache` (`updated_at`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_web_cache_ts` ON `web_inline_cache` (`updated_at`)")
         db.execSQL(
             """
             INSERT OR IGNORE INTO `web_inline_cache` (url_key, orig_hash, original, translation, model_name, via_backup, updated_at)
@@ -442,52 +442,49 @@ object YiYueRoomMigrations {
         db.execSQL("DROP TABLE _mig_meta")
     }
 
-    private fun ensureLegacyV8Baseline(db: SupportSQLiteDatabase, oldVersion: Int) {
-        if (oldVersion < 2) {
-            addColumnIfMissing(db, "books", "reading_scroll_offset", "ALTER TABLE books ADD COLUMN reading_scroll_offset INTEGER NOT NULL DEFAULT 0")
-            addColumnIfMissing(db, "books", "in_shelf", "ALTER TABLE books ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1")
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS web_inline_cache (
-                    url_key TEXT NOT NULL,
-                    orig_hash TEXT NOT NULL,
-                    original TEXT NOT NULL,
-                    translation TEXT NOT NULL,
-                    model_name TEXT,
-                    via_backup INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (url_key, orig_hash)
-                )
-                """.trimIndent(),
+    /**
+     * 无条件补齐历史上 v1 ~ v8 可能缺失的任意表与可选列，
+     * 即使某旧库曾跨版本不完整升级，也不会在后续 SELECT 暂存阶段出现 no such table / no such column。
+     */
+    private fun ensureLegacyV8Baseline(db: SupportSQLiteDatabase, @Suppress("UNUSED_PARAMETER") oldVersion: Int) {
+        addColumnIfMissing(db, "books", "reading_scroll_offset", "ALTER TABLE books ADD COLUMN reading_scroll_offset INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, "books", "in_shelf", "ALTER TABLE books ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1")
+        addColumnIfMissing(db, "books", "worldview_note", "ALTER TABLE books ADD COLUMN worldview_note TEXT")
+        addColumnIfMissing(db, "books", "reading_chapter_title", "ALTER TABLE books ADD COLUMN reading_chapter_title TEXT")
+        addColumnIfMissing(db, "books", "has_fresh_update", "ALTER TABLE books ADD COLUMN has_fresh_update INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, "books", "new_chapter_count", "ALTER TABLE books ADD COLUMN new_chapter_count INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, "batch_jobs", "next_pos", "ALTER TABLE batch_jobs ADD COLUMN next_pos INTEGER NOT NULL DEFAULT 0")
+        runCatching {
+            db.execSQL("UPDATE batch_jobs SET next_pos = done_chapters + failed_chapters WHERE next_pos = 0 AND (done_chapters + failed_chapters) > 0")
+        }
+        addColumnIfMissing(db, "site_patches", "prev_rule_json", "ALTER TABLE site_patches ADD COLUMN prev_rule_json TEXT")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS web_inline_cache (
+                url_key TEXT NOT NULL,
+                orig_hash TEXT NOT NULL,
+                original TEXT NOT NULL,
+                translation TEXT NOT NULL,
+                model_name TEXT,
+                via_backup INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (url_key, orig_hash)
             )
-        }
-        if (oldVersion < 4) {
-            addColumnIfMissing(db, "books", "worldview_note", "ALTER TABLE books ADD COLUMN worldview_note TEXT")
-        }
-        if (oldVersion < 5) {
-            addColumnIfMissing(db, "batch_jobs", "next_pos", "ALTER TABLE batch_jobs ADD COLUMN next_pos INTEGER NOT NULL DEFAULT 0")
-            db.execSQL("UPDATE batch_jobs SET next_pos = done_chapters + failed_chapters WHERE next_pos = 0")
-        }
-        if (oldVersion < 6) {
-            addColumnIfMissing(db, "site_patches", "prev_rule_json", "ALTER TABLE site_patches ADD COLUMN prev_rule_json TEXT")
-        }
-        if (oldVersion < 7) {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS chapter_preread (
-                    book_id TEXT NOT NULL,
-                    chapter_index INTEGER NOT NULL,
-                    terms_json TEXT NOT NULL,
-                    worldview_delta TEXT NOT NULL DEFAULT '',
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (book_id, chapter_index)
-                )
-                """.trimIndent(),
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS chapter_preread (
+                book_id TEXT NOT NULL,
+                chapter_index INTEGER NOT NULL,
+                terms_json TEXT NOT NULL,
+                worldview_delta TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (book_id, chapter_index)
             )
-        }
-        if (oldVersion < 8) {
-            db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (meta_key TEXT PRIMARY KEY, meta_val TEXT NOT NULL)")
-        }
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (meta_key TEXT PRIMARY KEY, meta_val TEXT NOT NULL)")
     }
 
     private fun addColumnIfMissing(db: SupportSQLiteDatabase, table: String, column: String, alterSql: String) {

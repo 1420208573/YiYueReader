@@ -195,7 +195,8 @@ fun BrowserScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
-    val bookmarks by AppContainer.bookmarks.observeBookmarks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val bookmarksFlow = remember { AppContainer.bookmarks.observeBookmarks() }
+    val bookmarks by bookmarksFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var showAddBookmarkDialog by remember { mutableStateOf(false) }
     var showAiRepairDialog by remember { mutableStateOf(false) }

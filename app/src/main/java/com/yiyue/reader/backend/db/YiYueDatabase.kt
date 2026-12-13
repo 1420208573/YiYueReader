@@ -20,6 +20,8 @@ import com.yiyue.reader.backend.db.room.UsageStatsEntity
 import com.yiyue.reader.backend.db.room.WebInlineCacheEntity
 import com.yiyue.reader.backend.db.room.YiYueRoomDatabase
 import com.yiyue.reader.backend.extractor.SiteRules
+import com.yiyue.reader.backend.net.YiYueCrashLogger
+import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.model.BatchJob
 import com.yiyue.reader.domain.model.BatchStatus
 import com.yiyue.reader.domain.model.Book
@@ -43,13 +45,19 @@ import com.yiyue.reader.domain.model.UsageStats
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.shareIn
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -111,6 +119,25 @@ class YiYueDatabase(
     private val safeRenameStore = SafeRenameStore(roomDb)
     private val webCacheWriteCounter = AtomicInteger(0)
 
+    /**
+     * 全局共享的单例 Room 表变更广播流：
+     * 避免每个 Compose 订阅或界面重组反复注册/销毁 SQLite TEMP TRIGGER，消除并发启动与快速取消时的 Room 2.8 竞态。
+     */
+    private val sharedTableInvalidations: SharedFlow<Set<String>> by lazy {
+        roomDb.invalidationTracker
+            .createFlow(*ALL_OBSERVED_TABLES, emitInitialState = true)
+            .catch { err ->
+                if (err is CancellationException) throw err
+                YiYueCrashLogger.logWarning("YiYueDatabase", "Room 表变更监听异常", err)
+            }
+            .flowOn(Dispatchers.IO)
+            .shareIn(
+                scope = AppContainer.appScope,
+                started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 1_500L),
+                replay = 0,
+            )
+    }
+
     companion object {
         const val DB_NAME = YiYueRoomDatabase.DB_NAME
         const val DB_VERSION = 9
@@ -127,6 +154,21 @@ class YiYueDatabase(
         const val T_WEB_CACHE = "web_inline_cache"
         const val T_PREREAD = "chapter_preread"
         const val T_META = "app_meta"
+
+        private val ALL_OBSERVED_TABLES = arrayOf(
+            T_BOOKS,
+            T_CHAPTERS,
+            T_BLOCKS,
+            T_TAGS,
+            T_GLOSSARY,
+            T_PATCHES,
+            T_BOOKMARKS,
+            T_BATCH,
+            T_USAGE,
+            T_WEB_CACHE,
+            T_PREREAD,
+            T_META,
+        )
 
         const val WEB_INLINE_USAGE_ID = "__web_inline__"
         private const val PRIVATE_BOOK_USAGE_TITLE = "私密书架藏书（已隐身）"
@@ -217,31 +259,31 @@ class YiYueDatabase(
     }
 
     /**
-     * 基于 Room InvalidationTracker 的响应式数据流：
-     * 自动监听目标表写入（含章节级术语 / 账单起始时间对应的 app_meta），在 IO 线程重算并去重推送。
+     * 基于单一共享 Room InvalidationTracker 广播流的响应式数据查询：
+     * - 首次订阅立即在 IO 线程返回首屏数据，不被触发器同步阻塞；
+     * - 后续仅监听目标表（含章节级术语 / 账单起始时间对应的 app_meta）变更，防抖去重推送。
      */
     fun <T> observe(
         vararg tables: String,
         debounceMs: Long = 0L,
         query: (YiYueDatabase) -> T,
     ): Flow<T> {
-        val watchTables = buildSet {
+        val watchSet = buildSet {
             addAll(tables)
             if (T_GLOSSARY in tables || T_USAGE in tables) {
                 add(T_META)
             }
-        }.toTypedArray()
+        }
         return flow {
-            var isFirst = true
-            roomDb.invalidationTracker
-                .createFlow(*watchTables, emitInitialState = true)
+            emit(query(this@YiYueDatabase))
+            sharedTableInvalidations
+                .filter { changed -> changed.any { it in watchSet } }
                 .conflate()
                 .collect {
-                    emit(query(this@YiYueDatabase))
-                    if (!isFirst && debounceMs > 0L) {
+                    if (debounceMs > 0L) {
                         delay(debounceMs)
                     }
-                    isFirst = false
+                    emit(query(this@YiYueDatabase))
                 }
         }
             .distinctUntilChanged()

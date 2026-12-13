@@ -95,12 +95,16 @@ fun SettingsScreen() {
 
     val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
     val isUsingFallbackKeyStorage by AppContainer.settings.isUsingFallbackKeyStorage.collectAsStateWithLifecycle()
-    val allBooks by AppContainer.bookshelf.observeBooks().collectAsStateWithLifecycle(initialValue = emptyList())
-    val jobs by AppContainer.batch.observeJobs().collectAsStateWithLifecycle(initialValue = emptyList())
-    val usage by AppContainer.settings.observeUsage().collectAsStateWithLifecycle(
+    val booksFlow = remember { AppContainer.bookshelf.observeBooks() }
+    val jobsFlow = remember { AppContainer.batch.observeJobs() }
+    val usageFlow = remember { AppContainer.settings.observeUsage() }
+    val cacheStatsFlow = remember { AppContainer.settings.observeCacheStats() }
+    val allBooks by booksFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val jobs by jobsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val usage by usageFlow.collectAsStateWithLifecycle(
         initialValue = UsageStats(0, 0, 0, 0, 0.0, emptyList(), 0L),
     )
-    val cacheStats by AppContainer.settings.observeCacheStats().collectAsStateWithLifecycle(initialValue = CacheStats())
+    val cacheStats by cacheStatsFlow.collectAsStateWithLifecycle(initialValue = CacheStats())
 
     var lastCrashLog by remember { mutableStateOf<String?>(null) }
 

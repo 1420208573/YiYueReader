@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -303,7 +304,8 @@ fun YiYueRoot(
 
 @Composable
 private fun SettingsNavIcon() {
-    val jobs by AppContainer.batch.observeJobs().collectAsStateWithLifecycle(initialValue = emptyList())
+    val jobsFlow = remember { AppContainer.batch.observeJobs() }
+    val jobs by jobsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val activeJobCount = jobs.count { it.status == BatchStatus.RUNNING || it.status == BatchStatus.QUEUED }
     if (activeJobCount > 0) {
         BadgedBox(badge = { Badge { Text("$activeJobCount") } }) {

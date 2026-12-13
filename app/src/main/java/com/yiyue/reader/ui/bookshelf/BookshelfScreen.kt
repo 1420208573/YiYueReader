@@ -119,8 +119,10 @@ fun BookshelfScreen(
 
     val settings by AppContainer.settings.settings.collectAsStateWithLifecycle()
     val isGridMode = settings.reading.bookshelfGrid
-    val allBooks by AppContainer.bookshelf.observeBooks().collectAsStateWithLifecycle(initialValue = emptyList())
-    val allTags by AppContainer.bookshelf.observeTags().collectAsStateWithLifecycle(initialValue = emptyList())
+    val booksFlow = remember { AppContainer.bookshelf.observeBooks() }
+    val tagsFlow = remember { AppContainer.bookshelf.observeTags() }
+    val allBooks by booksFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val allTags by tagsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var isSecondFloorOpen by remember { mutableStateOf(false) }
     var selectedTag by remember { mutableStateOf<String?>(null) }

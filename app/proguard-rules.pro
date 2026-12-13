@@ -17,9 +17,20 @@
     public <init>(...);
 }
 
-# Room 数据库实现类在 R8 Full Mode 下显式保留（Room 通过反射实例化 *_Impl）
+# Room 与 WorkManager 内部数据库及 InputMerger 在 R8 Full Mode 下显式保留（通过反射实例化 *_Impl）
 -keep class * extends androidx.room.RoomDatabase { *; }
 -keep class com.yiyue.reader.backend.db.room.**_Impl { *; }
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class * extends androidx.work.InputMerger {
+    public <init>();
+}
+
+# Preferences DataStore 及其内置 Protobuf-Lite 消息类（防止 R8 Full Mode 破坏反射 schema 解析）
+-keep class androidx.datastore.preferences.** { *; }
+-keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite {
+    <fields>;
+    <methods>;
+}
 
 # 领域模型仅保留枚举（枚举 name / valueOf() 被 SQLite 与 JSON 持久化读写），普通数据类全面放开给 R8 Full Mode 优化合并
 -keep enum com.yiyue.reader.domain.model.** { *; }
