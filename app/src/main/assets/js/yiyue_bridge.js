@@ -330,13 +330,16 @@
       if (m) return u.origin + m[1];
       m = p.match(/^(.+?)\/(?:(?:ch(?:ap(?:ter)?)?|part|pt|ep(?:isode)?|vol(?:ume)?|sec(?:tion)?)[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$/i);
       if (m) return u.origin + m[1];
-      m = p.match(/^(.+\/([^/]+))\/([^/]+?)[-_]?\d+(?:[-_]\d+)?\.html?$/i);
+      m = p.match(/^(.+\/([^/]+)|\/([^/]+))\/([^/]+?)[-_]?\d+(?:[-_]\d+)?\.html?$/i);
       if (m) {
-        var normDir = m[2].toLowerCase().replace(/[^a-z0-9]/g, '');
-        var normStem = m[3].toLowerCase().replace(/[^a-z0-9]/g, '');
+        var dirPath = m[1];
+        var parentDir = m[2] || m[3] || '';
+        var fileStem = m[4] || '';
+        var normDir = parentDir.toLowerCase().replace(/[^a-z0-9]/g, '');
+        var normStem = fileStem.toLowerCase().replace(/[^a-z0-9]/g, '');
         if (normDir.length >= 3 && normStem.length >= 3 &&
             (normStem === normDir || normStem.indexOf(normDir) === 0 || normDir.indexOf(normStem) === 0)) {
-          return u.origin + m[1];
+          return u.origin + dirPath;
         }
       }
       return u.origin + p;

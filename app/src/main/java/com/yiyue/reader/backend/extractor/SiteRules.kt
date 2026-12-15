@@ -398,7 +398,7 @@ object SiteRules {
         RegexOption.IGNORE_CASE,
     )
     private val dirSlugChapterHtmlRegex = Regex(
-        """^(.+/([^/]+))/([^/]+?)[-_]?\d+(?:[-_]\d+)?\.html?$""",
+        """^(.*/([^/]+))/([^/]+?)[-_]?\d+(?:[-_]\d+)?\.html?$""",
         RegexOption.IGNORE_CASE,
     )
     private val mcstoriesReservedDirs = setOf(
