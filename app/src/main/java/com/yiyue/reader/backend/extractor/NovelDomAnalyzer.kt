@@ -435,11 +435,13 @@ internal object NovelDomAnalyzer {
         val storyKey = SiteRules.chapterStoryKey(cleanBase)
         val genericLinkWords = Regex("""^(?:story\s+index|table\s+of\s+contents|chapter\s+index|chapter\s+list|index|contents?|toc|story|overview|back|home|top|目录|章节目录|返回书页|返回目录|作品页|目次)$""", RegexOption.IGNORE_CASE)
         if (storyKey != cleanBase) {
-            for (a in doc.select("[aria-label*=breadcrumb] a, .breadcrumb a, .breadcrumbs a, article header a[href], main header a[href], header a[href], a[href]")) {
+            for (a in doc.select("[aria-label*=breadcrumb] a, .breadcrumb a, .breadcrumbs a, nav.story a[href], article header a[href], main header a[href], header a[href], a[href]")) {
                 if (isElementOrAncestorHidden(a)) continue
                 val abs = NovelLinkNavigator.resolveUrl(baseUrl, a.attr("href")) ?: continue
-                if (SiteRules.cleanUrl(abs) == storyKey) {
+                if (SiteRules.isTocIndexUrl(abs, storyKey)) {
                     val txt = SiteRules.normalizeParagraph(a.text())
+                        .replace(Regex("""^(?:story|book|novel)\s*[:：]\s*""", RegexOption.IGNORE_CASE), "")
+                        .trim()
                     if (txt.isNotEmpty() && txt.length in 2..150 &&
                         !genericLinkWords.matches(txt) &&
                         !txt.equals(siteBrand, ignoreCase = true) &&
@@ -502,7 +504,7 @@ internal object NovelDomAnalyzer {
             val txt = extractElementText(el)
             if (txt.isNotBlank() && txt.length <= 100) return txt
         }
-        doc.selectFirst("meta[property=\"og:novel:author\"], meta[name=\"author\"], meta[property=\"book:author\"]")
+        doc.selectFirst("meta[property=\"og:novel:author\"], meta[name=\"author\"], meta[name=\"dcterms.creator\"], meta[property=\"book:author\"]")
             ?.attr("content")?.trim()?.takeIf { it.isNotEmpty() && it.length <= 80 }?.let { return it }
         doc.select("a[rel=\"author\"], [itemprop=\"author\"]")
             .firstOrNull { !isElementOrAncestorHidden(it) }

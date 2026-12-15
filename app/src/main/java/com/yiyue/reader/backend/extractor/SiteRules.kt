@@ -391,6 +391,25 @@ object SiteRules {
         RegexOption.IGNORE_CASE,
     )
     private val readonlyMindPathRegex = Regex("""^/@[^/]+/[^/]+(?:/\d+)?$""")
+    private val indexHtmlPathRegex = Regex("""^(.+)/index\.html?$""", RegexOption.IGNORE_CASE)
+    private val trailingIndexHtmlRegex = Regex("""/index\.html?$""", RegexOption.IGNORE_CASE)
+    private val numberedChapterPathRegex = Regex(
+        """^(.+?)/(?:(?:ch(?:ap(?:ter)?)?|part|pt|ep(?:isode)?|vol(?:ume)?|sec(?:tion)?)[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val dirSlugChapterHtmlRegex = Regex(
+        """^(.+/([^/]+))/([^/]+?)[-_]?\d+(?:[-_]\d+)?\.html?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val mcstoriesReservedDirs = setOf(
+        "titles",
+        "authors",
+        "tags",
+        "readerspicks",
+        "search",
+        "images",
+        "cdn-cgi",
+    )
 
     fun match(url: String, db: YiYueDatabase? = null): SiteRule? {
         val host = parseHttpUrl(url)?.host.orEmpty()
@@ -492,10 +511,46 @@ object SiteRules {
                 return "$origin/s/${it.groupValues[1]}"
             }
         }
-        Regex("""^(.+?)/(?:ch(?:ap(?:ter)?)?[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$""", RegexOption.IGNORE_CASE).find(path)?.let {
+        // mcstories.com 每本小说位于独立的一级目录 /<StorySlug>/ 下（含 index.html 与 <StorySlug>1.html / 2.html）
+        if (host.endsWith("mcstories.com")) {
+            Regex("""^/([^/]+)(?:/.*)?$""").find(path)?.let { m ->
+                val storyDir = m.groupValues[1]
+                if (!storyDir.contains('.') && storyDir.lowercase() !in mcstoriesReservedDirs) {
+                    return "$origin/$storyDir"
+                }
+            }
+        }
+        // 通用目录页 /<story>/index.html -> /<story>
+        indexHtmlPathRegex.find(path)?.let {
             return origin + it.groupValues[1]
         }
+        // 通用数字/前缀章节路径（/1.html、/chapter-2.html、/part1.html、/ep03.html 等）
+        numberedChapterPathRegex.find(path)?.let {
+            return origin + it.groupValues[1]
+        }
+        // 通用独立作品目录下同前缀编号章节（/<StoryDir>/<StorySlug>1.html、/<StoryDir>/<StorySlug>_02.html）
+        dirSlugChapterHtmlRegex.find(path)?.let { m ->
+            val dirPath = m.groupValues[1]
+            val parentDir = m.groupValues[2].lowercase().replace(Regex("""[^a-z0-9]"""), "")
+            val fileStem = m.groupValues[3].lowercase().replace(Regex("""[^a-z0-9]"""), "")
+            if (parentDir.length >= 3 && fileStem.length >= 3 &&
+                (fileStem == parentDir || fileStem.startsWith(parentDir) || parentDir.startsWith(fileStem))
+            ) {
+                return origin + dirPath
+            }
+        }
         return origin + path
+    }
+
+    /** 判断 URL 是否指向该作品的目录索引页（如 /<StoryDir>、/<StoryDir>/ 或 /<StoryDir>/index.html） */
+    fun isTocIndexUrl(candidate: String, storyKey: String): Boolean {
+        val cleanCand = cleanUrl(candidate)
+        val cleanKey = cleanUrl(storyKey)
+        if (cleanCand == cleanKey) return true
+        val parsed = parseHttpUrl(cleanCand) ?: return false
+        val path = decodeUrlPath(parsed.rawPath).trimEnd('/')
+        val m = indexHtmlPathRegex.find(path) ?: return false
+        return cleanUrl(parsed.origin() + m.groupValues[1]) == cleanKey
     }
 
     fun isSameStoryUrl(candidate: String, originUrl: String, storyKey: String = chapterStoryKey(originUrl)): Boolean {
@@ -504,7 +559,9 @@ object SiteRules {
         if (candUrl.host != origUrl.host) return false
         val path = decodeUrlPath(candUrl.rawPath).trimEnd('/')
         if (staticExtRegex.containsMatchIn(path) || nonChapterPathRegex.containsMatchIn(path)) return false
+        if (trailingIndexHtmlRegex.containsMatchIn(path)) return false
         val host = candUrl.host
+        if (host.endsWith("mcstories.com") && cleanUrl(candidate) == cleanUrl(storyKey)) return false
         val origPath = decodeUrlPath(origUrl.rawPath).trimEnd('/')
         if (Regex("""^/@[^/]+/[^/]+(?:/.*)?$""").matches(origPath)) {
             return Regex("""^/@[^/]+/[^/]+/\d+$""").matches(path) && chapterStoryKey(candidate) == storyKey

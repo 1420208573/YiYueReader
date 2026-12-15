@@ -509,6 +509,46 @@ class SiteRulesTest {
         assertTrue(SiteRules.isSameStoryUrl("https://archiveofourown.org/works/123/chapters/200", ao3Ch1))
         assertFalse(SiteRules.isSameStoryUrl("https://archiveofourown.org/works/999/chapters/200", ao3Ch1))
 
+        // mcstories.com 独立作品目录与同前缀数字章节统一归属
+        val mcCh1 = "https://mcstories.com/EmbarrassingEmily/EmbarrassingEmily1.html"
+        val mcCh2 = "https://mcstories.com/EmbarrassingEmily/EmbarrassingEmily2.html"
+        val mcIndex = "https://mcstories.com/EmbarrassingEmily/index.html"
+        val mcDir = "https://mcstories.com/EmbarrassingEmily/"
+        val mcStoryKey = "https://mcstories.com/EmbarrassingEmily"
+        assertEquals(mcStoryKey, SiteRules.chapterStoryKey(mcCh1))
+        assertEquals(mcStoryKey, SiteRules.chapterStoryKey(mcCh2))
+        assertEquals(mcStoryKey, SiteRules.chapterStoryKey(mcIndex))
+        assertEquals(mcStoryKey, SiteRules.chapterStoryKey(mcDir))
+        assertTrue(SiteRules.isTocIndexUrl(mcIndex, mcStoryKey))
+        assertTrue(SiteRules.isTocIndexUrl(mcDir, mcStoryKey))
+        assertFalse(SiteRules.isTocIndexUrl(mcCh1, mcStoryKey))
+        assertTrue(SiteRules.isSameStoryUrl(mcCh2, mcCh1))
+        assertTrue(SiteRules.isSameStoryUrl(mcCh1, mcIndex))
+        assertTrue(SiteRules.isSameStoryUrl(mcCh2, mcDir))
+        assertFalse(SiteRules.isSameStoryUrl(mcIndex, mcCh1))
+        assertFalse(SiteRules.isSameStoryUrl(mcDir, mcCh1))
+        assertFalse(SiteRules.isSameStoryUrl("https://mcstories.com/Authors/Mudak.html", mcCh1))
+        assertFalse(SiteRules.isSameStoryUrl("https://mcstories.com/Titles/index.html", mcCh1))
+        assertFalse(SiteRules.isSameStoryUrl("https://mcstories.com/OtherStory/OtherStory1.html", mcCh1))
+
+        // 通用独立作品目录（非 mcstories）与扁平目录防冲突
+        assertEquals(
+            "https://example.org/DragonTale",
+            SiteRules.chapterStoryKey("https://example.org/DragonTale/DragonTale2.html"),
+        )
+        assertTrue(
+            SiteRules.isSameStoryUrl(
+                "https://example.org/DragonTale/DragonTale2.html",
+                "https://example.org/DragonTale/DragonTale1.html",
+            ),
+        )
+        assertFalse(
+            SiteRules.isSameStoryUrl(
+                "https://example.org/stories/wizard2.html",
+                "https://example.org/stories/dragon1.html",
+            ),
+        )
+
         // humanizeSlugFromUrl
         assertEquals(
             "Clockwork Compass",

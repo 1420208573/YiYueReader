@@ -47,14 +47,25 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
 
 internal fun isChapterCacheInvalid(cached: ChapterContent?): Boolean {
     if (cached == null || cached.blocks.isEmpty()) return true
-    val hasSubstantiveContent = cached.blocks.any { blk ->
-        when (blk) {
-            is ContentBlock.Image -> true
-            is ContentBlock.Text -> blk.kind != TextKind.DIVIDER && blk.original.isNotBlank()
+    val hasImages = cached.blocks.any { it is ContentBlock.Image }
+    val textBlocks = cached.blocks
+        .filterIsInstance<ContentBlock.Text>()
+        .filter { it.kind != TextKind.DIVIDER && it.original.isNotBlank() }
+    if (textBlocks.isEmpty() && !hasImages) return true
+    if (!hasImages && textBlocks.size <= 2 && textBlocks.any {
+            it.original.startsWith("章节抓取失败") || it.original == "暂无该章节正文内容。"
         }
+    ) {
+        return true
     }
-    if (!hasSubstantiveContent) return true
-    return cached.blocks.any { it is ContentBlock.Text && SiteRules.isAgeGateOrErrorText(it.original) }
+    // 含插画或已具备完整正文体量（>= 4 段或 >= 320 有效字符）的章节绝不是年龄验证/安全拦截页，
+    // 防止正文中正常对白（如 "Just a moment."、"Access denied"、"Are you over 18?"）误判为坏缓存触发重抓。
+    val totalEffChars = textBlocks.sumOf { SiteRules.effectiveTextLength(it.original) }
+    if (hasImages || textBlocks.size >= 4 || totalEffChars >= 320.0) {
+        return false
+    }
+    return SiteRules.isAgeGateOrErrorText(cached.titleOriginal) ||
+        textBlocks.any { SiteRules.isAgeGateOrErrorText(it.original) }
 }
 
 class SqlBookshelfRepository(
@@ -204,6 +215,14 @@ class SqlBookshelfRepository(
         withContext(Dispatchers.IO) {
             BlockFtsIndexer.searchInBook(bookChapterDao, bookId, query, limit)
         }
+
+    override suspend fun refreshBookCatalog(bookId: String): Int = withContext(Dispatchers.IO) {
+        val book = bookChapterDao.getBook(bookId)?.toDomain() ?: return@withContext 0
+        val probeUrl = book.sourceUrl.takeIf { it.startsWith("http") }
+            ?: db.listChapters(bookId).firstOrNull()?.url?.takeIf { it.startsWith("http") }
+            ?: return@withContext 0
+        extractorProvider().refreshBookChapters(bookId, probeUrl).size
+    }
 }
 
 class SqlReaderRepository(
@@ -309,7 +328,9 @@ class SqlReaderRepository(
                 val probeKey = "$bookId:${SiteRules.cleanUrl(content.url)}"
                 if (probeKey !in probedTailUrls) {
                     val sourceUrl = db.getBook(bookId)?.sourceUrl ?: content.url
-                    val probeResult = runCatchingCancellable { extractor.refreshBookChapters(bookId, sourceUrl) }
+                    val probeResult = runCatchingCancellable {
+                        extractor.refreshBookChapters(bookId, sourceUrl, allowRealign = false)
+                    }
                     if (probeResult.isSuccess) {
                         rememberBounded(probedTailUrls, probeKey)
                         return@withContext db.loadChapterContent(bookId, targetIdx) ?: content
@@ -318,6 +339,11 @@ class SqlReaderRepository(
             }
 
             content
+        }
+
+    override suspend fun loadCachedChapter(bookId: String, chapterIndex: Int): ChapterContent? =
+        withContext(Dispatchers.IO) {
+            db.loadChapterContent(bookId, chapterIndex)
         }
 
     /** 老缓存无缝自愈：自动拆开旧版本抓成的未翻译粘连段落块，同时 100% 保留已有译文不动 */

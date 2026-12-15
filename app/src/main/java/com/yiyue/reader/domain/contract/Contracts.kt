@@ -68,11 +68,16 @@ interface BookshelfRepository {
 
     /** 全书检索（同时搜索本书已缓存章节的译文与外文原文） */
     suspend fun searchInBook(bookId: String, query: String, limit: Int = 80): List<BookSearchHit>
+
+    /** 刷新指定书籍的远程目录（用于目录补全或单章书自愈），返回新增章节数 */
+    suspend fun refreshBookCatalog(bookId: String): Int = 0
 }
 
 /** 章节正文加载（含插画、互动分支选项、已缓存译文） */
 interface ReaderRepository {
     suspend fun loadChapter(bookId: String, chapterIndex: Int): ChapterContent
+    /** 仅从本地数据库读取已缓存章节快照（不触发网络重抓），用于同步后台/既有译文 */
+    suspend fun loadCachedChapter(bookId: String, chapterIndex: Int): ChapterContent? = null
     suspend fun refetchChapter(bookId: String, chapterIndex: Int): ChapterContent
     suspend fun repairSiteWithAi(bookId: String, chapterIndex: Int): Pair<ChapterContent, String>
     suspend fun resetSiteRule(bookId: String, chapterIndex: Int): ChapterContent

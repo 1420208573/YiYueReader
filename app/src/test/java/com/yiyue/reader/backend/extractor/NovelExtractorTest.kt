@@ -875,4 +875,209 @@ before winter locked the channel in ice.
         )
         assertFalse(isChapterCacheInvalid(normalChapter))
     }
+
+    // -------------------------------------------------------------------------
+    // T8: 正文中正常对白（如 "Just a moment."、"Access denied"）绝不可误判为坏缓存
+    // -------------------------------------------------------------------------
+    @Test
+    fun t8_isChapterCacheInvalid_allowsDialoguePhrasesInSubstantiveChapter() {
+        val proseWithJustAMoment = ChapterContent(
+            bookId = "book-emily",
+            chapterIndex = 1,
+            titleOriginal = "Day 3",
+            titleZh = "第三天",
+            url = "https://mcstories.com/EmbarrassingEmily/EmbarrassingEmily2.html",
+            blocks = listOf(
+                ContentBlock.Text(0, "The receptionist nodded pleasantly and said, “Yes. And you are?”", "接待员温和地点点头说：“是的，请问您是？”", TextKind.BODY),
+                ContentBlock.Text(1, "“Emily. … Emily Fountainbleu.”", "“艾米丽……艾米丽·方丹布鲁。”", TextKind.BODY),
+                ContentBlock.Text(2, "“Just a moment.”", "“请稍等一下。”", TextKind.BODY),
+                ContentBlock.Text(3, "Emily paced around the waiting area until the campus officer strode in.", "艾米丽在候客区踱来踱去，直到校园警官大步走了进来。", TextKind.BODY),
+            ),
+            hasPrev = true,
+            hasNext = false,
+        )
+        assertFalse(isChapterCacheInvalid(proseWithJustAMoment))
+
+        val shortCloudflareGate = ChapterContent(
+            bookId = "book-cf",
+            chapterIndex = 0,
+            titleOriginal = "Just a moment...",
+            titleZh = null,
+            url = "https://example.com/story/1",
+            blocks = listOf(
+                ContentBlock.Text(0, "Checking your browser before accessing the site.", null, TextKind.BODY),
+            ),
+            hasPrev = false,
+            hasNext = false,
+        )
+        assertTrue(isChapterCacheInvalid(shortCloudflareGate))
+    }
+
+    // -------------------------------------------------------------------------
+    // T9: mcstories.com 多章小说提取第二章、目录与作者（基于 EmbarrassingEmily 真实页面结构）
+    // -------------------------------------------------------------------------
+    @Test
+    fun t9_mcstoriesEmbarrassingEmily_extractsChapter2AndFullTocWithoutHallucinatedCh3() {
+        val ch1Url = "https://mcstories.com/EmbarrassingEmily/EmbarrassingEmily1.html"
+        val ch2Url = "https://mcstories.com/EmbarrassingEmily/EmbarrassingEmily2.html"
+        val indexUrl = "https://mcstories.com/EmbarrassingEmily/index.html"
+        val storyKey = SiteRules.chapterStoryKey(ch1Url)
+        assertEquals("https://mcstories.com/EmbarrassingEmily", storyKey)
+
+        val ch1Html = """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <title>Embarrassing Emily (1 of 2)</title>
+              <link rel="author" href="../Authors/Mudak.html"/>
+              <link rel="contents" href="index.html"/>
+              <link rel="next" href="EmbarrassingEmily2.html"/>
+              <meta name="dcterms.creator" content="Mudak"/>
+            </head>
+            <body>
+              <h1 id="masthead"><a href="../index.html">The Erotic Mind-Control Story Archive</a></h1>
+              <nav class="site"><a href="../Titles/index.html">Titles</a> · <a href="../Authors/index.html">Authors</a></nav>
+              <nav class="story"><a href="index.html">Story: Embarrassing Emily</a></nav>
+              <nav class="arrows"><a href="../Authors/Mudak.html">Author: Mudak</a></nav>
+              <nav class="chapter">    1 of 2<a href="EmbarrassingEmily2.html"> →</a></nav>
+              <article id="mcstories">
+                <header><h3 class="title">Embarrassing Emily</h3></header>
+                <p>Emily hurried across the quad toward the research laboratory before the morning rain began to fall.</p>
+                <p>The professor greeted her at the entrance and handed over a clipboard with the morning schedule.</p>
+                <p>She took a deep breath, opened the heavy door, and stepped inside the brightly lit testing room.</p>
+              </article>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val ch2Html = """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <title>Embarrassing Emily (2 of 2)</title>
+              <link rel="author" href="../Authors/Mudak.html"/>
+              <link rel="contents" href="index.html"/>
+              <link rel="prev" href="EmbarrassingEmily1.html"/>
+              <meta name="dcterms.creator" content="Mudak"/>
+            </head>
+            <body>
+              <h1 id="masthead"><a href="../index.html">The Erotic Mind-Control Story Archive</a></h1>
+              <nav class="story"><a href="index.html">Story: Embarrassing Emily</a></nav>
+              <nav class="chapter"><a href="EmbarrassingEmily1.html">← </a>2 of 2</nav>
+              <article id="mcstories">
+                <header><h3 class="title">Embarrassing Emily</h3></header>
+                <p>The receptionist nodded pleasantly and said, “Yes. And you are?”</p>
+                <p>“Emily. … Emily Fountainbleu.”</p>
+                <p>“Just a moment.”</p>
+                <p>Emily paced around the waiting area until the campus officer strode in.</p>
+              </article>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val indexHtml = """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <title>Embarrassing Emily</title>
+              <link rel="next" href="EmbarrassingEmily1.html" />
+              <meta name="dcterms.creator" content="Mudak"/>
+            </head>
+            <body>
+              <h1 id="masthead"><a href="../index.html">The Erotic Mind-Control Story Archive</a></h1>
+              <nav class="arrows"><a href="EmbarrassingEmily1.html"> →</a></nav>
+              <article id="mcstories">
+                <h3 class="title">Embarrassing Emily</h3>
+                <h3 class="byline">by <a href="../Authors/Mudak.html">Mudak</a></h3>
+                <table class="index" id="index">
+                  <tr><th>Chapter</th><th>Length</th><th>Added</th></tr>
+                  <tr><td><a href="EmbarrassingEmily1.html">Days 1-2</a></td><td>10689 words</td><td>28 Jan 2007</td></tr>
+                  <tr><td><a href="EmbarrassingEmily2.html">Day 3</a></td><td>9252 words</td><td>15 Dec 2012</td></tr>
+                </table>
+              </article>
+              <nav class="arrows"><a href="EmbarrassingEmily1.html"> →</a></nav>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val rule = SiteRules.match(ch1Url, null)
+        val ch1Doc = Jsoup.parse(ch1Html, ch1Url)
+        val ch2Doc = Jsoup.parse(ch2Html, ch2Url)
+        val indexDoc = Jsoup.parse(indexHtml, indexUrl)
+
+        val ch1Payload = NovelExtractorService.extractFromDocument(ch1Doc, ch1Url, rule)
+        assertEquals("Embarrassing Emily", ch1Payload.bookTitleOriginal)
+        assertEquals("Mudak", ch1Payload.author)
+        assertEquals(ch2Url, ch1Payload.nextUrl)
+        assertEquals(null, ch1Payload.prevUrl)
+
+        val ch2Payload = NovelExtractorService.extractFromDocument(ch2Doc, ch2Url, rule)
+        assertEquals(ch1Url, ch2Payload.prevUrl)
+        // 末章（2 of 2）绝不盲猜不存在的 EmbarrassingEmily3.html
+        assertEquals(null, ch2Payload.nextUrl)
+
+        // 章节页不应把 index.html 或 `→` 误当目录，应准确定位到 index.html 目录页
+        assertTrue(NovelExtractorService.extractTocEntriesFromDoc(ch1Doc, ch1Url, ch1Url, storyKey).isEmpty())
+        assertEquals(indexUrl, NovelExtractorService.findTocUrl(ch1Doc, ch1Url, storyKey))
+
+        // 目录页完整提取两章且保留真实章名（不被顶部 `<nav class="arrows">→</nav>` 覆写）
+        val tocEntries = NovelExtractorService.extractTocEntriesFromDoc(indexDoc, indexUrl, ch1Url, storyKey)
+        assertEquals(
+            listOf(
+                ch1Url to "Days 1-2",
+                ch2Url to "Day 3",
+            ),
+            tocEntries,
+        )
+        assertEquals(
+            "Days 1-2",
+            NovelExtractorService.resolveChapterTitleOriginal("Embarrassing Emily", "Days 1-2", "Embarrassing Emily"),
+        )
+
+        // 同前缀数字文件名倒序目录排序规整
+        val unsorted = listOf(
+            "https://mcstories.com/AIsForApp/AIsForApp10.html" to "Chapter 10",
+            "https://mcstories.com/AIsForApp/AIsForApp2.html" to "Chapter 2",
+            "https://mcstories.com/AIsForApp/AIsForApp1.html" to "Chapter 1",
+        )
+        assertEquals(
+            listOf(
+                "https://mcstories.com/AIsForApp/AIsForApp1.html" to "Chapter 1",
+                "https://mcstories.com/AIsForApp/AIsForApp2.html" to "Chapter 2",
+                "https://mcstories.com/AIsForApp/AIsForApp10.html" to "Chapter 10",
+            ),
+            NovelLinkNavigator.normalizeOrderedChapterLinks(unsorted),
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // T10: mcstories 单章作品目录页（无 table.index，仅箭头链接）指向真实正文页
+    // -------------------------------------------------------------------------
+    @Test
+    fun t10_singleChapterMcstoriesIndex_extractsActualStoryUrl() {
+        val indexUrl = "https://mcstories.com/BarefootWedding/index.html"
+        val storyKey = SiteRules.chapterStoryKey(indexUrl)
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <title>Barefoot Wedding</title>
+              <link rel="next" href="BarefootWedding.html" />
+            </head>
+            <body>
+              <nav class="arrows"><a href="BarefootWedding.html"> →</a></nav>
+              <article id="mcstories">
+                <h3 class="title">Barefoot Wedding</h3>
+                <section class="synopsis"><p>A short one-shot story.</p></section>
+              </article>
+            </body>
+            </html>
+        """.trimIndent()
+        val doc = Jsoup.parse(html, indexUrl)
+        val entries = NovelExtractorService.extractTocEntriesFromDoc(doc, indexUrl, indexUrl, storyKey)
+        assertEquals(
+            listOf("https://mcstories.com/BarefootWedding/BarefootWedding.html" to "Barefoot Wedding"),
+            entries,
+        )
+    }
 }

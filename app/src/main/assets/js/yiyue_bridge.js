@@ -291,6 +291,16 @@
     } catch (e) { return String(raw || ''); }
   }
 
+  var MCSTORIES_RESERVED_DIRS = {
+    titles: true,
+    authors: true,
+    tags: true,
+    readerspicks: true,
+    search: true,
+    images: true,
+    'cdn-cgi': true
+  };
+
   function computeStoryKey(rawUrl) {
     try {
       var u = new URL(String(rawUrl || location.href).replace(/%40/g, '@'), location.href);
@@ -305,14 +315,45 @@
       m = p.match(/^(\/s\/\d+)(?:\/\d+(?:\/.*)?)?$/i);
       if (m) return u.origin + m[1];
       m = p.match(/^\/(?:read|series)\/(\d+)/i);
-      if (m) return u.origin + '/sh/' + m[1];
+      if (m) return u.origin + '/series/' + m[1];
       if (/literotica\.com$/i.test(host)) {
         m = p.match(/^\/s\/([a-z0-9-]+?)(?:-(?:ch|chap|chapter|pt|part)-\d+|-\d{1,3})?$/i);
         if (m) return u.origin + '/s/' + m[1];
       }
-      m = p.match(/^(.+?)\/(?:ch(?:ap(?:ter)?)?[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$/i);
-      return u.origin + (m ? m[1] : p);
+      if (/mcstories\.com$/i.test(host)) {
+        m = p.match(/^\/([^/]+)(?:\/.*)?$/);
+        if (m && m[1].indexOf('.') === -1 && !MCSTORIES_RESERVED_DIRS[m[1].toLowerCase()]) {
+          return u.origin + '/' + m[1];
+        }
+      }
+      m = p.match(/^(.+)\/index\.html?$/i);
+      if (m) return u.origin + m[1];
+      m = p.match(/^(.+?)\/(?:(?:ch(?:ap(?:ter)?)?|part|pt|ep(?:isode)?|vol(?:ume)?|sec(?:tion)?)[-_]?)?\d+(?:[-_]\d+)?(?:\.html?)?$/i);
+      if (m) return u.origin + m[1];
+      m = p.match(/^(.+\/([^/]+))\/([^/]+?)[-_]?\d+(?:[-_]\d+)?\.html?$/i);
+      if (m) {
+        var normDir = m[2].toLowerCase().replace(/[^a-z0-9]/g, '');
+        var normStem = m[3].toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (normDir.length >= 3 && normStem.length >= 3 &&
+            (normStem === normDir || normStem.indexOf(normDir) === 0 || normDir.indexOf(normStem) === 0)) {
+          return u.origin + m[1];
+        }
+      }
+      return u.origin + p;
     } catch (e) { return ''; }
+  }
+
+  function isTocIndexUrl(candidate, storyKey) {
+    try {
+      var cleanCand = cleanUrlForCompare(candidate);
+      var cleanKey = cleanUrlForCompare(storyKey);
+      if (cleanCand === cleanKey) return true;
+      var cu = new URL(cleanCand, location.href);
+      var path = (cu.pathname || '').replace(/%40/g, '@').replace(/\/+$/, '');
+      var m = path.match(/^(.+)\/index\.html?$/i);
+      if (!m) return false;
+      return cleanUrlForCompare(cu.origin + m[1]) === cleanKey;
+    } catch (e) { return false; }
   }
 
   function isSameStoryUrl(candidate, originUrl) {
@@ -322,10 +363,12 @@
       if (cu.hostname.toLowerCase() !== ou.hostname.toLowerCase()) return false;
       var path = (cu.pathname || '').replace(/%40/g, '@').replace(/\/+$/, '');
       if (STATIC_EXT_RE.test(path) || NON_CHAPTER_PATH_RE.test(path)) return false;
+      if (/\/index\.html?$/i.test(path)) return false;
       if (/[?&](?:comment[_-]?page|cpage|reply|sort|order)=/i.test(cu.search)) return false;
       var host = cu.hostname.toLowerCase();
       var origPath = (ou.pathname || '').replace(/%40/g, '@').replace(/\/+$/, '');
       var storyKey = computeStoryKey(ou.href);
+      if (/mcstories\.com$/i.test(host) && cleanUrlForCompare(cu.href) === cleanUrlForCompare(storyKey)) return false;
       if (/^\/@[^/]+\/[^/]+(?:\/.*)?$/.test(origPath)) {
         return /^\/@[^/]+\/[^/]+\/\d+$/.test(path) && computeStoryKey(cu.href) === storyKey;
       }
@@ -855,13 +898,12 @@
     var storyKey = computeStoryKey(location.href);
     var genericRe = /^(?:story\s+index|table\s+of\s+contents|chapter\s+index|chapter\s+list|index|contents?|toc|story|overview|back|home|top|目录|章节目录|返回书页|返回目录|作品页|目次)$/i;
     if (storyKey && storyKey !== curClean) {
-      var anchors = document.querySelectorAll('[aria-label*="breadcrumb" i] a, .breadcrumb a, .breadcrumbs a, article header a[href], main header a[href], header a[href], a[href]');
+      var anchors = document.querySelectorAll('[aria-label*="breadcrumb" i] a, .breadcrumb a, .breadcrumbs a, nav.story a[href], article header a[href], main header a[href], header a[href], a[href]');
       for (var i = 0; i < anchors.length; i++) {
         if (!isVisible(anchors[i], false)) continue;
         try {
-          var candClean = cleanUrlForCompare(anchors[i].href);
-          if (candClean === storyKey) {
-            var txt = cleanTextWithoutRuby(anchors[i]);
+          if (isTocIndexUrl(anchors[i].href, storyKey)) {
+            var txt = cleanTextWithoutRuby(anchors[i]).replace(/^(?:story|book|novel)\s*[:：]\s*/i, '').trim();
             if (txt && txt.length >= 2 && txt.length <= 150 &&
                 !genericRe.test(txt) &&
                 txt.toLowerCase() !== siteBrand.toLowerCase() &&
@@ -922,7 +964,7 @@
       var a = el ? cleanTextWithoutRuby(el) : '';
       if (a && a.length <= 100) return a;
     }
-    var metaAuthor = document.querySelector('meta[property="og:novel:author"], meta[name="author"], meta[property="book:author"]');
+    var metaAuthor = document.querySelector('meta[property="og:novel:author"], meta[name="author"], meta[name="dcterms.creator"], meta[property="book:author"]');
     if (metaAuthor) {
       var ma = norm(metaAuthor.getAttribute('content') || '');
       if (ma && ma.length <= 80) return ma;
@@ -1017,6 +1059,7 @@
   function findLink(rule, dir) {
     var curClean = cleanUrlForCompare(location.href);
     var curHost = (location.hostname || '').toLowerCase();
+    var storyKey = computeStoryKey(location.href);
     var skipIntraPage = dir === 'next' && !!(rule && rule.multiPageChapter);
 
     var isValidCand = function (rawHref) {
@@ -1028,6 +1071,7 @@
         if (skipIntraPage && u.searchParams.has('page')) return null;
         var clean = cleanUrlForCompare(u.href);
         if (clean === curClean) return null;
+        if (isTocIndexUrl(clean, storyKey)) return null;
         return u.href;
       } catch (e) { return null; }
     };
@@ -1053,6 +1097,8 @@
     }
 
     var re = dir === 'next' ? NEXT_TEXT_RE : PREV_TEXT_RE;
+    var symRe = dir === 'next' ? /^(?:›|»|→|>>|＞)$/ : /^(?:‹|«|←|<<|＜)$/;
+    var symFallback = null;
     var links = document.querySelectorAll('a[href]');
     for (var i = 0; i < links.length; i++) {
       var aEl = links[i];
@@ -1064,9 +1110,15 @@
         var txtHit = isValidCand(aEl.getAttribute('href') || aEl.href);
         if (txtHit && isSameStoryUrl(txtHit, location.href)) return txtHit;
       }
+      if (!symFallback && symRe.test(txt)) {
+        var symHit = isValidCand(aEl.getAttribute('href') || aEl.href);
+        if (symHit && isSameStoryUrl(symHit, location.href)) symFallback = symHit;
+      }
     }
+    if (symFallback) return symFallback;
 
-    var numMatch = location.pathname.replace(/%40/g, '@').replace(/\/+$/, '').match(/^(.*?(?:\/|[-_]))(\d+)(\.html?)?$/i);
+    var curPath = location.pathname.replace(/%40/g, '@').replace(/\/+$/, '');
+    var numMatch = curPath.match(/^(.*?(?:\/|[-_]))(\d+)(\.html?)?$/i) || curPath.match(/^(.*?)(\d+)(\.html?)$/i);
     if (numMatch) {
       var prefix = numMatch[1];
       var suffix = numMatch[3] || '';

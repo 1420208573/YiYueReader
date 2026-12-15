@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -256,6 +257,10 @@ fun BookDetailScreen(
             return@Scaffold
         }
 
+        LaunchedEffect(currentBook.id, currentBook.sourceUrl, chapters.size) {
+            vm.autoRefreshCatalogIfSparse(currentBook.id, currentBook.sourceUrl, chapters.size)
+        }
+
         LazyColumn(
             state = chapterListState,
             modifier = Modifier
@@ -389,6 +394,23 @@ fun BookDetailScreen(
                                 color = palette.textPrimary,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (currentBook.sourceUrl.startsWith("http")) {
+                                TextButton(
+                                    onClick = { vm.refreshCatalog(currentBook.id) },
+                                    enabled = !uiState.isRefreshingCatalog,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    if (uiState.isRefreshingCatalog) {
+                                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("刷新中", fontSize = 12.sp)
+                                    } else {
+                                        Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(2.dp))
+                                        Text("刷新目录", fontSize = 12.sp)
+                                    }
+                                }
+                            }
                             if (chapters.size > 4) {
                                 TextButton(
                                     onClick = {

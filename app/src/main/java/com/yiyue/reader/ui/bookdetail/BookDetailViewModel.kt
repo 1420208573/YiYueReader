@@ -33,6 +33,7 @@ data class BookDetailUiState(
     val isSearching: Boolean = false,
     val searchResults: List<BookSearchHit> = emptyList(),
     val hasSearched: Boolean = false,
+    val isRefreshingCatalog: Boolean = false,
 )
 
 /**
@@ -49,6 +50,40 @@ class BookDetailViewModel : ViewModel() {
     val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
 
     private var searchJob: Job? = null
+    private val autoRefreshedBookIds = mutableSetOf<String>()
+
+    fun autoRefreshCatalogIfSparse(bookId: String, sourceUrl: String, chapterCount: Int) {
+        if (chapterCount > 1 || !sourceUrl.startsWith("http")) return
+        if (!autoRefreshedBookIds.add(bookId)) return
+        refreshCatalogInternal(bookId, silentWhenUnchanged = true)
+    }
+
+    fun refreshCatalog(bookId: String) {
+        refreshCatalogInternal(bookId, silentWhenUnchanged = false)
+    }
+
+    private fun refreshCatalogInternal(bookId: String, silentWhenUnchanged: Boolean) {
+        if (_uiState.value.isRefreshingCatalog) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshingCatalog = true) }
+            try {
+                val added = AppContainer.bookshelf.refreshBookCatalog(bookId)
+                if (added > 0) {
+                    sendSnackbar("已更新目录，新增 $added 章")
+                } else if (!silentWhenUnchanged) {
+                    sendSnackbar("当前目录已是最新")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                if (!silentWhenUnchanged) {
+                    sendSnackbar("刷新目录失败：${err.message ?: "请检查网络"}")
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshingCatalog = false) }
+            }
+        }
+    }
 
     fun searchInBook(bookId: String, query: String, immediate: Boolean = false) {
         searchJob?.cancel()

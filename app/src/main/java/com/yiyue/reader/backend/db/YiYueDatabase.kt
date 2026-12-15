@@ -286,6 +286,22 @@ class YiYueDatabase(
         }
     }
 
+    fun updateBookSourceUrlIfAvailable(bookId: String, newSourceUrl: String): Boolean {
+        val clean = SiteRules.cleanUrl(newSourceUrl)
+        if (clean.isBlank()) return false
+        var updated = false
+        roomDb.runInTransaction {
+            val current = bookChapterDao.getBook(bookId) ?: return@runInTransaction
+            if (SiteRules.cleanUrl(current.sourceUrl) == clean) return@runInTransaction
+            val (trimmed, withSlash, encodedAt) = urlVariants(clean)
+            val conflict = bookChapterDao.findBookBySourceUrlVariants(clean, trimmed, withSlash, encodedAt)
+            if (conflict == null || conflict.id == bookId) {
+                updated = bookChapterDao.updateBookSourceUrl(bookId, clean) > 0
+            }
+        }
+        return updated
+    }
+
     fun renameBookDisplayTitle(bookId: String, newTitle: String) {
         val clean = newTitle.trim().takeIf { it.isNotEmpty() }
         roomDb.runInTransaction {
@@ -526,14 +542,31 @@ class YiYueDatabase(
             val existingByPosAndOrig = mutableMapOf<String, BlockEntity>()
             val existingByOrig = mutableMapOf<String, BlockEntity>()
             var existingTitleZh: String? = null
+            val existingChoiceZhByUrl = mutableMapOf<String, String>()
 
             if (preserveExistingTranslations) {
-                existingTitleZh = bookChapterDao.getChapter(chapter.bookId, chapter.chapterIndex)?.titleZh
+                val existingChapter = bookChapterDao.getChapter(chapter.bookId, chapter.chapterIndex)
+                existingTitleZh = existingChapter?.titleZh
+                existingChapter?.choicesJson?.parseChoices()?.forEach { choice ->
+                    val zh = choice.textZh?.takeIf { it.isNotBlank() }
+                    if (zh != null) {
+                        existingChoiceZhByUrl[SiteRules.cleanUrl(choice.url)] = zh
+                    }
+                }
                 for (blk in bookChapterDao.listTranslatedBlocksForChapter(chapter.bookId, chapter.chapterIndex)) {
                     if (!blk.translation.isNullOrBlank()) {
                         existingByPosAndOrig["${blk.blockIndex}::${blk.original}"] = blk
                         existingByOrig.putIfAbsent(blk.original, blk)
                     }
+                }
+            }
+
+            val mergedChoices = chapter.choices.map { choice ->
+                if (!choice.textZh.isNullOrBlank()) {
+                    choice
+                } else {
+                    val keptZh = existingChoiceZhByUrl[SiteRules.cleanUrl(choice.url)]
+                    if (keptZh != null) choice.copy(textZh = keptZh) else choice
                 }
             }
 
@@ -544,7 +577,7 @@ class YiYueDatabase(
                     titleOriginal = chapter.titleOriginal,
                     titleZh = chapter.titleZh ?: existingTitleZh,
                     url = chapter.url,
-                    choicesJson = chapter.choices.choicesToJsonString(),
+                    choicesJson = mergedChoices.choicesToJsonString(),
                     fetched = 1,
                 ),
             )
@@ -592,7 +625,11 @@ class YiYueDatabase(
                 }
             }
             bookChapterDao.upsertBlocks(entities)
-            BlockFtsIndexer.reindexChapter(bookChapterDao, chapter.bookId, chapter.chapterIndex, entities)
+            runCatching {
+                BlockFtsIndexer.reindexChapter(bookChapterDao, chapter.bookId, chapter.chapterIndex, entities)
+            }.onFailure { err ->
+                YiYueCrashLogger.logWarning("YiYueDatabase", "FTS 章节索引同步失败（正文与译文已安全保存）", err)
+            }
         }
         recountTranslatedChapters(chapter.bookId)
     }
@@ -600,7 +637,10 @@ class YiYueDatabase(
     fun loadChapterContent(bookId: String, chapterIndex: Int): ChapterContent? {
         val ch = bookChapterDao.getChapter(bookId, chapterIndex) ?: return null
         val blocks = bookChapterDao.listBlocksForChapter(bookId, chapterIndex).map { it.toContentBlock() }
-        val totalChapters = bookChapterDao.getBook(bookId)?.totalChapters ?: 1
+        val totalChapters = maxOf(
+            bookChapterDao.getBook(bookId)?.totalChapters ?: 1,
+            bookChapterDao.countChapters(bookId),
+        )
         return ChapterContent(
             bookId = bookId,
             chapterIndex = chapterIndex,
@@ -634,7 +674,11 @@ class YiYueDatabase(
                 viaBackup = if (viaBackup) 1 else 0,
                 manuallyEdited = if (manuallyEdited) 1 else 0,
             )
-            BlockFtsIndexer.reindexBlockFromDb(bookChapterDao, bookId, chapterIndex, paragraphIndex)
+            runCatching {
+                BlockFtsIndexer.reindexBlockFromDb(bookChapterDao, bookId, chapterIndex, paragraphIndex)
+            }.onFailure { err ->
+                YiYueCrashLogger.logWarning("YiYueDatabase", "FTS 段落索引同步失败（译文已安全保存）", err)
+            }
         }
         if (recountNow) {
             recountTranslatedChapters(bookId)

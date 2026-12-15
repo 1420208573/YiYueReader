@@ -727,6 +727,10 @@ class ReaderViewModel(
                 } else {
                     singleRetranslateJob?.isActive == true
                 }
+                val currentChapterIdx = _uiState.value.chapter?.chapterIndex
+                val shouldSyncFromCache = !isSingleRetranslate &&
+                    currentChapterIdx != null &&
+                    _uiState.value.doneCount < _uiState.value.totalCount
                 _uiState.update { state ->
                     state.copy(
                         isTranslating = stillTranslating,
@@ -736,6 +740,9 @@ class ReaderViewModel(
                             emptyMap()
                         },
                     )
+                }
+                if (shouldSyncFromCache && currentChapterIdx != null) {
+                    syncChapterFromCacheIfNeeded(currentChapterIdx)
                 }
             }
             is TranslationEvent.Failed -> {
@@ -902,6 +909,31 @@ class ReaderViewModel(
 
     fun clearStatusHint() {
         _uiState.update { it.copy(statusHint = null) }
+    }
+
+    /** 兜底自愈：若数据库已有译文（例如后台批量/预加载已完成或重抓保留译文），同步刷回界面 */
+    private fun syncChapterFromCacheIfNeeded(chapterIndex: Int) {
+        viewModelScope.launch {
+            val cached = runCatching { AppContainer.reader.loadCachedChapter(bookId, chapterIndex) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull() ?: return@launch
+            val cachedTextBlocks = cached.blocks
+                .filterIsInstance<ContentBlock.Text>()
+                .filter { it.kind != TextKind.DIVIDER }
+            val cachedDone = cachedTextBlocks.count { !it.translation.isNullOrBlank() }
+            _uiState.update { state ->
+                val cur = state.chapter ?: return@update state
+                if (cur.chapterIndex != chapterIndex) return@update state
+                val hasMoreTranslations = cachedDone > state.doneCount
+                val hasNewTitle = !cached.titleZh.isNullOrBlank() && cur.titleZh.isNullOrBlank()
+                if (!hasMoreTranslations && !hasNewTitle) return@update state
+                state.copy(
+                    chapter = cached,
+                    doneCount = cachedDone,
+                    totalCount = cachedTextBlocks.size.coerceAtLeast(1),
+                )
+            }
+        }
     }
 
     override fun onCleared() {

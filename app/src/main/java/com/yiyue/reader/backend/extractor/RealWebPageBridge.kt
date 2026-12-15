@@ -340,10 +340,10 @@ class RealWebPageBridge(
             val updatedIdx = db.listChapters(book.id).indexOfFirst { SiteRules.cleanUrl(it.url) == cleanUrl }
                 .takeIf { it >= 0 } ?: result.second
 
-            // 后台静默补全章节目录与中文书名，避免阻塞点击「精读」秒开阅读器
+            // 后台静默补全章节目录与中文书名（禁用后台章节序号重排，避免阅读器已打开当前章并开翻时 chapterIndex 被并发挪移）
             backgroundScope.launch {
                 if (book.totalChapters <= 3) {
-                    runCatching { extractor.refreshBookChapters(book.id, url) }
+                    runCatching { extractor.refreshBookChapters(book.id, url, allowRealign = false) }
                 }
                 if (book.titleZh.isNullOrBlank()) {
                     runCatching { translator.translateBookTitleIfNeeded(book.id) }

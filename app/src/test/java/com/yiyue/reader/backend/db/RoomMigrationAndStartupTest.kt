@@ -4,21 +4,36 @@ import android.app.Application
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.sun.net.httpserver.HttpServer
 import com.yiyue.reader.backend.db.room.YiYueRoomDatabase
+import com.yiyue.reader.backend.extractor.NovelExtractorService
+import com.yiyue.reader.backend.translator.LlmHttpClient
+import com.yiyue.reader.domain.contract.SettingsRepository
+import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.AppSettings
 import com.yiyue.reader.domain.model.Book
 import com.yiyue.reader.domain.model.BookLanguage
 import com.yiyue.reader.domain.model.BookStatus
+import com.yiyue.reader.domain.model.CacheStats
 import com.yiyue.reader.domain.model.ChapterContent
+import com.yiyue.reader.domain.model.ConnectionTestResult
 import com.yiyue.reader.domain.model.ContentBlock
 import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
 import com.yiyue.reader.domain.model.TextKind
+import com.yiyue.reader.domain.model.UsageStats
+import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -985,5 +1000,228 @@ class RoomMigrationAndStartupTest {
         assertEquals(21f, restored.reading.fontSizeSp)
         assertTrue(restored.reading.bookshelfGrid)
         assertEquals("sk-test", restored.translation.primary.apiKey)
+    }
+
+    private fun stubSettingsRepository(): SettingsRepository = object : SettingsRepository {
+        private val state = MutableStateFlow(AppSettings())
+        override val settings: StateFlow<AppSettings> = state
+        override val isUsingFallbackKeyStorage: StateFlow<Boolean> = MutableStateFlow(false)
+        override suspend fun update(transform: (AppSettings) -> AppSettings) {
+            state.value = transform(state.value)
+        }
+        override suspend fun fetchModels(config: ApiConfig): List<String> = emptyList()
+        override suspend fun testConnection(config: ApiConfig): ConnectionTestResult =
+            ConnectionTestResult(true, "ok", 1L)
+        override fun observeUsage(): Flow<UsageStats> = emptyFlow()
+        override suspend fun resetUsage() = Unit
+        override fun observeCacheStats(): Flow<CacheStats> = emptyFlow()
+        override suspend fun clearUncollectedCache(): String = ""
+        override suspend fun exportShareable(target: Uri): String = ""
+        override suspend fun exportFullBackup(target: Uri): String = ""
+        override suspend fun importBackup(source: Uri): String = ""
+    }
+
+    @Test
+    fun chapterReopenAndRefetch_preserveTranslationsAndDiscoverDirectoryToc() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        deleteExistingDb(ctx)
+        val roomDb = YiYueRoomDatabase.create(ctx)
+        val ch1Hits = AtomicInteger(0)
+        val ch2Hits = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val indexHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <title>Embarrassing Emily</title>
+              <link rel="next" href="EmbarrassingEmily1.html"/>
+              <meta name="dcterms.creator" content="Mudak"/>
+            </head>
+            <body>
+              <nav class="arrows"><a href="EmbarrassingEmily1.html"> →</a></nav>
+              <article id="mcstories">
+                <h3 class="title">Embarrassing Emily</h3>
+                <table class="index" id="index">
+                  <tr><td><a href="EmbarrassingEmily1.html">Days 1-2</a></td></tr>
+                  <tr><td><a href="EmbarrassingEmily2.html">Day 3</a></td></tr>
+                </table>
+              </article>
+            </body>
+            </html>
+        """.trimIndent()
+        val ch1Html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <title>Embarrassing Emily (1 of 2)</title>
+              <link rel="contents" href="index.html"/>
+              <link rel="next" href="EmbarrassingEmily2.html"/>
+              <meta name="dcterms.creator" content="Mudak"/>
+            </head>
+            <body>
+              <nav class="story"><a href="index.html">Story: Embarrassing Emily</a></nav>
+              <nav class="chapter">1 of 2<a href="EmbarrassingEmily2.html"> →</a></nav>
+              <article id="mcstories">
+                <h3 class="title">Embarrassing Emily</h3>
+                <p>Emily hurried across the quad toward the research laboratory before dawn.</p>
+                <p>The professor greeted her at the entrance and handed over a thick folder.</p>
+                <p>She opened the door and stepped inside the quiet testing room.</p>
+                <p>Every monitor along the curved wall glowed softly in the morning dimness.</p>
+              </article>
+            </body>
+            </html>
+        """.trimIndent()
+        val ch2Html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <title>Embarrassing Emily (2 of 2)</title>
+              <link rel="contents" href="index.html"/>
+              <link rel="prev" href="EmbarrassingEmily1.html"/>
+              <meta name="dcterms.creator" content="Mudak"/>
+            </head>
+            <body>
+              <nav class="story"><a href="index.html">Story: Embarrassing Emily</a></nav>
+              <nav class="chapter"><a href="EmbarrassingEmily1.html">← </a>2 of 2</nav>
+              <article id="mcstories">
+                <h3 class="title">Embarrassing Emily</h3>
+                <p>The receptionist nodded pleasantly from behind the oak counter and said, “Yes. And you are?”</p>
+                <p>“Emily. … Emily Fountainbleu. I have an appointment with the campus advisor this morning.”</p>
+                <p>“Just a moment.”</p>
+                <p>Emily paced slowly around the quiet waiting area, clutching her notebook tightly against her chest.</p>
+                <p>A minute later the campus officer strode into the hall and smiled warmly, “I was hoping to see you today.”</p>
+              </article>
+            </body>
+            </html>
+        """.trimIndent()
+
+        fun respondHtml(ex: com.sun.net.httpserver.HttpExchange, html: String) {
+            val bytes = html.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+
+        server.createContext("/EmbarrassingEmily") { ex ->
+            when (ex.requestURI.path) {
+                "/EmbarrassingEmily", "/EmbarrassingEmily/", "/EmbarrassingEmily/index.html" -> respondHtml(ex, indexHtml)
+                "/EmbarrassingEmily/EmbarrassingEmily1.html" -> {
+                    ch1Hits.incrementAndGet()
+                    respondHtml(ex, ch1Html)
+                }
+                "/EmbarrassingEmily/EmbarrassingEmily2.html" -> {
+                    ch2Hits.incrementAndGet()
+                    respondHtml(ex, ch2Html)
+                }
+                else -> {
+                    ex.sendResponseHeaders(404, -1)
+                    ex.close()
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val ch1Url = "$base/EmbarrassingEmily/EmbarrassingEmily1.html"
+            val ch2Url = "$base/EmbarrassingEmily/EmbarrassingEmily2.html"
+            val indexUrl = "$base/EmbarrassingEmily/index.html"
+            val db = YiYueDatabase(roomDb)
+            val extractor = NovelExtractorService(db, stubSettingsRepository(), LlmHttpClient())
+            val readerRepo = SqlReaderRepository(db) { extractor }
+
+            withContext(Dispatchers.IO) {
+                // 1. 从第一章 URL 入库：自动发现完整 2 章目录与真实章名（Days 1-2 / Day 3）
+                val (book, currentIdx) = extractor.discoverAndSaveBook(ch1Url)
+                assertEquals(0, currentIdx)
+                assertEquals("$base/EmbarrassingEmily", book.sourceUrl)
+                assertEquals("Mudak", book.author)
+                val chapters = db.listChapters(book.id)
+                assertEquals(2, chapters.size)
+                assertEquals("Days 1-2", chapters[0].titleOriginal)
+                assertEquals(ch1Url, chapters[0].url)
+                assertEquals("Day 3", chapters[1].titleOriginal)
+                assertEquals(ch2Url, chapters[1].url)
+
+                // 2. 打开包含 “Just a moment.” 对白的第二章并保存全部译文与中文标题
+                val ch2Loaded = readerRepo.loadChapter(book.id, 1)
+                assertEquals("Day 3", ch2Loaded.titleOriginal)
+                assertEquals(1, ch2Hits.get())
+                val ch2TextBlocks = ch2Loaded.blocks.filterIsInstance<ContentBlock.Text>()
+                assertTrue(ch2TextBlocks.size >= 4)
+                ch2TextBlocks.forEach { blk ->
+                    db.saveParagraphTranslation(
+                        bookId = book.id,
+                        chapterIndex = 1,
+                        paragraphIndex = blk.index,
+                        translation = "译文-${blk.index}",
+                        modelName = "test-model",
+                        viaBackup = false,
+                        manuallyEdited = false,
+                    )
+                }
+                db.updateChapterTitleZh(book.id, 1, "第三天")
+
+                // 3. 退出再点进第二章：不误判为坏缓存、不触发多余重抓、完整显示所有译文与中文标题
+                val reopened = readerRepo.loadChapter(book.id, 1)
+                assertEquals(1, ch2Hits.get())
+                assertEquals("第三天", reopened.titleZh)
+                val reopenedText = reopened.blocks.filterIsInstance<ContentBlock.Text>()
+                assertTrue(reopenedText.all { !it.translation.isNullOrBlank() })
+
+                // 4. 手动重抓第二章：fetchAndSaveChapter 必须回读数据库合并后的保留译文，绝不返回空译文壳
+                val refetched = readerRepo.refetchChapter(book.id, 1)
+                assertEquals(2, ch2Hits.get())
+                assertEquals("第三天", refetched.titleZh)
+                val refetchedText = refetched.blocks.filterIsInstance<ContentBlock.Text>()
+                assertTrue(refetchedText.all { !it.translation.isNullOrBlank() })
+
+                // 5. 从目录页 index.html 直接导入新书：不清空目录，不把 index.html 当正文
+                db.deleteBook(book.id)
+                val (fromIndexBook, idxFromToc) = extractor.discoverAndSaveBook(indexUrl)
+                assertEquals(0, idxFromToc)
+                val fromIndexChapters = db.listChapters(fromIndexBook.id)
+                assertEquals(2, fromIndexChapters.size)
+                assertEquals(ch1Url, fromIndexChapters[0].url)
+                assertEquals(ch2Url, fromIndexChapters[1].url)
+                assertFalse(db.getChapterFetchMeta(fromIndexBook.id, 0)!!.fetched)
+
+                // 6. 旧版遗留单章书自愈（sourceUrl = EmbarrassingEmily1.html，仅 1 章）：自动补全第二章并规范化 sourceUrl
+                db.deleteBook(fromIndexBook.id)
+                val legacyBookId = "bk-legacy-emily"
+                db.upsertBook(
+                    Book(
+                        id = legacyBookId,
+                        titleZh = null,
+                        titleOriginal = "Embarrassing Emily",
+                        author = "mcstories.com",
+                        sourceSite = "127.0.0.1",
+                        sourceUrl = ch1Url,
+                        language = BookLanguage.ENGLISH,
+                        status = BookStatus.SERIALIZING,
+                        tags = emptyList(),
+                        isPrivate = false,
+                        totalChapters = 1,
+                        translatedChapters = 0,
+                        readingChapterIndex = 0,
+                        readingParagraphIndex = 0,
+                        readingChapterTitle = "Embarrassing Emily",
+                        inShelf = true,
+                    ),
+                )
+                db.insertChapterPlaceholders(legacyBookId, listOf(ch1Url to "Embarrassing Emily"))
+                val healed = extractor.healBookIfNeeded(legacyBookId)
+                assertTrue(healed)
+                assertEquals("$base/EmbarrassingEmily", db.getBook(legacyBookId)!!.sourceUrl)
+                val healedChapters = db.listChapters(legacyBookId)
+                assertEquals(2, healedChapters.size)
+                assertEquals(ch2Url, healedChapters[1].url)
+                assertEquals("Day 3", healedChapters[1].titleOriginal)
+            }
+        } finally {
+            server.stop(0)
+            roomDb.close()
+            deleteExistingDb(ctx)
+        }
     }
 }

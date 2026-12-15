@@ -3,6 +3,7 @@ package com.yiyue.reader.backend.extractor
 import android.webkit.CookieManager
 import com.yiyue.reader.backend.db.SitePatchRecord
 import com.yiyue.reader.backend.db.YiYueDatabase
+import com.yiyue.reader.backend.db.isChapterCacheInvalid
 import com.yiyue.reader.backend.translator.LlmHttpClient
 import com.yiyue.reader.domain.contract.SettingsRepository
 import com.yiyue.reader.domain.model.Book
@@ -20,6 +21,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 
 data class ExtractedChapterPayload(
     val titleOriginal: String,
@@ -167,9 +169,10 @@ class NovelExtractorService(
                 }
             }
 
-            db.getBook(bookId)?.let { curBook ->
-                val pollutedOrig = SiteRules.isAgeGateOrErrorText(curBook.titleOriginal)
-                val pollutedZh = SiteRules.isAgeGateOrErrorText(curBook.titleZh)
+            val curBook = db.getBook(bookId)
+            curBook?.let {
+                val pollutedOrig = SiteRules.isAgeGateOrErrorText(it.titleOriginal)
+                val pollutedZh = SiteRules.isAgeGateOrErrorText(it.titleZh)
                 if ((pollutedOrig || pollutedZh) && !SiteRules.isAgeGateOrErrorText(stitched.bookTitleOriginal)) {
                     db.updateBookMetadata(
                         bookId = bookId,
@@ -180,11 +183,18 @@ class NovelExtractorService(
                 }
             }
 
+            val existingChapter = db.bookChapterDao.getChapter(bookId, chapterIndex)
+            val resolvedTitleOriginal = resolveChapterTitleOriginal(
+                extractedTitle = stitched.titleOriginal,
+                existingTocTitle = existingChapter?.titleOriginal,
+                bookTitle = curBook?.titleOriginal ?: stitched.bookTitleOriginal,
+            )
+
             val total = db.listChapters(bookId).size.coerceAtLeast(chapterIndex + 1)
             val content = ChapterContent(
                 bookId = bookId,
                 chapterIndex = chapterIndex,
-                titleOriginal = stitched.titleOriginal,
+                titleOriginal = resolvedTitleOriginal,
                 titleZh = null,
                 url = url,
                 blocks = stitched.blocks,
@@ -193,7 +203,8 @@ class NovelExtractorService(
                 hasNext = chapterIndex < total - 1,
             )
             db.saveChapterContent(content, preserveExistingTranslations = true)
-            content
+            // 必须回读数据库合并后的章节，确保 preserveExistingTranslations 保留的已有译文与中文标题立即反馈给阅读器
+            db.loadChapterContent(bookId, chapterIndex) ?: content
         }
 
     fun extractFromDocument(doc: Document, baseUrl: String, rule: SiteRule?): ExtractedChapterPayload =
@@ -236,7 +247,7 @@ class NovelExtractorService(
                 }
                 val hasValidBlocks = curContent != null &&
                     (curTextCount >= 2 || (curHasImages && incomingTextCount < 2)) &&
-                    curContent.blocks.none { it is ContentBlock.Text && SiteRules.isAgeGateOrErrorText(it.original) }
+                    !isChapterCacheInvalid(curContent)
                 if (!hasValidBlocks) {
                     val total = chaptersAfterHeal.size.coerceAtLeast(targetIdx + 1)
                     db.saveChapterContent(
@@ -290,7 +301,7 @@ class NovelExtractorService(
             val tocDoc = runCatching { Jsoup.parse(fetchHtml(tocUrl), tocUrl) }.getOrNull()
             if (tocDoc != null) {
                 val tocChapters = discoverChaptersFromDoc(tocDoc, tocUrl, storyKey)
-                if (tocChapters.size >= 2) {
+                if (tocChapters.size >= 2 || (tocChapters.size == 1 && SiteRules.isTocIndexUrl(cleanUrl, storyKey))) {
                     discoveredList.clear()
                     discoveredList.addAll(tocChapters)
                 }
@@ -310,16 +321,34 @@ class NovelExtractorService(
             bestBookTitle = SiteRules.humanizeSlugFromUrl(cleanUrl) ?: payload.titleOriginal
         }
 
+        val isCurrentUrlTocPage = SiteRules.isTocIndexUrl(cleanUrl, storyKey)
         if (discoveredList.none { SiteRules.cleanUrl(it.first) == cleanUrl }) {
-            val merged = mutableListOf<Pair<String, String>>()
-            payload.prevUrl?.let { merged.add(SiteRules.cleanUrl(it) to "上一章") }
-            merged.add(cleanUrl to payload.titleOriginal)
-            payload.nextUrl?.let { merged.add(SiteRules.cleanUrl(it) to "下一章") }
-            discoveredList.clear()
-            discoveredList.addAll(merged.distinctBy { it.first })
+            if (isCurrentUrlTocPage && discoveredList.isNotEmpty()) {
+                // 从作品目录页（如 /Story/index.html 或 /Story/）加入书架/精读时，完整保留解析到的章节目录，严禁覆写为空壳目录页
+            } else if (discoveredList.size >= 2) {
+                // 已成功提取到多章目录但当前章节 URL 未完全命中列表时，追加当前章而非丢弃整份目录
+                discoveredList.add(cleanUrl to payload.titleOriginal)
+            } else {
+                val merged = mutableListOf<Pair<String, String>>()
+                payload.prevUrl?.let { merged.add(SiteRules.cleanUrl(it) to "上一章") }
+                merged.add(cleanUrl to payload.titleOriginal)
+                payload.nextUrl?.let { merged.add(SiteRules.cleanUrl(it) to "下一章") }
+                discoveredList.clear()
+                discoveredList.addAll(merged.distinctBy { it.first })
+            }
         }
 
         val currentIdx = discoveredList.indexOfFirst { SiteRules.cleanUrl(it.first) == cleanUrl }.coerceAtLeast(0)
+        val currentChapterTocTitle = discoveredList.getOrNull(currentIdx)?.second
+        val resolvedCurrentChapterTitle = if (isCurrentUrlTocPage && discoveredList.none { SiteRules.cleanUrl(it.first) == cleanUrl }) {
+            currentChapterTocTitle ?: payload.titleOriginal
+        } else {
+            resolveChapterTitleOriginal(
+                extractedTitle = payload.titleOriginal,
+                existingTocTitle = currentChapterTocTitle,
+                bookTitle = bestBookTitle,
+            )
+        }
         val host = parseHttpUrl(cleanUrl)?.host.orEmpty()
         val sampleText = payload.blocks.filterIsInstance<ContentBlock.Text>().take(5).joinToString(" ") { it.original }
         val lang = SiteRules.detectLanguage(sampleText + payload.titleOriginal, rule?.defaultLanguage ?: BookLanguage.ENGLISH)
@@ -342,7 +371,7 @@ class NovelExtractorService(
             translatedChapters = 0,
             readingChapterIndex = currentIdx,
             readingParagraphIndex = 0,
-            readingChapterTitle = payload.titleOriginal,
+            readingChapterTitle = resolvedCurrentChapterTitle,
             readingScrollOffset = 0,
             inShelf = inShelf,
             lastReadAt = System.currentTimeMillis(),
@@ -350,27 +379,38 @@ class NovelExtractorService(
         db.upsertBook(book)
         db.insertChapterPlaceholders(bookId, discoveredList)
 
-        val chapterContent = ChapterContent(
-            bookId = bookId,
-            chapterIndex = currentIdx,
-            titleOriginal = payload.titleOriginal,
-            titleZh = null,
-            url = cleanUrl,
-            blocks = payload.blocks,
-            choices = payload.choices,
-            hasPrev = currentIdx > 0,
-            hasNext = currentIdx < discoveredList.size - 1,
-        )
-        db.saveChapterContent(chapterContent, preserveExistingTranslations = true)
+        // 若从目录索引页导入且已发现真实章节列表，则不将目录页 HTML 误保存为第一章正文，交由阅读器按真实首章 URL 拉取
+        val shouldPersistCurrentBlocks = !(isCurrentUrlTocPage && discoveredList.none { SiteRules.cleanUrl(it.first) == cleanUrl })
+        if (shouldPersistCurrentBlocks) {
+            val chapterContent = ChapterContent(
+                bookId = bookId,
+                chapterIndex = currentIdx,
+                titleOriginal = resolvedCurrentChapterTitle,
+                titleZh = null,
+                url = cleanUrl,
+                blocks = payload.blocks,
+                choices = payload.choices,
+                hasPrev = currentIdx > 0,
+                hasNext = currentIdx < discoveredList.size - 1,
+            )
+            db.saveChapterContent(chapterContent, preserveExistingTranslations = true)
+        }
         (db.getBook(bookId) ?: book) to currentIdx
     }
 
     /** 检查连载更新与目录补全：抓取目录并与本地章节表对比，返回新增的 chapterIndex 列表 */
-    suspend fun refreshBookChapters(bookId: String, sourceUrl: String): List<Int> = withContext(Dispatchers.IO) {
+    suspend fun refreshBookChapters(
+        bookId: String,
+        sourceUrl: String,
+        allowRealign: Boolean = true,
+    ): List<Int> = withContext(Dispatchers.IO) {
         val existingChapters = db.listChapters(bookId)
         val existingUrls = existingChapters.map { SiteRules.cleanUrl(it.url) }.toSet()
         val rule = SiteRules.match(sourceUrl, db)
         val storyKey = SiteRules.chapterStoryKey(sourceUrl)
+        if (storyKey.startsWith("http") && SiteRules.cleanUrl(sourceUrl) != storyKey) {
+            db.updateBookSourceUrlIfAvailable(bookId, storyKey)
+        }
 
         val found = mutableListOf<Pair<String, String>>()
         if (storyKey.startsWith("http")) {
@@ -380,7 +420,7 @@ class NovelExtractorService(
             }
         }
 
-        if (existingChapters.size == 1 && found.size >= 2) {
+        if (allowRealign && existingChapters.size == 1 && found.size >= 2) {
             val realignedIdx = db.realignSingleChapterBookToToc(bookId, found)
             if (realignedIdx != null) {
                 return@withContext (0 until found.size).filter { it != realignedIdx }
@@ -388,23 +428,37 @@ class NovelExtractorService(
         }
 
         val lastUrl = existingChapters.lastOrNull()?.url?.takeIf { it.startsWith("http") } ?: sourceUrl
-        if (found.isEmpty()) {
+        if (found.size < 2) {
             val doc = runCatching { Jsoup.parse(fetchHtml(lastUrl), lastUrl) }.getOrNull()
             if (doc != null) {
-                found.addAll(discoverChaptersFromDoc(doc, lastUrl, storyKey))
+                val discovered = discoverChaptersFromDoc(doc, lastUrl, storyKey)
+                if (discovered.size > found.size) {
+                    found.clear()
+                    found.addAll(discovered)
+                }
             }
         }
 
-        var cursor: String? = lastUrl
-        var steps = 0
-        while (cursor != null && steps < 5) {
-            steps++
-            val cDoc = runCatching { Jsoup.parse(fetchHtml(cursor), cursor) }.getOrNull() ?: break
-            val next = NovelLinkNavigator.findChapterLink(cDoc, "next", cursor, rule, skipIntraPage = true) ?: break
-            val cleanNext = SiteRules.cleanUrl(next)
-            if (cleanNext in existingUrls || found.any { SiteRules.cleanUrl(it.first) == cleanNext }) break
-            found.add(cleanNext to "第 ${existingChapters.size + steps} 章")
-            cursor = cleanNext
+        if (allowRealign && existingChapters.size == 1 && found.size >= 2) {
+            val realignedIdx = db.realignSingleChapterBookToToc(bookId, found)
+            if (realignedIdx != null) {
+                return@withContext (0 until found.size).filter { it != realignedIdx }
+            }
+        }
+
+        // 仅在未能获取到完整目录页时，沿末章「下一章」链向后探测（最多 5 步）
+        if (found.size < 2) {
+            var cursor: String? = lastUrl
+            var steps = 0
+            while (cursor != null && steps < 5) {
+                steps++
+                val cDoc = runCatching { Jsoup.parse(fetchHtml(cursor), cursor) }.getOrNull() ?: break
+                val next = NovelLinkNavigator.findChapterLink(cDoc, "next", cursor, rule, skipIntraPage = true) ?: break
+                val cleanNext = SiteRules.cleanUrl(next)
+                if (cleanNext in existingUrls || found.any { SiteRules.cleanUrl(it.first) == cleanNext }) break
+                found.add(cleanNext to "第 ${existingChapters.size + steps} 章")
+                cursor = cleanNext
+            }
         }
 
         val newEntries = found.filter { SiteRules.cleanUrl(it.first) !in existingUrls }
@@ -419,12 +473,20 @@ class NovelExtractorService(
         val book = db.getBook(bookId) ?: return@withContext false
         val chapters = db.listChapters(bookId)
         val needsTitleFix = SiteRules.isAgeGateOrErrorText(book.titleOriginal) || SiteRules.isAgeGateOrErrorText(book.titleZh)
+        val canonicalStoryKey = book.sourceUrl.takeIf { it.startsWith("http") }?.let { SiteRules.chapterStoryKey(it) }
+        val needsSourceCanonicalize = canonicalStoryKey != null && SiteRules.cleanUrl(book.sourceUrl) != canonicalStoryKey
         val needsTocFix = chapters.size <= 1
-        if (!needsTitleFix && !needsTocFix) return@withContext false
+        if (!needsTitleFix && !needsTocFix && !needsSourceCanonicalize) return@withContext false
 
         var changed = false
-        val rule = SiteRules.match(book.sourceUrl, db)
-        val probeUrl = book.sourceUrl.takeIf { it.startsWith("http") }
+        if (needsSourceCanonicalize && canonicalStoryKey != null) {
+            if (db.updateBookSourceUrlIfAvailable(bookId, canonicalStoryKey)) {
+                changed = true
+            }
+        }
+        val effectiveSourceUrl = canonicalStoryKey ?: book.sourceUrl
+        val rule = SiteRules.match(effectiveSourceUrl, db)
+        val probeUrl = effectiveSourceUrl.takeIf { it.startsWith("http") }
             ?: chapters.firstOrNull()?.url?.takeIf { it.startsWith("http") }
 
         if (needsTitleFix && probeUrl != null) {
@@ -446,7 +508,7 @@ class NovelExtractorService(
         }
 
         if (needsTocFix && probeUrl != null) {
-            val added = runCatching { refreshBookChapters(bookId, book.sourceUrl) }.getOrDefault(emptyList())
+            val added = runCatching { refreshBookChapters(bookId, effectiveSourceUrl) }.getOrDefault(emptyList())
             if (added.isNotEmpty()) changed = true
         }
         changed
@@ -472,46 +534,189 @@ class NovelExtractorService(
         baseUrl: String,
         storyKey: String,
     ): List<Pair<String, String>> {
-        val dropdown = NovelLinkNavigator.extractChapterDropdown(doc, baseUrl)
-        if (dropdown.size >= 2) return dropdown
+        val direct = extractTocEntriesFromDoc(doc, baseUrl, baseUrl, storyKey)
+        if (direct.size >= 2) return direct
+        if (direct.size == 1 && SiteRules.isTocIndexUrl(baseUrl, storyKey)) return direct
 
-        val links = doc.select("a[href]").mapNotNull { a ->
-            val url = NovelLinkNavigator.resolveUrl(baseUrl, a.attr("href")) ?: return@mapNotNull null
-            val clean = SiteRules.cleanUrl(url)
-            if (clean == storyKey || !SiteRules.isSameStoryUrl(clean, baseUrl, storyKey)) return@mapNotNull null
-            val title = SiteRules.normalizeParagraph(a.text()).ifEmpty { "章节" }
-            if (title.length > 140) return@mapNotNull null
-            clean to title
-        }.distinctBy { it.first }
-
-        if (links.size >= 2) return NovelLinkNavigator.normalizeOrderedChapterLinks(links)
-
-        val tocAnchor = doc.select("a[href]").firstOrNull { a ->
-            val t = a.text().trim()
-            val url = NovelLinkNavigator.resolveUrl(baseUrl, a.attr("href"))?.let { SiteRules.cleanUrl(it) }
-            (url == storyKey && SiteRules.cleanUrl(baseUrl) != storyKey) ||
-                Regex("""(?:story\s+index|table\s+of\s+contents|chapter\s+index|chapter\s+list|章节目录|目录|目次|^index$|^toc$)""", RegexOption.IGNORE_CASE).containsMatchIn(t)
-        }
-        val tocUrl = tocAnchor?.let { NovelLinkNavigator.resolveUrl(baseUrl, it.attr("href")) }
-            ?: storyKey.takeIf { it.startsWith("http") && it != SiteRules.cleanUrl(baseUrl) }
+        val tocUrl = findTocUrl(doc, baseUrl, storyKey)
         if (tocUrl != null) {
             val tocDoc = runCatching { Jsoup.parse(fetchHtml(tocUrl), tocUrl) }.getOrNull()
             if (tocDoc != null) {
-                val tocLinks = tocDoc.select("a[href]").mapNotNull { a ->
-                    val url = NovelLinkNavigator.resolveUrl(tocUrl, a.attr("href")) ?: return@mapNotNull null
-                    val clean = SiteRules.cleanUrl(url)
-                    if (clean == SiteRules.cleanUrl(tocUrl) || !SiteRules.isSameStoryUrl(clean, baseUrl, storyKey)) return@mapNotNull null
-                    val title = SiteRules.normalizeParagraph(a.text()).ifEmpty { "章节" }
-                    if (title.length > 140) return@mapNotNull null
-                    clean to title
-                }.distinctBy { it.first }
-                if (tocLinks.size >= 2) return NovelLinkNavigator.normalizeOrderedChapterLinks(tocLinks)
+                val tocLinks = extractTocEntriesFromDoc(tocDoc, tocUrl, baseUrl, storyKey)
+                if (tocLinks.size >= 2) return tocLinks
+                if (tocLinks.size == 1 && SiteRules.isTocIndexUrl(tocUrl, storyKey)) return tocLinks
             }
         }
         return emptyList()
     }
 
     companion object {
+        private val genericChapterTitleRegex = Regex(
+            """^(?:第\s*\d+\s*章|chapter\s*\d+|新章节|未命名章节|上一章|下一章|章节)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val pureNavLinkTextRegex = Regex(
+            """^(?:[«‹←⬅<>\s\[\]【】()（）—\-]*)(?:next(?:\s+(?:chapter|page|part|episode))?|prev(?:ious)?(?:\s+(?:chapter|page|part|episode))?|first(?:\s+chapter)?|last(?:\s+chapter)?|start\s+reading|continue(?:\s+reading)?|下一[章節节頁页话話回卷篇]|下[章頁页回]|后一[章頁页]|上一[章節节頁页话話回卷篇]|上[章頁页回]|前一[章頁页]|次へ|次の[話ページ章]|次[話章]|前へ|前の[話ページ章]|前[話章]|›|»|→|>>|＞|‹|«|←|<<|＜|➡|➔|⬅)(?:[»›→➡➔<>\s\[\]【】()（）—\-]*)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val navArrowOrPagerIdentRegex = Regex(
+            """\b(?:arrows|chapter|site|story|chapter-nav(?:igation)?|nav-buttons|novelview_pager|pager|pagination)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val tocContainerIdentRegex = Regex(
+            """\b(?:index|toc|chapter-list|chapters|story-index|contents)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val tocAnchorTextRegex = Regex(
+            """(?:story\s+index|table\s+of\s+contents|chapter\s+index|chapter\s+list|章节目录|目录|目次|^index$|^toc$|^story\s*[:：])""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** 若章节页内抽取的标题与整本书名重复（含带 ` (1 of 2)` 页码后缀），优先保留目录中更具区分度的章节副标题（如 Days 1-2 / Day 3） */
+        internal fun resolveChapterTitleOriginal(
+            extractedTitle: String,
+            existingTocTitle: String?,
+            bookTitle: String?,
+        ): String {
+            val cleanExtracted = extractedTitle.trim()
+            val strippedExtracted = cleanExtracted
+                .replace(Regex("""\s*\(\s*\d+\s*(?:of|/)\s*\d+\s*\)$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val cleanToc = existingTocTitle?.trim().orEmpty()
+            val cleanBook = bookTitle?.trim().orEmpty()
+            val hasDescriptiveToc = cleanToc.isNotEmpty() &&
+                !genericChapterTitleRegex.matches(cleanToc) &&
+                !SiteRules.isAgeGateOrErrorText(cleanToc)
+            if (hasDescriptiveToc &&
+                (cleanExtracted.isEmpty() ||
+                    SiteRules.isAgeGateOrErrorText(cleanExtracted) ||
+                    (cleanBook.isNotEmpty() &&
+                        (cleanExtracted.equals(cleanBook, ignoreCase = true) || strippedExtracted.equals(cleanBook, ignoreCase = true)) &&
+                        !cleanToc.equals(cleanBook, ignoreCase = true)))
+            ) {
+                return cleanToc
+            }
+            return cleanExtracted.ifEmpty { cleanToc.ifEmpty { "未命名章节" } }
+        }
+
+        private fun isInNavArrowOrPager(a: Element): Boolean {
+            val rel = a.attr("rel")
+            if (rel.contains("next", ignoreCase = true) || rel.contains("prev", ignoreCase = true)) return true
+            for (parent in a.parents().take(3)) {
+                val tag = parent.tagName().lowercase()
+                val ident = "${parent.id()} ${parent.className()} ${parent.attr("aria-label")}"
+                if (tag == "nav" && navArrowOrPagerIdentRegex.containsMatchIn(ident) && !tocContainerIdentRegex.containsMatchIn(ident)) {
+                    return true
+                }
+                if (tag != "nav" && Regex("""\b(?:chapter-nav(?:igation)?|nav-buttons|novelview_pager|pager|pagination)\b""", RegexOption.IGNORE_CASE).containsMatchIn(ident)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun tocLinkScore(a: Element): Int {
+            for (parent in a.parents().take(4)) {
+                val tag = parent.tagName().lowercase()
+                val ident = "${parent.id()} ${parent.className()}"
+                if ((tag == "table" || tag == "ol" || tag == "ul" || tag == "div" || tag == "section") &&
+                    tocContainerIdentRegex.containsMatchIn(ident)
+                ) {
+                    return 3
+                }
+                if (tag == "table" || tag == "ol" || tag == "ul" || tag == "article" || tag == "main") {
+                    return 2
+                }
+            }
+            return 1
+        }
+
+        /**
+         * 从单个 HTML 文档中提取同书章节目录条目：
+         * - 优先识别下拉章节选择器；
+         * - 排除目录索引页自身、上一章/下一章纯箭头导航链接（避免 `→` 覆写真实章名，也避免双箭头误触发跳过真实目录页）；
+         * - 同 URL 多次出现时保留高优先级目录容器内的真实章节标题。
+         */
+        internal fun extractTocEntriesFromDoc(
+            doc: Document,
+            pageUrl: String,
+            originUrl: String,
+            storyKey: String,
+        ): List<Pair<String, String>> {
+            val dropdown = NovelLinkNavigator.extractChapterDropdown(doc, pageUrl)
+            if (dropdown.size >= 2) return dropdown
+
+            val collected = LinkedHashMap<String, Pair<String, Int>>()
+            for (a in doc.select("a[href]")) {
+                if (NovelDomAnalyzer.isElementOrAncestorHidden(a)) continue
+                val resolved = NovelLinkNavigator.resolveUrl(pageUrl, a.attr("href")) ?: continue
+                val clean = SiteRules.cleanUrl(resolved)
+                if (SiteRules.isTocIndexUrl(clean, storyKey) || !SiteRules.isSameStoryUrl(clean, originUrl, storyKey)) {
+                    continue
+                }
+                if (isInNavArrowOrPager(a)) continue
+                val title = SiteRules.normalizeParagraph(a.text())
+                if (title.isEmpty() || title.length > 140 || pureNavLinkTextRegex.matches(title)) continue
+                val score = tocLinkScore(a)
+                val existing = collected[clean]
+                if (existing == null || score > existing.second) {
+                    collected[clean] = title to score
+                }
+            }
+
+            val entries = collected.entries.map { it.key to it.value.first }
+            if (entries.size >= 2) return NovelLinkNavigator.normalizeOrderedChapterLinks(entries)
+            if (entries.size == 1 && SiteRules.isTocIndexUrl(pageUrl, storyKey)) return entries
+
+            // 单章作品的目录索引页（如 mcstories 无目录表、仅有一个 `→` 或 `<link rel="next">` 指向唯一正文页）
+            if (entries.isEmpty() && SiteRules.isTocIndexUrl(pageUrl, storyKey)) {
+                val singleTarget = doc.selectFirst("link[rel~=\"next\"], a[rel~=\"next\"], nav.arrows a[href]")
+                    ?.let { el -> NovelLinkNavigator.resolveUrl(pageUrl, el.attr("href")) }
+                    ?.let { SiteRules.cleanUrl(it) }
+                    ?.takeIf { !SiteRules.isTocIndexUrl(it, storyKey) && SiteRules.isSameStoryUrl(it, originUrl, storyKey) }
+                if (singleTarget != null) {
+                    val bookTitle = NovelDomAnalyzer.extractBookTitle(doc, pageUrl, SiteRules.match(pageUrl, null), "")
+                        .takeUnless { SiteRules.isAgeGateOrErrorText(it) }
+                        ?: "第 1 章"
+                    return listOf(singleTarget to bookTitle)
+                }
+            }
+            return entries
+        }
+
+        /** 从章节页中发现同站目录页 URL（支持 `<link rel="contents|index">`、`<nav class="story">`、目录锚点与规范 `storyKey`） */
+        internal fun findTocUrl(doc: Document, baseUrl: String, storyKey: String): String? {
+            val cleanBase = SiteRules.cleanUrl(baseUrl)
+            val baseHost = parseHttpUrl(cleanBase)?.host.orEmpty()
+            fun isDifferentSameHost(cand: String): Boolean {
+                val clean = SiteRules.cleanUrl(cand)
+                if (clean == cleanBase) return false
+                if (SiteRules.isTocIndexUrl(clean, storyKey) && SiteRules.isTocIndexUrl(cleanBase, storyKey)) return false
+                return baseHost.isNotEmpty() && parseHttpUrl(clean)?.host.equals(baseHost, ignoreCase = true)
+            }
+
+            for (el in doc.select("link[rel~=\"contents\"], link[rel~=\"index\"], a[rel~=\"contents\"], a[rel~=\"index\"]")) {
+                val resolved = NovelLinkNavigator.resolveUrl(baseUrl, el.attr("href")) ?: continue
+                if (isDifferentSameHost(resolved)) return SiteRules.cleanUrl(resolved)
+            }
+
+            for (a in doc.select("nav.story a[href], a[href]")) {
+                val resolved = NovelLinkNavigator.resolveUrl(baseUrl, a.attr("href")) ?: continue
+                if (!isDifferentSameHost(resolved)) continue
+                val clean = SiteRules.cleanUrl(resolved)
+                val text = SiteRules.normalizeParagraph(a.text())
+                if (SiteRules.isTocIndexUrl(clean, storyKey) || tocAnchorTextRegex.containsMatchIn(text)) {
+                    return clean
+                }
+            }
+
+            return storyKey.takeIf {
+                it.startsWith("http") &&
+                    !SiteRules.isTocIndexUrl(cleanBase, storyKey) &&
+                    SiteRules.cleanUrl(it) != cleanBase
+            }
+        }
+
         fun extractFromDocument(doc: Document, baseUrl: String, rule: SiteRule?): ExtractedChapterPayload =
             NovelDomAnalyzer.extractFromDocument(doc, baseUrl, rule)
 

@@ -51,6 +51,9 @@ interface BookChapterDao {
     @Query("UPDATE books SET author = :author WHERE id = :bookId")
     fun updateBookAuthor(bookId: String, author: String)
 
+    @Query("UPDATE books SET source_url = :sourceUrl WHERE id = :bookId")
+    fun updateBookSourceUrl(bookId: String, sourceUrl: String): Int
+
     @Query("UPDATE books SET in_shelf = :inShelf WHERE id = :bookId")
     fun setBookInShelf(bookId: String, inShelf: Int)
 

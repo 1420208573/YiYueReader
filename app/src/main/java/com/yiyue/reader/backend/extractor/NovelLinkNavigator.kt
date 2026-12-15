@@ -47,10 +47,10 @@ internal object NovelLinkNavigator {
             ?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
     }
 
-    /** 通用章节目录排序规整：若章节 URL 普遍带章号（如 /1..N、chapter-1..N、01.html），按章号升序排列 */
+    /** 通用章节目录排序规整：若章节 URL 普遍带章号（如 /1..N、chapter-1..N、01.html、Story1.html..Story10.html），按章号升序排列 */
     fun normalizeOrderedChapterLinks(links: List<Pair<String, String>>): List<Pair<String, String>> {
         if (links.size < 2) return links
-        val chapNumRegex = Regex("""(?:/|[-_=])(\d+)(?:\.html?)?$""", RegexOption.IGNORE_CASE)
+        val chapNumRegex = Regex("""(?:[/\-_=]|[a-z])(\d+)(?:\.html?)?$""", RegexOption.IGNORE_CASE)
         val extractedNums = links.map { chapNumRegex.find(it.first)?.groupValues?.get(1)?.toIntOrNull() }
         val ratio = extractedNums.count { it != null }.toDouble() / links.size
         if (ratio >= 0.85) {
@@ -65,6 +65,30 @@ internal object NovelLinkNavigator {
         return links
     }
 
+    /** 检测页面是否已明确处于末章（如存在显式上一章/章节导航栏或「2 of 2」终端计数），防止盲猜不存在的 N+1 404 章节 */
+    private fun looksLikeTerminalChapterForGuess(doc: Document, rule: SiteRule?): Boolean {
+        val ratioText = buildString {
+            append(doc.title())
+            doc.select("nav.chapter, .chapter-nav, .chapter-navigation").forEach {
+                append(' ')
+                append(it.text())
+            }
+        }
+        val ratioMatch = Regex("""\b(\d{1,4})\s*(?:of|/)\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE).find(ratioText)
+        if (ratioMatch != null) {
+            val cur = ratioMatch.groupValues[1].toIntOrNull()
+            val total = ratioMatch.groupValues[2].toIntOrNull()
+            if (cur != null && total != null && total >= 1 && cur >= total) {
+                return true
+            }
+        }
+        if (doc.selectFirst("link[rel~=\"prev\"], a[rel~=\"prev\"]") != null) return true
+        val prevSel = rule?.prevChapterSelector
+        if (!prevSel.isNullOrBlank() && runCatching { doc.selectFirst(prevSel) }.getOrNull() != null) return true
+        if (doc.selectFirst("nav.chapter") != null) return true
+        return false
+    }
+
     fun findChapterLink(
         doc: Document,
         direction: String,
@@ -74,11 +98,13 @@ internal object NovelLinkNavigator {
     ): String? {
         val currentClean = SiteRules.cleanUrl(baseUrl)
         val currentHost = parseHttpUrl(baseUrl)?.host.orEmpty()
+        val storyKey = SiteRules.chapterStoryKey(currentClean)
         fun validCand(rawHref: String): String? {
             val resolved = resolveUrl(baseUrl, rawHref) ?: return null
             val cleaned = SiteRules.cleanUrl(resolved)
             if (cleaned == currentClean) return null
             if (skipIntraPage && resolved.contains("?page=")) return null
+            if (SiteRules.isTocIndexUrl(cleaned, storyKey)) return null
             return cleaned
         }
 
@@ -139,7 +165,9 @@ internal object NovelLinkNavigator {
                         return hit
                     }
                 }
-                if (rule?.guessNextChapter == true && direction == "next" && currentParsed != null) {
+                if (rule?.guessNextChapter == true && direction == "next" && currentParsed != null &&
+                    !looksLikeTerminalChapterForGuess(doc, rule)
+                ) {
                     val rawMatch = Regex("""^(.*?(?:/|[-_]))(\d+)(\.html?)?$""", RegexOption.IGNORE_CASE).find(rawBasePath)
                     val guessedPath = if (rawMatch != null) {
                         val rawPadded = targetNum.toString().padStart(rawMatch.groupValues[2].length, '0')
@@ -152,15 +180,34 @@ internal object NovelLinkNavigator {
             }
         }
 
-        // 文件名数字猜测（如 mcstories LordMay1.html -> LordMay2.html）
-        if (rule?.guessNextChapter == true && currentParsed != null) {
-            val htmlMatch = Regex("""^(.*?)(\d+)(\.html?)$""", RegexOption.IGNORE_CASE).find(rawBasePath)
-            if (htmlMatch != null) {
-                val num = htmlMatch.groupValues[2].toIntOrNull()
-                val targetNum = num?.plus(if (direction == "next") 1 else -1)
-                if (targetNum != null && targetNum >= 1) {
-                    val padded = targetNum.toString().padStart(htmlMatch.groupValues[2].length, '0')
-                    val guessedPath = "${htmlMatch.groupValues[1]}$padded${htmlMatch.groupValues[3]}"
+        // 文件名末尾数字匹配页面中的相邻链接（如 mcstories EmbarrassingEmily1.html -> EmbarrassingEmily2.html）
+        val htmlMatch = Regex("""^(.*?)(\d+)(\.html?)$""", RegexOption.IGNORE_CASE).find(basePath)
+        if (htmlMatch != null) {
+            val prefix = htmlMatch.groupValues[1]
+            val rawDigits = htmlMatch.groupValues[2]
+            val suffix = htmlMatch.groupValues[3]
+            val targetNum = rawDigits.toIntOrNull()?.plus(if (direction == "next") 1 else -1)
+            if (targetNum != null && targetNum >= 1) {
+                val unpaddedPath = "$prefix$targetNum$suffix"
+                val paddedPath = "$prefix${targetNum.toString().padStart(rawDigits.length, '0')}$suffix"
+                for (el in doc.select("a[href], link[href]")) {
+                    val hit = validCand(el.attr("href")) ?: continue
+                    val u = parseHttpUrl(hit) ?: continue
+                    val candPath = decodePath(u.rawPath).trimEnd('/')
+                    if (u.host.equals(currentHost, ignoreCase = true) && (candPath == unpaddedPath || candPath == paddedPath)) {
+                        return hit
+                    }
+                }
+                if (rule?.guessNextChapter == true && direction == "next" && currentParsed != null &&
+                    !looksLikeTerminalChapterForGuess(doc, rule)
+                ) {
+                    val rawHtmlMatch = Regex("""^(.*?)(\d+)(\.html?)$""", RegexOption.IGNORE_CASE).find(rawBasePath)
+                    val guessedPath = if (rawHtmlMatch != null) {
+                        val padded = targetNum.toString().padStart(rawHtmlMatch.groupValues[2].length, '0')
+                        "${rawHtmlMatch.groupValues[1]}$padded${rawHtmlMatch.groupValues[3]}"
+                    } else {
+                        paddedPath
+                    }
                     return SiteRules.cleanUrl(currentParsed.buildUrl(path = guessedPath))
                 }
             }
