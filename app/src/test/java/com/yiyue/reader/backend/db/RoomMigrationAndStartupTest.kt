@@ -6,7 +6,6 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
-import com.sun.net.httpserver.HttpServer
 import com.yiyue.reader.backend.db.room.YiYueRoomDatabase
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.translator.LlmHttpClient
@@ -24,7 +23,10 @@ import com.yiyue.reader.domain.model.ReaderThemeMode
 import com.yiyue.reader.domain.model.ReadingPrefs
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.UsageStats
-import java.net.InetSocketAddress
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -1011,7 +1013,7 @@ class RoomMigrationAndStartupTest {
         }
         override suspend fun fetchModels(config: ApiConfig): List<String> = emptyList()
         override suspend fun testConnection(config: ApiConfig): ConnectionTestResult =
-            ConnectionTestResult(true, "ok", 1L)
+            ConnectionTestResult(ok = true, latencyMs = 1L, message = "ok")
         override fun observeUsage(): Flow<UsageStats> = emptyFlow()
         override suspend fun resetUsage() = Unit
         override fun observeCacheStats(): Flow<CacheStats> = emptyFlow()
@@ -1028,7 +1030,7 @@ class RoomMigrationAndStartupTest {
         val roomDb = YiYueRoomDatabase.create(ctx)
         val ch1Hits = AtomicInteger(0)
         val ch2Hits = AtomicInteger(0)
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val indexHtml = """
             <!DOCTYPE html>
             <html>
@@ -1095,34 +1097,50 @@ class RoomMigrationAndStartupTest {
             </html>
         """.trimIndent()
 
-        fun respondHtml(ex: com.sun.net.httpserver.HttpExchange, html: String) {
-            val bytes = html.toByteArray(Charsets.UTF_8)
-            ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
-            ex.sendResponseHeaders(200, bytes.size.toLong())
-            ex.responseBody.use { it.write(bytes) }
-        }
-
-        server.createContext("/EmbarrassingEmily") { ex ->
-            when (ex.requestURI.path) {
-                "/EmbarrassingEmily", "/EmbarrassingEmily/", "/EmbarrassingEmily/index.html" -> respondHtml(ex, indexHtml)
-                "/EmbarrassingEmily/EmbarrassingEmily1.html" -> {
-                    ch1Hits.incrementAndGet()
-                    respondHtml(ex, ch1Html)
-                }
-                "/EmbarrassingEmily/EmbarrassingEmily2.html" -> {
-                    ch2Hits.incrementAndGet()
-                    respondHtml(ex, ch2Html)
-                }
-                else -> {
-                    ex.sendResponseHeaders(404, -1)
-                    ex.close()
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    socket.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                        val requestLine = reader.readLine().orEmpty()
+                        while (true) {
+                            val header = reader.readLine()
+                            if (header.isNullOrEmpty()) break
+                        }
+                        val path = requestLine.split(' ').getOrNull(1)?.substringBefore('?').orEmpty()
+                        val html: String? = when (path) {
+                            "/EmbarrassingEmily", "/EmbarrassingEmily/", "/EmbarrassingEmily/index.html" -> indexHtml
+                            "/EmbarrassingEmily/EmbarrassingEmily1.html" -> {
+                                ch1Hits.incrementAndGet()
+                                ch1Html
+                            }
+                            "/EmbarrassingEmily/EmbarrassingEmily2.html" -> {
+                                ch2Hits.incrementAndGet()
+                                ch2Html
+                            }
+                            else -> null
+                        }
+                        val out = s.getOutputStream()
+                        if (html != null) {
+                            val body = html.toByteArray(Charsets.UTF_8)
+                            val respHeader = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: text/html; charset=utf-8\r\n" +
+                                "Content-Length: ${body.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(respHeader.toByteArray(Charsets.US_ASCII))
+                            out.write(body)
+                        } else {
+                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        }
+                        out.flush()
+                    }
                 }
             }
-        }
-        server.start()
+        }.apply { isDaemon = true; start() }
 
         try {
-            val base = "http://127.0.0.1:${server.address.port}"
+            val base = "http://127.0.0.1:${server.localPort}"
             val ch1Url = "$base/EmbarrassingEmily/EmbarrassingEmily1.html"
             val ch2Url = "$base/EmbarrassingEmily/EmbarrassingEmily2.html"
             val indexUrl = "$base/EmbarrassingEmily/index.html"
@@ -1219,7 +1237,8 @@ class RoomMigrationAndStartupTest {
                 assertEquals("Day 3", healedChapters[1].titleOriginal)
             }
         } finally {
-            server.stop(0)
+            runCatching { server.close() }
+            runCatching { serverThread.join(1_000L) }
             roomDb.close()
             deleteExistingDb(ctx)
         }
