@@ -30,8 +30,8 @@ import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
 import com.yiyue.reader.domain.model.TranslationPrefs
 import com.yiyue.reader.domain.model.UsageStats
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
@@ -212,25 +212,39 @@ class TranslationEngineEndToEndTest {
     }
 
     private fun readHttpRequestBody(socket: java.net.Socket): String {
-        val input = socket.getInputStream()
-        val reader = BufferedReader(InputStreamReader(input, Charsets.UTF_8))
-        var contentLength = 0
+        val input = BufferedInputStream(socket.getInputStream())
+        val headerBuf = ByteArrayOutputStream()
+        var state = 0
         while (true) {
-            val line = reader.readLine() ?: break
-            if (line.isEmpty()) break
-            if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+            val b = input.read()
+            if (b < 0) break
+            headerBuf.write(b)
+            state = when {
+                state == 0 && b == '\r'.code -> 1
+                state == 1 && b == '\n'.code -> 2
+                state == 2 && b == '\r'.code -> 3
+                state == 3 && b == '\n'.code -> 4
+                b == '\r'.code -> 1
+                else -> 0
             }
+            if (state == 4) break
         }
+        val headersText = headerBuf.toString(Charsets.ISO_8859_1.name())
+        val contentLength = headersText.lines()
+            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.toIntOrNull()
+            ?: 0
         if (contentLength <= 0) return ""
-        val buf = CharArray(contentLength)
-        var read = 0
-        while (read < contentLength) {
-            val n = reader.read(buf, read, contentLength - read)
+        val bodyBytes = ByteArray(contentLength)
+        var offset = 0
+        while (offset < contentLength) {
+            val n = input.read(bodyBytes, offset, contentLength - offset)
             if (n <= 0) break
-            read += n
+            offset += n
         }
-        return String(buf, 0, read)
+        return String(bodyBytes, 0, offset, Charsets.UTF_8)
     }
 
     private fun writeSseResponse(
