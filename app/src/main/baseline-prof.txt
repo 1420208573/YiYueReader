@@ -1,0 +1,36 @@
+# 《译阅》ART Baseline Profiles（冷启动 -> 书架 -> 阅读器分页与流式翻译核心热路径）
+# 随 Release APK / AAB 编译为 assets/dexopt/baseline.prof，并由 androidx.profileinstaller 在安装/首启时预编译生效。
+
+# 1. 冷启动与容器初始化
+HSPLcom/yiyue/reader/YiYueApp;->**(**)**
+Lcom/yiyue/reader/YiYueApp;
+HSPLcom/yiyue/reader/MainActivity;->**(**)**
+Lcom/yiyue/reader/MainActivity;
+HSPLcom/yiyue/reader/domain/contract/AppContainer**;->**(**)**
+Lcom/yiyue/reader/domain/contract/AppContainer**;
+HSPLcom/yiyue/reader/backend/db/SettingsDataStore**;->**(**)**
+Lcom/yiyue/reader/backend/db/SettingsDataStore**;
+HSPLcom/yiyue/reader/backend/db/YiYueDatabase**;->**(**)**
+Lcom/yiyue/reader/backend/db/YiYueDatabase**;
+HSPLcom/yiyue/reader/backend/db/SqlBookshelfRepository**;->**(**)**
+HSPLcom/yiyue/reader/backend/db/SqlReaderRepository**;->**(**)**
+HSPLcom/yiyue/reader/backend/db/room/YiYueRoomDatabase**;->**(**)**
+HSPLcom/yiyue/reader/backend/db/room/BookChapterDao**;->**(**)**
+
+# 2. 导航外壳、护眼主题与图标
+HSPLcom/yiyue/reader/ui/YiYueRoot**;->**(**)**
+HSPLcom/yiyue/reader/ui/RootViewModel**;->**(**)**
+HSPLcom/yiyue/reader/ui/theme/**;->**(**)**
+Lcom/yiyue/reader/ui/theme/**;
+
+# 3. 书架首屏渲染与滚动
+HSPLcom/yiyue/reader/ui/bookshelf/**;->**(**)**
+Lcom/yiyue/reader/ui/bookshelf/**;
+
+# 4. 阅读器加载、中文排版分页与有序流式译文展示热路径
+HSPLcom/yiyue/reader/ui/reader/**;->**(**)**
+Lcom/yiyue/reader/ui/reader/**;
+HSPLcom/yiyue/reader/backend/translator/RealTranslationEngine**;->**(**)**
+HSPLcom/yiyue/reader/backend/translator/TranslationChunkingAndParsing**;->**(**)**
+HSPLcom/yiyue/reader/backend/translator/OrderedChunkDispatcher**;->**(**)**
+HSPLcom/yiyue/reader/backend/translator/TranslationPromptsAndGlossary**;->**(**)**

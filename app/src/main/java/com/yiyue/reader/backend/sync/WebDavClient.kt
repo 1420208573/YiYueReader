@@ -66,7 +66,7 @@ internal class WebDavClient {
             val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true)
             ) {
-                trimmed
+                SharedHttpClient.normalizeSensitiveEndpointUrl(trimmed)
             } else {
                 "https://$trimmed"
             }

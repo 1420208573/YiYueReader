@@ -564,4 +564,44 @@ class SiteRulesTest {
         )
         assertNull(SiteRules.humanizeSlugFromUrl("https://example.com/12345"))
     }
+
+    @Test
+    fun sharedHttpClient_privateLanAndSensitiveEndpointNormalization() {
+        // 本机与局域网私网地址放行 HTTP（兼容 Ollama / LM Studio / NAS WebDAV / Tailscale）
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://localhost:11434/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://127.0.0.1:11434/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://192.168.1.50:11434/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://10.0.0.8:5244/dav/"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://172.16.0.5:8080/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://172.31.255.10:8080/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://100.64.1.2:11434/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://ollama.local:11434/v1"))
+        assertTrue(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://[::1]:11434/v1"))
+
+        assertFalse(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://api.openai.com/v1"))
+        assertFalse(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://172.32.0.1/v1"))
+        assertFalse(SharedHttpClient.isPrivateOrLocalNetworkUrl("http://8.8.8.8/v1"))
+
+        // 已知公网云端服务商误填 http:// 时自动升级为 https://，局域网地址原样保留
+        assertEquals(
+            "https://api.openai.com/v1",
+            SharedHttpClient.normalizeSensitiveEndpointUrl("http://api.openai.com/v1"),
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1",
+            SharedHttpClient.normalizeSensitiveEndpointUrl("http://api.deepseek.com/v1"),
+        )
+        assertEquals(
+            "https://dav.jianguoyun.com/dav/",
+            SharedHttpClient.normalizeSensitiveEndpointUrl("http://dav.jianguoyun.com/dav/"),
+        )
+        assertEquals(
+            "http://192.168.1.50:11434/v1",
+            SharedHttpClient.normalizeSensitiveEndpointUrl("http://192.168.1.50:11434/v1"),
+        )
+        assertEquals(
+            "http://127.0.0.1:8080/v1",
+            SharedHttpClient.normalizeSensitiveEndpointUrl("http://127.0.0.1:8080/v1"),
+        )
+    }
 }

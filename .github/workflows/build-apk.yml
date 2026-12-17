@@ -80,8 +80,8 @@ jobs:
             echo "SIGNING_KEY_PASSWORD=android-ci-temp" >> "$GITHUB_ENV"
           fi
 
-      - name: Run Unit Tests & Release Vital Lint
-        run: ./gradlew testDebugUnitTest lintVitalRelease --no-daemon --stacktrace
+      - name: Run Unit Tests, AndroidTest Compilation & Release Vital Lint
+        run: ./gradlew testDebugUnitTest compileDebugAndroidTestKotlin lintVitalRelease --no-daemon --stacktrace
 
       - name: Build Signed Release APK & AAB (R8 Full Mode + Joint Resource Shrinking)
         run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
@@ -92,6 +92,7 @@ jobs:
           AAB_PATH=$(find app/build/outputs/bundle/release -name "*.aab" | head -n 1)
           echo "Built APK: $APK_PATH"
           echo "Built AAB: $AAB_PATH"
+          python3 -c "import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); prof=[n for n in z.namelist() if 'baseline.prof' in n]; print('Bundled ART Profiles:', prof); assert any(n.endswith('baseline.prof') for n in prof), 'Missing baseline.prof in release APK!'" "$APK_PATH"
           cp "$APK_PATH" YiYue-Android15.apk
           cp "$AAB_PATH" YiYue-Android15.aab
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then

@@ -39,6 +39,77 @@ object SharedHttpClient {
         "com.sg", "com.my", "com.br", "co.kr", "co.nz", "co.in",
     )
 
+    private val HTTPS_ONLY_SENSITIVE_DOMAINS = setOf(
+        "openai.com",
+        "deepseek.com",
+        "anthropic.com",
+        "generativelanguage.googleapis.com",
+        "openrouter.ai",
+        "groq.com",
+        "x.ai",
+        "moonshot.cn",
+        "dashscope.aliyuncs.com",
+        "volces.com",
+        "siliconflow.cn",
+        "bigmodel.cn",
+        "mistral.ai",
+        "together.xyz",
+        "fireworks.ai",
+        "jianguoyun.com",
+        "koofr.net",
+        "infinicloud.com",
+    )
+
+    /**
+     * 判断 URL 主机是否为本机回环或局域网私有地址（Ollama / LM Studio / 家庭 NAS / Tailscale 等）。
+     * 纯 JVM 实现，不触发任何 DNS 解析。
+     */
+    fun isPrivateOrLocalNetworkUrl(rawUrl: String): Boolean {
+        val host = extractHost(rawUrl) ?: return false
+        if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+        if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".internal")) {
+            return true
+        }
+        if (':' in host) {
+            val lower = host.lowercase(Locale.ROOT)
+            return lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:")
+        }
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { p -> p.toIntOrNull()?.takeIf { it in 0..255 } ?: return false }
+        val a = octets[0]
+        val b = octets[1]
+        return when {
+            a == 127 -> true // 127.0.0.0/8 loopback
+            a == 10 -> true // 10.0.0.0/8 RFC1918
+            a == 192 && b == 168 -> true // 192.168.0.0/16 RFC1918
+            a == 172 && b in 16..31 -> true // 172.16.0.0/12 RFC1918
+            a == 100 && b in 64..127 -> true // 100.64.0.0/10 CGNAT / Tailscale
+            a == 169 && b == 254 -> true // 169.254.0.0/16 link-local
+            else -> false
+        }
+    }
+
+    /**
+     * 针对携带 API Key / 账号密码的敏感接口 URL：
+     * 若误填了 `http://` 指向已知公网 HTTPS 云端服务商，自动升级为 `https://` 防止明文传输凭证；
+     * 局域网/本机私有地址（如 `http://192.168.1.10:11434/v1`）保持原样放行。
+     */
+    fun normalizeSensitiveEndpointUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true)) return trimmed
+        if (isPrivateOrLocalNetworkUrl(trimmed)) return trimmed
+        val host = extractHost(trimmed) ?: return trimmed
+        val isKnownHttpsProvider = HTTPS_ONLY_SENSITIVE_DOMAINS.any { domain ->
+            host == domain || host.endsWith(".$domain")
+        }
+        return if (isKnownHttpsProvider) {
+            "https://" + trimmed.substring(7)
+        } else {
+            trimmed
+        }
+    }
+
     /**
      * 精准判定两个 URL 是否属于同一主域（eTLD+1）。
      * 纯 JVM 实现（不依赖 Android Uri），支持忽略大小写、IPv4/IPv6 精确匹配及常见二级公共后缀。

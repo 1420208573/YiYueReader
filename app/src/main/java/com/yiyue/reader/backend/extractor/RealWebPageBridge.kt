@@ -161,12 +161,59 @@ class RealWebPageBridge(
         }
     }
 
-    private data class PendingDomUpdate(
+    internal data class PendingDomUpdate(
         val idx: Int,
         val text: String,
         val isPreview: Boolean,
         val viaBackup: Boolean,
     )
+
+    /**
+     * 原网页内联 DOM 更新合并器：
+     * - 持久记录已落地的 ParagraphDone 段落索引（跨多次 120ms 冲刷清空 `pending` 依然有效），
+     *   彻底拦截任何晚到或乱序的 Preview 覆盖已落地的最终译文节点。
+     */
+    internal class InlineDomUpdateMerger(
+        initialFinalizedIndices: Collection<Int> = emptyList(),
+    ) {
+        private val lock = Any()
+        private val finalizedIndices = HashSet<Int>(initialFinalizedIndices)
+        private val pending = LinkedHashMap<Int, PendingDomUpdate>()
+
+        fun onPreview(idx: Int, text: String) {
+            synchronized(lock) {
+                if (idx in finalizedIndices) return
+                val existing = pending[idx]
+                if (existing == null || existing.isPreview) {
+                    pending[idx] = PendingDomUpdate(
+                        idx = idx,
+                        text = text,
+                        isPreview = true,
+                        viaBackup = false,
+                    )
+                }
+            }
+        }
+
+        fun onParagraphDone(idx: Int, text: String, viaBackup: Boolean) {
+            synchronized(lock) {
+                finalizedIndices.add(idx)
+                pending[idx] = PendingDomUpdate(
+                    idx = idx,
+                    text = text,
+                    isPreview = false,
+                    viaBackup = viaBackup,
+                )
+            }
+        }
+
+        fun drain(): List<PendingDomUpdate> = synchronized(lock) {
+            if (pending.isEmpty()) return emptyList()
+            val snapshot = pending.values.toList()
+            pending.clear()
+            snapshot
+        }
+    }
 
     private val inlineSessionSeq = AtomicLong(1L)
 
@@ -646,18 +693,12 @@ class RealWebPageBridge(
         onParagraphDone: (suspend (TranslationEvent.ParagraphDone) -> Unit)?,
     ): Boolean = coroutineScope {
         val textByIdx = items.toMap()
-        val domLock = Any()
-        val pendingDom = LinkedHashMap<Int, PendingDomUpdate>()
+        val domMerger = InlineDomUpdateMerger()
         val dbLock = Any()
         val pendingDb = mutableListOf<WebInlineCacheItem>()
 
         suspend fun flushDom() {
-            val snapshot = synchronized(domLock) {
-                if (pendingDom.isEmpty()) return@synchronized emptyList<PendingDomUpdate>()
-                val list = pendingDom.values.toList()
-                pendingDom.clear()
-                list
-            }
+            val snapshot = domMerger.drain()
             if (snapshot.isEmpty()) return
             val batchJson = AppJson.lenient.encodeToString(
                 snapshot.map { u ->
@@ -708,27 +749,10 @@ class RealWebPageBridge(
             ).collect { ev ->
                 when (ev) {
                     is TranslationEvent.Preview -> {
-                        synchronized(domLock) {
-                            val existing = pendingDom[ev.paragraphIndex]
-                            if (existing == null || existing.isPreview) {
-                                pendingDom[ev.paragraphIndex] = PendingDomUpdate(
-                                    idx = ev.paragraphIndex,
-                                    text = ev.text,
-                                    isPreview = true,
-                                    viaBackup = false,
-                                )
-                            }
-                        }
+                        domMerger.onPreview(ev.paragraphIndex, ev.text)
                     }
                     is TranslationEvent.ParagraphDone -> {
-                        synchronized(domLock) {
-                            pendingDom[ev.paragraphIndex] = PendingDomUpdate(
-                                idx = ev.paragraphIndex,
-                                text = ev.text,
-                                isPreview = false,
-                                viaBackup = ev.viaBackup,
-                            )
-                        }
+                        domMerger.onParagraphDone(ev.paragraphIndex, ev.text, ev.viaBackup)
                         val orig = textByIdx[ev.paragraphIndex]
                         if (!orig.isNullOrBlank()) {
                             val shouldFlushDb = synchronized(dbLock) {

@@ -140,13 +140,15 @@ class LlmHttpClient {
     }
 
     fun chatEndpoint(baseUrl: String): String {
-        val clean = baseUrl.trim().trimEnd('/')
+        val clean = SharedHttpClient.normalizeSensitiveEndpointUrl(baseUrl).trimEnd('/')
         require(clean.startsWith("http://") || clean.startsWith("https://")) { "请填写有效的 HTTP(S) API Base URL" }
         return if (clean.endsWith("/chat/completions", ignoreCase = true)) clean else "$clean/chat/completions"
     }
 
     fun modelsEndpoint(baseUrl: String): String {
-        val clean = baseUrl.trim().trimEnd('/').replace(Regex("""/chat/completions$""", RegexOption.IGNORE_CASE), "")
+        val clean = SharedHttpClient.normalizeSensitiveEndpointUrl(baseUrl)
+            .trimEnd('/')
+            .replace(Regex("""/chat/completions$""", RegexOption.IGNORE_CASE), "")
         require(clean.startsWith("http://") || clean.startsWith("https://")) { "请填写有效的 HTTP(S) API Base URL" }
         return "$clean/models"
     }

@@ -1990,6 +1990,12 @@
       }
       _inlineBoxes[key] = box;
     }
+    if (isPreview && box.getAttribute('data-finalized') === '1') {
+      return;
+    }
+    if (!isPreview) {
+      box.setAttribute('data-finalized', '1');
+    }
     var cls = 'yiyue-inline-trans';
     if (viaBackup) cls += ' yiyue-inline-trans--backup';
     if (isPreview) cls += ' yiyue-inline-trans--preview';

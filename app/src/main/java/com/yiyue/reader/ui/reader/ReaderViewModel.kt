@@ -61,6 +61,7 @@ class ReaderViewModel(
     private var singleRetranslateJob: Job? = null
     private var preReadJob: Job? = null
     private val chapterTempTerms = mutableMapOf<Int, List<GlossaryEntry>>()
+    private val finalizedParagraphsInRun = mutableSetOf<Int>()
     private var leftForGlossary = false
     private var wasPreReadingBeforeGlossary = false
     private var lastReportedPara = -1
@@ -114,6 +115,7 @@ class ReaderViewModel(
         singleRetranslateJob = null
         preReadJob?.cancel()
         preReadJob = null
+        finalizedParagraphsInRun.clear()
         _uiState.update {
             it.copy(
                 isLoading = true,
@@ -192,6 +194,7 @@ class ReaderViewModel(
         singleRetranslateJob = null
         preReadJob?.cancel()
         preReadJob = null
+        finalizedParagraphsInRun.clear()
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isRepairingSite = true, isTranslating = false, autoStartAfterPreRead = false)
@@ -230,6 +233,7 @@ class ReaderViewModel(
         singleRetranslateJob = null
         preReadJob?.cancel()
         preReadJob = null
+        finalizedParagraphsInRun.clear()
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -273,6 +277,7 @@ class ReaderViewModel(
         singleRetranslateJob = null
         preReadJob?.cancel()
         preReadJob = null
+        finalizedParagraphsInRun.clear()
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isRepairingSite = true, isTranslating = false, autoStartAfterPreRead = false)
@@ -590,6 +595,7 @@ class ReaderViewModel(
     ) {
         val ch = _uiState.value.chapter ?: return
         val extra = chapterTempTerms[ch.chapterIndex].orEmpty()
+        finalizedParagraphsInRun.clear()
         translationJob?.cancel()
         translationJob = viewModelScope.launch {
             val selfJob = coroutineContext[Job]
@@ -677,15 +683,25 @@ class ReaderViewModel(
             }
             is TranslationEvent.Progress -> {
                 if (!isSingleRetranslate || translationJob?.isActive != true) {
-                    _uiState.update { it.copy(doneCount = event.done, totalCount = event.total.coerceAtLeast(1)) }
+                    // 严禁直接用引擎计数器虚高覆盖界面已渲染的译文段数，始终以界面实际持有的译文块数为准
+                    _uiState.update { state ->
+                        val (renderedDone, renderedTotal) = countRenderedTranslatedBlocks(state.chapter)
+                        val effectiveDone = if (state.chapter != null) renderedDone else event.done
+                        val effectiveTotal = maxOf(renderedTotal, event.total, 1)
+                        state.copy(doneCount = effectiveDone, totalCount = effectiveTotal)
+                    }
                 }
             }
             is TranslationEvent.Preview -> {
+                if (!isSingleRetranslate && event.paragraphIndex in finalizedParagraphsInRun) return
                 _uiState.update { state ->
                     state.copy(previewMap = state.previewMap + (event.paragraphIndex to event.text))
                 }
             }
             is TranslationEvent.ParagraphDone -> {
+                if (!isSingleRetranslate) {
+                    finalizedParagraphsInRun.add(event.paragraphIndex)
+                }
                 _uiState.update { state ->
                     val current = state.chapter ?: return@update state
                     val updatedBlocks = current.blocks.map { block ->
@@ -700,12 +716,13 @@ class ReaderViewModel(
                             block
                         }
                     }
-                    val textBlocks = updatedBlocks.filterIsInstance<ContentBlock.Text>().filter { it.kind != TextKind.DIVIDER }
+                    val updatedChapter = current.copy(blocks = updatedBlocks)
+                    val (done, total) = countRenderedTranslatedBlocks(updatedChapter)
                     state.copy(
-                        chapter = current.copy(blocks = updatedBlocks),
+                        chapter = updatedChapter,
                         previewMap = state.previewMap - event.paragraphIndex,
-                        doneCount = textBlocks.count { !it.translation.isNullOrBlank() },
-                        totalCount = textBlocks.size.coerceAtLeast(1),
+                        doneCount = done,
+                        totalCount = total.coerceAtLeast(1),
                     )
                 }
             }
@@ -728,9 +745,6 @@ class ReaderViewModel(
                     singleRetranslateJob?.isActive == true
                 }
                 val currentChapterIdx = _uiState.value.chapter?.chapterIndex
-                val shouldSyncFromCache = !isSingleRetranslate &&
-                    currentChapterIdx != null &&
-                    _uiState.value.doneCount < _uiState.value.totalCount
                 _uiState.update { state ->
                     state.copy(
                         isTranslating = stillTranslating,
@@ -741,7 +755,8 @@ class ReaderViewModel(
                         },
                     )
                 }
-                if (shouldSyncFromCache && currentChapterIdx != null) {
+                // 翻译完成后无条件做一次轻量本地缓存逐段对齐（仅读本地 SQLite），彻底杜绝已落库但界面漏显
+                if (currentChapterIdx != null) {
                     syncChapterFromCacheIfNeeded(currentChapterIdx)
                 }
             }
@@ -751,6 +766,7 @@ class ReaderViewModel(
                 } else {
                     singleRetranslateJob?.isActive == true
                 }
+                val currentChapterIdx = _uiState.value.chapter?.chapterIndex
                 _uiState.update { state ->
                     state.copy(
                         isTranslating = stillTranslating,
@@ -761,6 +777,9 @@ class ReaderViewModel(
                         },
                         statusHint = event.message,
                     )
+                }
+                if (currentChapterIdx != null) {
+                    syncChapterFromCacheIfNeeded(currentChapterIdx)
                 }
             }
         }
@@ -911,26 +930,24 @@ class ReaderViewModel(
         _uiState.update { it.copy(statusHint = null) }
     }
 
-    /** 兜底自愈：若数据库已有译文（例如后台批量/预加载已完成或重抓保留译文），同步刷回界面 */
+    /** 兜底自愈：逐段比对本地数据库缓存与界面状态，只要数据库存在缺失/更新的译文或中文标题即刻同步刷回界面 */
     private fun syncChapterFromCacheIfNeeded(chapterIndex: Int) {
         viewModelScope.launch {
             val cached = runCatching { AppContainer.reader.loadCachedChapter(bookId, chapterIndex) }
                 .onFailure { if (it is CancellationException) throw it }
                 .getOrNull() ?: return@launch
-            val cachedTextBlocks = cached.blocks
-                .filterIsInstance<ContentBlock.Text>()
-                .filter { it.kind != TextKind.DIVIDER }
-            val cachedDone = cachedTextBlocks.count { !it.translation.isNullOrBlank() }
+            val (cachedDone, cachedTotal) = countRenderedTranslatedBlocks(cached)
             _uiState.update { state ->
                 val cur = state.chapter ?: return@update state
                 if (cur.chapterIndex != chapterIndex) return@update state
-                val hasMoreTranslations = cachedDone > state.doneCount
-                val hasNewTitle = !cached.titleZh.isNullOrBlank() && cur.titleZh.isNullOrBlank()
-                if (!hasMoreTranslations && !hasNewTitle) return@update state
+                val needsSync = hasCacheTranslationUpdates(cur, cached) ||
+                    state.doneCount != cachedDone ||
+                    state.totalCount != cachedTotal.coerceAtLeast(1)
+                if (!needsSync) return@update state
                 state.copy(
                     chapter = cached,
                     doneCount = cachedDone,
-                    totalCount = cachedTextBlocks.size.coerceAtLeast(1),
+                    totalCount = cachedTotal.coerceAtLeast(1),
                 )
             }
         }
@@ -941,6 +958,40 @@ class ReaderViewModel(
         singleRetranslateJob?.cancel()
         preReadJob?.cancel()
         super.onCleared()
+    }
+
+    companion object {
+        /** 统计当前章节对象中实际可渲染且已有译文的正文段数与总段数 */
+        internal fun countRenderedTranslatedBlocks(chapter: ChapterContent?): Pair<Int, Int> {
+            if (chapter == null) return 0 to 0
+            val textBlocks = chapter.blocks
+                .filterIsInstance<ContentBlock.Text>()
+                .filter { it.kind != TextKind.DIVIDER }
+            val done = textBlocks.count { !it.translation.isNullOrBlank() }
+            return done to textBlocks.size
+        }
+
+        /** 逐段核对本地缓存是否包含界面缺失或更新的译文、中文标题与分支译文 */
+        internal fun hasCacheTranslationUpdates(
+            current: ChapterContent,
+            cached: ChapterContent,
+        ): Boolean {
+            if (!cached.titleZh.isNullOrBlank() && cached.titleZh != current.titleZh) return true
+            if (cached.choices != current.choices && cached.choices.any { !it.textZh.isNullOrBlank() }) return true
+            val currentByIdx = HashMap<Int, ContentBlock.Text>(current.blocks.size)
+            for (blk in current.blocks) {
+                if (blk is ContentBlock.Text) currentByIdx[blk.index] = blk
+            }
+            for (blk in cached.blocks) {
+                if (blk is ContentBlock.Text && !blk.translation.isNullOrBlank()) {
+                    val curBlk = currentByIdx[blk.index]
+                    if (curBlk == null || curBlk.translation != blk.translation) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
     }
 
     class Factory(

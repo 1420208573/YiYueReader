@@ -1,9 +1,54 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- 兼容局域网本地大模型（如 Ollama http://192.168.x.x:11434）及历史 HTTP 小说源，同时声明仅信任系统证书锚点 -->
+    <!--
+        安全策略说明：
+        1. 公网主流云端大模型 API、云端 WebDAV 与主流 HTTPS 小说平台严格强制 HTTPS（禁止明文 HTTP 泄漏 API Key / 凭证）；
+        2. 因 Android network-security-config XML 规范不支持 RFC1918 内网网段通配（如 192.168.0.0/16、10.0.0.0/8）与未知历史 HTTP 站点，
+           base-config 保留兼容局域网本地大模型（Ollama / LM Studio / NAS WebDAV）及旧 HTTP 小说源的能力，
+           且全程仅信任系统根证书锚点（不信任用户自装 CA）。
+    -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+
+    <!-- 公网云端大模型 API、云同步服务与主流 HTTPS 小说站点：严格禁止明文 HTTP -->
+    <domain-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+        <!-- 主流云端 LLM 接口 -->
+        <domain includeSubdomains="true">openai.com</domain>
+        <domain includeSubdomains="true">deepseek.com</domain>
+        <domain includeSubdomains="true">anthropic.com</domain>
+        <domain includeSubdomains="true">generativelanguage.googleapis.com</domain>
+        <domain includeSubdomains="true">openrouter.ai</domain>
+        <domain includeSubdomains="true">groq.com</domain>
+        <domain includeSubdomains="true">x.ai</domain>
+        <domain includeSubdomains="true">moonshot.cn</domain>
+        <domain includeSubdomains="true">dashscope.aliyuncs.com</domain>
+        <domain includeSubdomains="true">volces.com</domain>
+        <domain includeSubdomains="true">siliconflow.cn</domain>
+        <domain includeSubdomains="true">bigmodel.cn</domain>
+        <domain includeSubdomains="true">mistral.ai</domain>
+        <domain includeSubdomains="true">together.xyz</domain>
+        <domain includeSubdomains="true">fireworks.ai</domain>
+        <!-- 主流云端 WebDAV 服务 -->
+        <domain includeSubdomains="true">jianguoyun.com</domain>
+        <domain includeSubdomains="true">koofr.net</domain>
+        <domain includeSubdomains="true">infinicloud.com</domain>
+        <!-- 主流 HTTPS 小说平台 -->
+        <domain includeSubdomains="true">archiveofourown.org</domain>
+        <domain includeSubdomains="true">royalroad.com</domain>
+        <domain includeSubdomains="true">scribblehub.com</domain>
+        <domain includeSubdomains="true">fanfiction.net</domain>
+        <domain includeSubdomains="true">literotica.com</domain>
+        <domain includeSubdomains="true">mcstories.com</domain>
+        <domain includeSubdomains="true">readonlymind.com</domain>
+        <domain includeSubdomains="true">syosetu.com</domain>
+        <domain includeSubdomains="true">kakuyomu.jp</domain>
+        <domain includeSubdomains="true">wattpad.com</domain>
+        <domain includeSubdomains="true">pixiv.net</domain>
+    </domain-config>
 </network-security-config>

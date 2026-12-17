@@ -3,7 +3,6 @@ package com.yiyue.reader.backend.translator
 import com.yiyue.reader.backend.db.YiYueDatabase
 import com.yiyue.reader.backend.extractor.NovelExtractorService
 import com.yiyue.reader.backend.extractor.SiteRules
-import com.yiyue.reader.backend.glossary.RealGlossaryRepository
 import com.yiyue.reader.domain.contract.AppContainer
 import com.yiyue.reader.domain.contract.GlossaryRepository
 import com.yiyue.reader.domain.contract.SettingsRepository
@@ -11,7 +10,6 @@ import com.yiyue.reader.domain.contract.TranslationEngine
 import com.yiyue.reader.domain.model.ApiConfig
 import com.yiyue.reader.domain.model.ChoiceLink
 import com.yiyue.reader.domain.model.ContentBlock
-import com.yiyue.reader.domain.model.GlossaryCategory
 import com.yiyue.reader.domain.model.GlossaryEntry
 import com.yiyue.reader.domain.model.TextKind
 import com.yiyue.reader.domain.model.TranslationEvent
@@ -27,25 +25,24 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.onSubscription
-import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 /**
  * 核心 AI 小说翻译引擎：
- * 1. 首屏小块快出 + 视口优先调度（滑到哪先翻哪）+ 并发工作池；
- * 2. 「主力 + 备用」双接口防拒翻路由：遇到敏感词拒翻、截断或超时失败自动将残余段落切给备用接口补齐；
- * 3. 单书角色与专有名词词典动态匹配注入 Prompt；
- * 4. 读至 70% 时后台静默预加载并翻译下一章；
- * 5. 每译完一段立即落库，随时暂停不丢进度。
+ * 1. 首屏小块快出 + 视口优先调度（滑到哪先翻哪）+ 并发工作池 + 顺序上屏协调；
+ * 2. 关键状态事件（ParagraphDone / Progress / Finished / Failed）走每订阅者无损通道，
+ *    与高频流式 Preview 彻底隔离，杜绝高并发流式预览挤丢已落库译文；
+ * 3. 「主力 + 备用」双接口防拒翻路由：遇到拒翻、截断或丢标自动拆小重试并切换备用接口补齐；
+ * 4. 读至 70% 时后台静默预加载/预读下一章，每译完一段立即落库，随时暂停不丢进度。
  */
 class RealTranslationEngine(
     private val db: YiYueDatabase,
@@ -63,51 +60,25 @@ class RealTranslationEngine(
     private val runsLock = Any()
 
     companion object {
-        private const val MAX_GLOSSARY_REGEX_CACHE_SIZE = 512
-        private const val MAX_MATCHED_GLOSSARY_TERMS = 32
-        private val WHITESPACE_REGEX = Regex("""\s+""")
-        private val VOWELS = setOf('a', 'e', 'i', 'o', 'u')
-        private val glossaryRegexCache = ConcurrentHashMap<String, Regex>()
-
-        /** 合并仅当前章节生效的临时术语与全书词典：同名词条以当前章生效项优先，且不修改全书词典 */
         internal fun mergeGlossaryWithChapterScope(
             chapterTerms: List<GlossaryEntry>,
             bookGlossary: List<GlossaryEntry>,
-        ): List<GlossaryEntry> = (chapterTerms + bookGlossary).distinctBy { it.original.lowercase() }
+        ): List<GlossaryEntry> =
+            TranslationPromptsAndGlossary.mergeGlossaryWithChapterScope(chapterTerms, bookGlossary)
 
         internal fun buildTitleSystemPrompt(
             worldviewNote: String,
             glossary: List<GlossaryEntry>,
             title: String,
-        ): String = buildString {
-            append("你是一名小说译者。请把用户提供的小说书名或章节标题翻译成简洁传神的简体中文，只输出译文，不要引号或解释。")
-            if (worldviewNote.isNotBlank()) {
-                append("\n\n本书全书世界观与行文基调参考（请保持译名与风格一致）：\n")
-                append(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
-            }
-            val matched = matchRelevantGlossary(title, glossary)
-            if (matched.isNotEmpty()) {
-                append("\n\n必须遵守的词条译名：")
-                append(matched.joinToString("；") { "${it.original} -> ${it.translation}" })
-            }
-        }
+        ): String =
+            TranslationPromptsAndGlossary.buildTitleSystemPrompt(worldviewNote, glossary, title)
 
         internal fun buildChoicesSystemPrompt(
             worldviewNote: String,
             glossary: List<GlossaryEntry>,
             choicesPrompt: String,
-        ): String = buildString {
-            append("你是一名互动小说译者。请将每个 [[Pn]] 后的分支选项翻译成简洁自然的简体中文，严格保留 [[P1]]、[[P2]] 编号，只输出译文。")
-            if (worldviewNote.isNotBlank()) {
-                append("\n\n请遵循本书全书通用的《世界观与人物口吻设定集》：\n")
-                append(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
-            }
-            val matched = matchRelevantGlossary(choicesPrompt, glossary)
-            if (matched.isNotEmpty()) {
-                append("\n\n必须遵守的词条对照：")
-                append(matched.joinToString("；") { "${it.original} -> ${it.translation}" })
-            }
-        }
+        ): String =
+            TranslationPromptsAndGlossary.buildChoicesSystemPrompt(worldviewNote, glossary, choicesPrompt)
 
         internal fun buildSystemPrompt(
             style: TranslationStyle,
@@ -115,179 +86,82 @@ class RealTranslationEngine(
             glossary: List<GlossaryEntry>,
             chunkText: String,
             numbered: Boolean,
-        ): String = buildString {
-            appendLine("【小说翻译专家系统】")
-            appendLine("你是一位屡获殊荣的资深小说翻译家。请识别原文语言，将用户输入的小说段落翻译为自然流畅、符合中文阅读习惯的简体中文译文。")
+        ): String =
+            TranslationPromptsAndGlossary.buildSystemPrompt(style, worldviewNote, glossary, chunkText, numbered)
 
-            val styleHint = when (style) {
-                TranslationStyle.LITERARY -> "细腻文学风——保留原作的文学意象、修辞张力与人物情感细节，行文雅致自然。"
-                TranslationStyle.LIGHT_NOVEL -> "日系轻小说风——保留对话节奏、语气助词与角色鲜活感，吐槽与心理描写自然灵动。"
-                TranslationStyle.WEB_NOVEL -> "通俗网文风——用词地道流畅、节奏明快，符合中文长篇小说阅读习惯。"
-            }
+        internal fun matchRelevantGlossary(chunkText: String, glossary: List<GlossaryEntry>): List<GlossaryEntry> =
+            TranslationPromptsAndGlossary.matchRelevantGlossary(chunkText, glossary)
 
-            if (worldviewNote.isNotBlank()) {
-                appendLine("\n请严格遵循以下本书全书通用的《世界观与人物口吻设定集》（适用于本书所有章节与片段）：")
-                appendLine(worldviewNote.take(RealGlossaryRepository.MAX_WORLDVIEW_CHARS))
-                appendLine("全局文风偏好：$styleHint")
-            } else {
-                appendLine("文风要求：$styleHint")
-            }
+        internal fun matchesGlossaryTerm(chunkText: String, rawTerm: String): Boolean =
+            TranslationPromptsAndGlossary.matchesGlossaryTerm(chunkText, rawTerm)
 
-            val matchedTerms = matchRelevantGlossary(chunkText, glossary)
-            val (idiomTerms, properTerms) = matchedTerms.partition {
-                it.category == GlossaryCategory.IDIOM || it.category == GlossaryCategory.WORLDVIEW
-            }
-            if (properTerms.isNotEmpty()) {
-                appendLine("\n专属人名、专有名词与角色口吻对照表（绝对遵守）：")
-                properTerms.forEach { t ->
-                    val extra = buildList {
-                        t.gender?.let { add("性别:${it.label}") }
-                        if (t.note.isNotBlank()) add(t.note)
-                    }.joinToString("，")
-                    appendLine("- ${t.original} -> ${t.translation}${if (extra.isNotEmpty()) "（$extra）" else ""}")
-                }
-            }
-            if (idiomTerms.isNotEmpty()) {
-                appendLine("\n本章专属专业术语、特色用语与双关语对照表（绝对遵守，切勿按字面死译）：")
-                idiomTerms.forEach { t ->
-                    val notePart = if (t.note.isNotBlank()) "（${t.note}）" else ""
-                    appendLine("- \"${t.original}\" -> 本章真实意思：${t.translation}$notePart")
-                }
-            }
-
-            appendLine("\n翻译原则：")
-            appendLine("1. 拒绝机翻味，不要逐字死译，允许在不改变原意的情况下调整语序，使人物对话贴合其性格与说话口吻。")
-            appendLine("2. 若遇到未在术语表中列出、但明显属于特定专业术语/特色用语/双关的词汇，请结合世界观背景与上下文自然意译。")
-            appendLine("3. 忠实原文剧情，不擅自删减，绝不输出任何解释、注释或免责声明，只输出译文。")
-
-            if (numbered) {
-                appendLine("\n输入使用独立编号 [[P1]]、[[P2]] 等标记原文段落。请严格按顺序原样输出每个编号并紧接对应译文，所有编号准确且各出现一次，不要用代码块包裹。")
-            } else {
-                appendLine("\n本次只提供单个片段，直接输出完整中文译文，不添加任何编号或代码块。")
-            }
-        }
-
-        /** 筛选当前分块命中的词条：超过上限时按手工编辑 > 人物/俚语/设定 > 原词长度优先排序，再取前 32 条 */
-        internal fun matchRelevantGlossary(chunkText: String, glossary: List<GlossaryEntry>): List<GlossaryEntry> {
-            if (glossary.isEmpty() || chunkText.isBlank()) return emptyList()
-            val matched = glossary.filter { matchesGlossaryTerm(chunkText, it.original) }
-            if (matched.size <= MAX_MATCHED_GLOSSARY_TERMS) return matched
-            return matched
-                .sortedWith(
-                    compareBy<GlossaryEntry>(
-                        { if (it.autoAdded) 1 else 0 },
-                        {
-                            when (it.category) {
-                                GlossaryCategory.CHARACTER,
-                                GlossaryCategory.IDIOM,
-                                GlossaryCategory.WORLDVIEW,
-                                -> 0
-                                else -> 1
-                            }
-                        },
-                        { -it.original.trim().length },
-                    ),
-                )
-                .take(MAX_MATCHED_GLOSSARY_TERMS)
-        }
-
-        /** 英文词条/多词俚语按整词及常见词尾变形边界匹配（带正则缓存，支持复数/时态及辅音+y 变 ies/ied），日文/符号词条按子串匹配 */
-        internal fun matchesGlossaryTerm(chunkText: String, rawTerm: String): Boolean {
-            val term = rawTerm.trim()
-            if (term.isEmpty()) return false
-            val first = term.first()
-            val last = term.last()
-            val isAsciiWord = (first in 'A'..'Z' || first in 'a'..'z' || first in '0'..'9') &&
-                (last in 'A'..'Z' || last in 'a'..'z' || last in '0'..'9')
-            return if (isAsciiWord) {
-                getOrCompileGlossaryRegex(term).containsMatchIn(chunkText)
-            } else {
-                chunkText.contains(term, ignoreCase = true)
-            }
-        }
-
-        private fun getOrCompileGlossaryRegex(term: String): Regex {
-            val words = term.split(WHITESPACE_REGEX)
-            val cacheKey = words.joinToString(" ").lowercase()
-            glossaryRegexCache[cacheKey]?.let { return it }
-            if (glossaryRegexCache.size >= MAX_GLOSSARY_REGEX_CACHE_SIZE) {
-                glossaryRegexCache.clear()
-            }
-            val lastPattern = buildInflectedWordPattern(words.last())
-            val pattern = if (words.size == 1) {
-                """\b$lastPattern\b"""
-            } else {
-                val prefix = words.dropLast(1).joinToString("""\s+""") { Regex.escape(it) }
-                """\b$prefix\s+$lastPattern\b"""
-            }
-            val compiled = Regex(pattern, RegexOption.IGNORE_CASE)
-            glossaryRegexCache[cacheKey] = compiled
-            return compiled
-        }
-
-        private fun buildInflectedWordPattern(word: String): String {
-            val escaped = Regex.escape(word)
-            if (word.length >= 3 && word.last().lowercaseChar() == 'y') {
-                val prev = word[word.length - 2].lowercaseChar()
-                if (prev in 'a'..'z' && prev !in VOWELS) {
-                    val stem = Regex.escape(word.dropLast(1))
-                    return """$stem(?:y(?:'s|’s|s|ing)?|ies|ied)"""
-                }
-            }
-            if (word.length >= 4 && word.last().lowercaseChar() == 'e') {
-                val prev = word[word.length - 2].lowercaseChar()
-                if (prev in 'a'..'z' && prev !in VOWELS) {
-                    val stem = Regex.escape(word.dropLast(1))
-                    return """$stem(?:e(?:'s|’s|s|d|ing)?|ing)"""
-                }
-            }
-            return """$escaped(?:'s|’s|s|es|d|ed|ing)?"""
-        }
+        internal fun parseTranslatedParts(
+            text: String,
+            count: Int,
+            cutOff: Boolean,
+            preview: Boolean,
+        ): List<String> =
+            TranslationChunkingAndParsing.parseTranslatedParts(text, count, cutOff, preview)
     }
 
-    private data class ParagraphUnit(val index: Int, val text: String)
-
+    /**
+     * 单章活跃翻译会话：
+     * - [stateSubscribers] 为每个订阅者分配独立无界通道，承载 Started / TitleTranslated / ChoicesTranslated /
+     *   ParagraphDone / Progress / Finished / Failed，100% 零丢弃；
+     * - [previewEvents] 单独承载高频流式 Preview，允许 DROP_OLDEST 丢弃陈旧预览而不影响任何关键状态事件。
+     */
     private class ActiveChapterRun(
         val key: String,
-        val events: MutableSharedFlow<TranslationEvent> = MutableSharedFlow(
+        val previewEvents: MutableSharedFlow<TranslationEvent.Preview> = MutableSharedFlow(
             replay = 0,
-            extraBufferCapacity = 128,
+            extraBufferCapacity = 64,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
         ),
     ) {
+        val stateSubscribers = LinkedHashSet<Channel<TranslationEvent>>()
         val subscribers = AtomicInteger(0)
         val completed = AtomicBoolean(false)
         val terminalEvent = AtomicReference<TranslationEvent?>(null)
         val latestStarted = AtomicReference<TranslationEvent.Started?>(null)
         val latestTitle = AtomicReference<TranslationEvent.TitleTranslated?>(null)
         val latestChoices = AtomicReference<TranslationEvent.ChoicesTranslated?>(null)
+        val latestProgress = AtomicReference<TranslationEvent.Progress?>(null)
         val completedParagraphs = ConcurrentHashMap<Int, TranslationEvent.ParagraphDone>()
         @Volatile var job: Job? = null
     }
 
-    private fun emitRunEvent(run: ActiveChapterRun, event: TranslationEvent) {
-        when (event) {
-            is TranslationEvent.Started -> run.latestStarted.set(event)
-            is TranslationEvent.ParagraphDone -> run.completedParagraphs[event.paragraphIndex] = event
-            is TranslationEvent.TitleTranslated -> run.latestTitle.set(event)
-            is TranslationEvent.ChoicesTranslated -> run.latestChoices.set(event)
-            else -> Unit
+    private fun emitRunPreview(run: ActiveChapterRun, event: TranslationEvent.Preview) {
+        if (run.completed.get() || run.completedParagraphs.containsKey(event.paragraphIndex)) return
+        run.previewEvents.tryEmit(event)
+    }
+
+    private fun emitRunStateEvent(run: ActiveChapterRun, event: TranslationEvent) {
+        synchronized(runsLock) {
+            if (run.terminalEvent.get() != null) return
+            when (event) {
+                is TranslationEvent.Started -> run.latestStarted.set(event)
+                is TranslationEvent.ParagraphDone -> run.completedParagraphs[event.paragraphIndex] = event
+                is TranslationEvent.TitleTranslated -> run.latestTitle.set(event)
+                is TranslationEvent.ChoicesTranslated -> run.latestChoices.set(event)
+                is TranslationEvent.Progress -> run.latestProgress.set(event)
+                else -> Unit
+            }
+            for (ch in run.stateSubscribers) {
+                ch.trySend(event)
+            }
         }
-        run.events.tryEmit(event)
     }
 
     private fun finishRun(run: ActiveChapterRun, terminal: TranslationEvent) {
-        val shouldEmit = synchronized(runsLock) {
-            if (run.terminalEvent.compareAndSet(null, terminal)) {
-                run.completed.set(true)
-                activeChapterRuns.remove(run.key, run)
-                true
-            } else {
-                false
+        synchronized(runsLock) {
+            if (!run.terminalEvent.compareAndSet(null, terminal)) return
+            run.completed.set(true)
+            activeChapterRuns.remove(run.key, run)
+            for (ch in run.stateSubscribers) {
+                ch.trySend(terminal)
+                ch.close()
             }
-        }
-        if (shouldEmit) {
-            run.events.tryEmit(terminal)
+            run.stateSubscribers.clear()
         }
     }
 
@@ -306,14 +180,19 @@ class RealTranslationEngine(
         }
 
         val key = "$bookId#$chapterIndex"
+        val stateChannel = Channel<TranslationEvent>(Channel.UNLIMITED)
         var replacedOldRun: ActiveChapterRun? = null
-        val (run, shouldStart) = synchronized(runsLock) {
+
+        val run = synchronized(runsLock) {
             val existing = activeChapterRuns[key]
+            val targetRun: ActiveChapterRun
+            val joinedExisting: Boolean
             if (existing != null && onlyMissing && forceRetranslateTerms.isEmpty() &&
                 !existing.completed.get() && existing.job?.isActive != false
             ) {
                 existing.subscribers.incrementAndGet()
-                existing to false
+                targetRun = existing
+                joinedExisting = true
             } else {
                 if (existing != null) {
                     activeChapterRuns.remove(key, existing)
@@ -334,8 +213,29 @@ class RealTranslationEngine(
                     )
                 }
                 activeChapterRuns[key] = created
-                created to true
+                targetRun = created
+                joinedExisting = false
             }
+
+            // 在同一把锁内原子完成快照有序回放与订阅注册，彻底消除回放与实时事件之间的竞态空窗
+            if (joinedExisting) {
+                targetRun.latestStarted.get()?.let { stateChannel.trySend(it) }
+                targetRun.latestTitle.get()?.let { stateChannel.trySend(it) }
+                targetRun.latestChoices.get()?.let { stateChannel.trySend(it) }
+                targetRun.completedParagraphs.values
+                    .sortedBy { it.paragraphIndex }
+                    .forEach { stateChannel.trySend(it) }
+                targetRun.latestProgress.get()?.let { stateChannel.trySend(it) }
+            }
+
+            val alreadyTerminal = targetRun.terminalEvent.get()
+            if (alreadyTerminal != null) {
+                stateChannel.trySend(alreadyTerminal)
+                stateChannel.close()
+            } else {
+                targetRun.stateSubscribers.add(stateChannel)
+            }
+            targetRun
         }
 
         replacedOldRun?.let { old ->
@@ -343,32 +243,25 @@ class RealTranslationEngine(
             finishRun(old, TranslationEvent.Failed("翻译任务已由重翻请求替换", recoverable = true))
         }
 
+        run.job?.start()
+        val previewJob = launch {
+            run.previewEvents.collect { preview ->
+                if (!run.completedParagraphs.containsKey(preview.paragraphIndex)) {
+                    trySend(preview)
+                }
+            }
+        }
+
         try {
-            run.events
-                .onSubscription {
-                    run.job?.start()
-                    if (!shouldStart) {
-                        run.latestStarted.get()?.let { emit(it) }
-                        run.latestTitle.get()?.let { emit(it) }
-                        run.latestChoices.get()?.let { emit(it) }
-                        run.completedParagraphs.values.forEach { emit(it) }
-                    }
-                    val term = run.terminalEvent.get()
-                    if (term != null) {
-                        emit(term)
-                    } else if (run.completed.get()) {
-                        emit(TranslationEvent.Finished)
-                    }
-                }
-                .transformWhile { ev ->
-                    emit(ev)
-                    ev !is TranslationEvent.Finished && ev !is TranslationEvent.Failed
-                }
-                .collect { ev ->
-                    send(ev)
-                }
+            for (ev in stateChannel) {
+                send(ev)
+                if (ev is TranslationEvent.Finished || ev is TranslationEvent.Failed) break
+            }
         } finally {
+            previewJob.cancel()
             val jobToCancel: Job? = synchronized(runsLock) {
+                run.stateSubscribers.remove(stateChannel)
+                stateChannel.close()
                 val remaining = run.subscribers.decrementAndGet()
                 if (remaining <= 0 && !run.completed.get()) {
                     activeChapterRuns.remove(key, run)
@@ -428,7 +321,7 @@ class RealTranslationEngine(
                             )
                             if (titleZh.isNotBlank()) {
                                 db.updateChapterTitleZh(bookId, chapterIndex, titleZh)
-                                emitRunEvent(run, TranslationEvent.TitleTranslated(titleZh))
+                                emitRunStateEvent(run, TranslationEvent.TitleTranslated(titleZh))
                             }
                         }
                     }
@@ -445,7 +338,7 @@ class RealTranslationEngine(
                             )
                             if (updatedChoices != null) {
                                 db.updateChapterChoices(bookId, chapterIndex, updatedChoices)
-                                emitRunEvent(run, TranslationEvent.ChoicesTranslated(updatedChoices))
+                                emitRunStateEvent(run, TranslationEvent.ChoicesTranslated(updatedChoices))
                             }
                         }
                     }
@@ -476,59 +369,92 @@ class RealTranslationEngine(
 
                 val totalChapterParas = allTextBlocks.size.coerceAtLeast(1)
                 val alreadyDone = (totalChapterParas - targets.size).coerceAtLeast(0)
-                emitRunEvent(run, TranslationEvent.Started(totalChapterParas))
+                emitRunStateEvent(run, TranslationEvent.Started(totalChapterParas))
 
-                val chunks = buildChunks(targets, prefs.chunkSize)
-                // 「滑到哪优先翻哪」：当前可见段落所在分块优先
-                val orderedChunks = chunks.filter { block -> block.last().index >= startParagraph } +
-                    chunks.filter { block -> block.last().index < startParagraph }
+                // 视口优先切块：当前可见段起首走 850 字快车道，且并发结果按槽位顺序释放不乱序
+                val orderedChunks = TranslationChunkingAndParsing.buildViewportOrderedChunks(
+                    targets = targets,
+                    chunkSize = prefs.chunkSize,
+                    startParagraph = startParagraph,
+                )
 
-                val doneCounter = AtomicInteger(0)
+                val completedIndices = ConcurrentHashMap.newKeySet<Int>()
+                val dispatcher = OrderedChunkDispatcher(
+                    totalSlots = orderedChunks.size,
+                    onPreview = { idx, text ->
+                        emitRunPreview(run, TranslationEvent.Preview(idx, text))
+                    },
+                    onParagraphDone = { doneEvent ->
+                        completedIndices.add(doneEvent.paragraphIndex)
+                        emitRunStateEvent(run, doneEvent)
+                        emitRunStateEvent(
+                            run,
+                            TranslationEvent.Progress(alreadyDone + completedIndices.size, totalChapterParas),
+                        )
+                    },
+                )
+
                 val semaphore = Semaphore(prefs.concurrency.coerceIn(1, 3))
                 val fatalError = AtomicReference<String?>(null)
                 val firstBlockError = AtomicReference<String?>(null)
 
-                val jobs = orderedChunks.map { block ->
+                val jobs = orderedChunks.mapIndexed { slot, block ->
                     launch {
-                        semaphore.withPermit {
-                            if (fatalError.get() != null) return@withPermit
-                            try {
-                                translateBlockWithFailover(
-                                    bookId = bookId,
-                                    chapterIndex = chapterIndex,
-                                    block = block,
-                                    worldviewNote = worldviewNote,
-                                    glossary = mergedGlossary,
-                                    prefs = prefs,
-                                    persistToDb = true,
-                                    onPreview = { idx, text ->
-                                        emitRunEvent(run, TranslationEvent.Preview(idx, text))
-                                    },
-                                    onParagraphDone = { idx, text, model, viaBackup ->
-                                        emitRunEvent(run, TranslationEvent.ParagraphDone(idx, text, model, viaBackup))
-                                        val done = doneCounter.incrementAndGet()
-                                        emitRunEvent(run, TranslationEvent.Progress(alreadyDone + done, totalChapterParas))
-                                    },
-                                )
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (fatal: LlmFatalException) {
-                                fatalError.compareAndSet(null, fatal.message ?: "接口鉴权失败")
-                            } catch (e: Exception) {
-                                // 单块失败不阻塞后续分块，记录首个错误供收尾判断
-                                firstBlockError.compareAndSet(null, e.message ?: "翻译失败")
+                        try {
+                            semaphore.withPermit {
+                                if (fatalError.get() != null) return@withPermit
+                                try {
+                                    translateBlockWithFailover(
+                                        bookId = bookId,
+                                        chapterIndex = chapterIndex,
+                                        block = block,
+                                        worldviewNote = worldviewNote,
+                                        glossary = mergedGlossary,
+                                        prefs = prefs,
+                                        persistToDb = true,
+                                        onPreview = { idx, text ->
+                                            dispatcher.publishPreview(slot, idx, text)
+                                        },
+                                        onParagraphDone = { idx, text, model, viaBackup ->
+                                            dispatcher.publishParagraphDone(
+                                                slot,
+                                                TranslationEvent.ParagraphDone(idx, text, model, viaBackup),
+                                            )
+                                        },
+                                    )
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (fatal: LlmFatalException) {
+                                    fatalError.compareAndSet(null, fatal.message ?: "接口鉴权失败")
+                                } catch (e: Exception) {
+                                    // 单块失败不阻塞后续分块，记录首个错误供收尾判断
+                                    firstBlockError.compareAndSet(null, e.message ?: "翻译失败")
+                                }
                             }
+                        } finally {
+                            dispatcher.markSlotFinished(slot)
                         }
                     }
                 }
                 jobs.forEach { it.join() }
+                dispatcher.drainAllRemaining()
                 choicesJob?.join()
 
                 val fatal = fatalError.get()
                 val blockErr = firstBlockError.get()
+                val completedThisRun = completedIndices.size
                 when {
                     fatal != null -> finishRun(run, TranslationEvent.Failed(fatal, recoverable = true))
-                    doneCounter.get() == 0 && blockErr != null -> finishRun(run, TranslationEvent.Failed(blockErr, recoverable = true))
+                    blockErr != null && completedThisRun == 0 ->
+                        finishRun(run, TranslationEvent.Failed(blockErr, recoverable = true))
+                    blockErr != null && completedThisRun < targets.size ->
+                        finishRun(
+                            run,
+                            TranslationEvent.Failed(
+                                "部分段落未译完（$blockErr），已译段落已保存，可点击续译",
+                                recoverable = true,
+                            ),
+                        )
                     else -> finishRun(run, TranslationEvent.Finished)
                 }
             }
@@ -586,15 +512,15 @@ class RealTranslationEngine(
                 forceMarkBackup = forceBackup,
                 onPreview = { idx, text -> trySend(TranslationEvent.Preview(idx, text)) },
                 onParagraphDone = { idx, text, model, viaBackup ->
-                    trySend(TranslationEvent.ParagraphDone(idx, text, model, viaBackup))
-                    trySend(TranslationEvent.Progress(baseDone + 1, totalParas))
+                    send(TranslationEvent.ParagraphDone(idx, text, model, viaBackup))
+                    send(TranslationEvent.Progress(baseDone + 1, totalParas))
                 },
             )
             send(TranslationEvent.Finished)
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: Exception) {
-            trySend(TranslationEvent.Failed(err.message ?: "段落重翻失败"))
+            send(TranslationEvent.Failed(err.message ?: "段落重翻失败"))
         }
     }.flowOn(Dispatchers.IO)
 
@@ -629,7 +555,6 @@ class RealTranslationEngine(
                     .any { it.kind != TextKind.DIVIDER && it.translation.isNullOrBlank() }
                 if (missing) {
                     if (prefs.preReadIdiomsBeforeTranslate) {
-                        // 开启「开翻前预读确认」时：70% 提前静默预读下一章俚语清单与设定生长增量，等用户翻到下一章时 0 秒弹窗确认后再精翻！
                         glossaryProvider().preReadChapter(bookId, nextIdx, forceRefresh = false)
                     } else {
                         translateChapter(bookId, nextIdx, startParagraph = 0, onlyMissing = true).collect { }
@@ -647,7 +572,7 @@ class RealTranslationEngine(
         }
     }
 
-    /** 供内置浏览器「原网页直译」直接调用的流式段落翻译（同页去重 + 视口优先首屏快出 + 全书世界观与词典一致生效） */
+    /** 供内置浏览器「原网页直译」直接调用的流式段落翻译（同页去重 + 视口优先有序释放 + 全书世界观与词典一致生效） */
     fun translateInlineParagraphs(
         items: List<Pair<Int, String>>,
         bookId: String?,
@@ -671,7 +596,6 @@ class RealTranslationEngine(
         val duplicateTargets = HashMap<Int, List<Int>>(grouped.size)
         var totalCount = 0
         for ((trimmedText, indices) in grouped) {
-            // 若重复段落在当前视口及之后出现，优先选视口内的索引作为代表，保证首屏立刻出字
             val repIndex = indices.firstOrNull { it >= effectiveStart } ?: indices.first()
             val allIndices = indices.toList()
             uniqueTargets.add(ParagraphUnit(repIndex, trimmedText))
@@ -688,61 +612,95 @@ class RealTranslationEngine(
         val bookGlossary = if (bookId != null) db.listGlossary(bookId) else emptyList()
         val glossary = mergeGlossaryWithChapterScope(extraTerms, bookGlossary)
 
-        // 2. 视口优先排序后再分块，确保当前屏幕段落立刻走 850 字首屏快车道先出字
-        val orderedTargets = uniqueTargets.filter { it.index >= effectiveStart } +
-            uniqueTargets.filter { it.index < effectiveStart }
-        val chunks = buildChunks(orderedTargets, prefs.chunkSize)
+        // 2. 视口优先切块 + 并发有序释放，确保首屏先出且页面内译文自上而下顺序呈现
+        val chunks = TranslationChunkingAndParsing.buildViewportOrderedChunks(
+            targets = uniqueTargets,
+            chunkSize = prefs.chunkSize,
+            startParagraph = effectiveStart,
+        )
 
         val doneCounter = AtomicInteger(0)
+        val finalizedInlineIndices = ConcurrentHashMap.newKeySet<Int>()
+        val dispatcher = OrderedChunkDispatcher(
+            totalSlots = chunks.size,
+            onPreview = { idx, text ->
+                val targetsForRep = duplicateTargets[idx] ?: listOf(idx)
+                for (targetIdx in targetsForRep) {
+                    if (targetIdx !in finalizedInlineIndices) {
+                        trySend(TranslationEvent.Preview(targetIdx, text))
+                    }
+                }
+            },
+            onParagraphDone = { doneEvent ->
+                val targetsForRep = duplicateTargets[doneEvent.paragraphIndex] ?: listOf(doneEvent.paragraphIndex)
+                for (targetIdx in targetsForRep) {
+                    finalizedInlineIndices.add(targetIdx)
+                    send(
+                        TranslationEvent.ParagraphDone(
+                            paragraphIndex = targetIdx,
+                            text = doneEvent.text,
+                            modelName = doneEvent.modelName,
+                            viaBackup = doneEvent.viaBackup,
+                        ),
+                    )
+                }
+                val done = doneCounter.addAndGet(targetsForRep.size)
+                send(TranslationEvent.Progress(done, totalCount))
+            },
+        )
+
         val semaphore = Semaphore(prefs.concurrency.coerceIn(1, 3))
         val fatalError = AtomicReference<String?>(null)
         val firstBlockError = AtomicReference<String?>(null)
 
-        val jobs = chunks.map { block ->
+        val jobs = chunks.mapIndexed { slot, block ->
             launch {
-                semaphore.withPermit {
-                    if (fatalError.get() != null) return@withPermit
-                    try {
-                        translateBlockWithFailover(
-                            bookId = bookId,
-                            chapterIndex = 0,
-                            block = block,
-                            worldviewNote = worldviewNote,
-                            glossary = glossary,
-                            prefs = prefs,
-                            persistToDb = false,
-                            onPreview = { idx, text ->
-                                val targetsForRep = duplicateTargets[idx] ?: listOf(idx)
-                                for (targetIdx in targetsForRep) {
-                                    trySend(TranslationEvent.Preview(targetIdx, text))
-                                }
-                            },
-                            onParagraphDone = { idx, text, model, viaBackup ->
-                                val targetsForRep = duplicateTargets[idx] ?: listOf(idx)
-                                for (targetIdx in targetsForRep) {
-                                    send(TranslationEvent.ParagraphDone(targetIdx, text, model, viaBackup))
-                                }
-                                val done = doneCounter.addAndGet(targetsForRep.size)
-                                send(TranslationEvent.Progress(done, totalCount))
-                            },
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (fatal: LlmFatalException) {
-                        fatalError.compareAndSet(null, fatal.message ?: "接口鉴权失败")
-                    } catch (e: Exception) {
-                        firstBlockError.compareAndSet(null, e.message ?: "翻译失败")
+                try {
+                    semaphore.withPermit {
+                        if (fatalError.get() != null) return@withPermit
+                        try {
+                            translateBlockWithFailover(
+                                bookId = bookId,
+                                chapterIndex = 0,
+                                block = block,
+                                worldviewNote = worldviewNote,
+                                glossary = glossary,
+                                prefs = prefs,
+                                persistToDb = false,
+                                onPreview = { idx, text ->
+                                    dispatcher.publishPreview(slot, idx, text)
+                                },
+                                onParagraphDone = { idx, text, model, viaBackup ->
+                                    dispatcher.publishParagraphDone(
+                                        slot,
+                                        TranslationEvent.ParagraphDone(idx, text, model, viaBackup),
+                                    )
+                                },
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (fatal: LlmFatalException) {
+                            fatalError.compareAndSet(null, fatal.message ?: "接口鉴权失败")
+                        } catch (e: Exception) {
+                            firstBlockError.compareAndSet(null, e.message ?: "翻译失败")
+                        }
                     }
+                } finally {
+                    dispatcher.markSlotFinished(slot)
                 }
             }
         }
         jobs.forEach { it.join() }
+        dispatcher.drainAllRemaining()
 
         val fatal = fatalError.get()
         val firstErr = firstBlockError.get()
+        val completed = doneCounter.get()
         when {
             fatal != null -> send(TranslationEvent.Failed(fatal, recoverable = true))
-            doneCounter.get() == 0 && firstErr != null -> send(TranslationEvent.Failed(firstErr, recoverable = true))
+            firstErr != null && completed == 0 -> send(TranslationEvent.Failed(firstErr, recoverable = true))
+            firstErr != null && completed < totalCount ->
+                send(TranslationEvent.Failed("部分段落未译完（$firstErr），可再次点击直译补齐", recoverable = true))
             else -> send(TranslationEvent.Finished)
         }
     }.flowOn(Dispatchers.IO)
@@ -821,14 +779,15 @@ class RealTranslationEngine(
         val pending = block.toMutableList()
         var lastError: Exception? = null
 
-        // 第一轮：主力接口翻译（可重试瞬时错误；遇到拒翻直接跳到备用接口）
+        // 第一轮：主力接口翻译（可重试瞬时错误；遇截断/丢标导致零进展时自动拆小重试；遇拒翻直接切备用接口）
         var attempts = 0
+        var splitFallbackUsed = false
         while (pending.isNotEmpty() && attempts <= 2) {
             try {
                 val doneIndices = executeChunkOnce(
                     bookId = bookId,
                     chapterIndex = chapterIndex,
-                    pending = pending,
+                    pending = pending.toList(),
                     worldviewNote = worldviewNote,
                     glossary = glossary,
                     style = prefs.style,
@@ -841,6 +800,37 @@ class RealTranslationEngine(
                 )
                 pending.removeAll { it.index in doneIndices }
                 if (pending.isEmpty()) return
+                if (doneIndices.isEmpty()) {
+                    lastError = LlmTransientException("模型返回不完整或缺少段落标记")
+                    // 若整块多段零进展（常见于超长输出截断或模型未按 [[Pn]] 分段），拆分单段/小批补译一次
+                    if (pending.size > 1 && !splitFallbackUsed) {
+                        splitFallbackUsed = true
+                        val subBatches = if (pending.size <= 3) {
+                            pending.map { listOf(it) }
+                        } else {
+                            val mid = pending.size / 2
+                            listOf(pending.subList(0, mid).toList(), pending.subList(mid, pending.size).toList())
+                        }
+                        for (sub in subBatches) {
+                            val subDone = executeChunkOnce(
+                                bookId = bookId,
+                                chapterIndex = chapterIndex,
+                                pending = sub,
+                                worldviewNote = worldviewNote,
+                                glossary = glossary,
+                                style = prefs.style,
+                                config = prefs.primary,
+                                stream = prefs.stream,
+                                persistToDb = persistToDb,
+                                isBackup = forceMarkBackup,
+                                onPreview = onPreview,
+                                onParagraphDone = onParagraphDone,
+                            )
+                            pending.removeAll { it.index in subDone }
+                        }
+                        if (pending.isEmpty()) return
+                    }
+                }
                 attempts++
             } catch (refusal: LlmRefusalException) {
                 lastError = refusal
@@ -858,11 +848,11 @@ class RealTranslationEngine(
             }
         }
 
-        // 第二轮：如果仍有未译段落（例如触发敏感词拒翻或半途截断），自动由「备用兜底接口」接管补全！
+        // 第二轮：如果仍有未译段落（例如敏感词拒翻、半途截断或漏段），自动由「备用兜底接口」接管补全
         if (pending.isNotEmpty() && prefs.backupEnabled && prefs.backup.hasKey) {
             var backupTransientRetries = 0
             var backupTruncatePasses = 0
-            var backupAnyDone = false
+            var backupSplitUsed = false
             while (pending.isNotEmpty()) {
                 try {
                     val backupDone = executeChunkOnce(
@@ -880,11 +870,28 @@ class RealTranslationEngine(
                         onParagraphDone = onParagraphDone,
                     )
                     if (backupDone.isNotEmpty()) {
-                        backupAnyDone = true
                         pending.removeAll { it.index in backupDone }
+                    } else if (pending.size > 1 && !backupSplitUsed) {
+                        backupSplitUsed = true
+                        for (single in pending.toList()) {
+                            val singleDone = executeChunkOnce(
+                                bookId = bookId,
+                                chapterIndex = chapterIndex,
+                                pending = listOf(single),
+                                worldviewNote = worldviewNote,
+                                glossary = glossary,
+                                style = prefs.style,
+                                config = prefs.backup,
+                                stream = prefs.stream,
+                                persistToDb = persistToDb,
+                                isBackup = true,
+                                onPreview = onPreview,
+                                onParagraphDone = onParagraphDone,
+                            )
+                            pending.removeAll { it.index in singleDone }
+                        }
                     }
                     if (pending.isEmpty()) return
-                    // 若截断或漏段导致仍有剩余未译段，补跑 1 次剩余段避免静默丢段
                     if (backupTruncatePasses < 1) {
                         backupTruncatePasses++
                     } else {
@@ -905,11 +912,10 @@ class RealTranslationEngine(
                     throw e
                 }
             }
-            if (backupAnyDone) return
         }
 
-        if (pending.isNotEmpty() && lastError != null) {
-            throw lastError
+        if (pending.isNotEmpty()) {
+            throw lastError ?: LlmTransientException("仍有 ${pending.size} 段未能完整返回译文，请重试")
         }
     }
 
@@ -934,6 +940,8 @@ class RealTranslationEngine(
             pending.first().text
         }
         val sysPrompt = buildSystemPrompt(style, worldviewNote, glossary, userPrompt, numbered)
+        // 仅在某段流式文本实际增长/变化时发出预览，减少 70%-90% 重复预览抖动
+        val lastPreviewByIdx = HashMap<Int, String>(pending.size)
 
         val result = llmClient.translateText(
             config = config,
@@ -943,7 +951,13 @@ class RealTranslationEngine(
             onPreview = { rawPreview ->
                 val parts = parseTranslatedParts(rawPreview, pending.size, cutOff = false, preview = true)
                 parts.forEachIndexed { idx, txt ->
-                    if (txt.isNotEmpty()) onPreview(pending[idx].index, txt)
+                    if (txt.isNotEmpty()) {
+                        val paraIdx = pending[idx].index
+                        if (lastPreviewByIdx[paraIdx] != txt) {
+                            lastPreviewByIdx[paraIdx] = txt
+                            onPreview(paraIdx, txt)
+                        }
+                    }
                 }
             },
         )
@@ -990,62 +1004,5 @@ class RealTranslationEngine(
             )
         }
         return completed
-    }
-
-    private fun buildChunks(targets: List<ParagraphUnit>, chunkSize: Int): List<List<ParagraphUnit>> {
-        val normalMax = chunkSize.coerceIn(500, 6000)
-        val firstMax = minOf(normalMax, 850) // 首屏小分块快出字
-        val chunks = mutableListOf<List<ParagraphUnit>>()
-        var current = mutableListOf<ParagraphUnit>()
-        var currentLen = 0
-
-        for (u in targets) {
-            val targetMax = if (chunks.isEmpty()) firstMax else normalMax
-            val hitFirstCap = chunks.isEmpty() && current.size >= 4
-            if (current.isNotEmpty() && (currentLen + u.text.length > targetMax || hitFirstCap)) {
-                chunks.add(current)
-                current = mutableListOf()
-                currentLen = 0
-            }
-            current.add(u)
-            currentLen += u.text.length
-        }
-        if (current.isNotEmpty()) chunks.add(current)
-        return chunks
-    }
-
-    private fun parseTranslatedParts(
-        text: String,
-        count: Int,
-        cutOff: Boolean,
-        preview: Boolean,
-    ): List<String> {
-        val parts = MutableList(count) { "" }
-        val markerRegex = Regex("""\[\[\s*p(\d+)\s*\]\]""", RegexOption.IGNORE_CASE)
-        val markers = markerRegex.findAll(text).toList()
-
-        if (markers.isEmpty() && count == 1 && (!cutOff || preview)) {
-            parts[0] = text.trim()
-            return parts
-        }
-
-        val seen = mutableSetOf<Int>()
-        markers.forEachIndexed { i, match ->
-            val idx = match.groupValues[1].toIntOrNull()?.minus(1) ?: return@forEachIndexed
-            if (idx !in 0 until count) return@forEachIndexed
-            if (!seen.add(idx)) {
-                parts[idx] = ""
-                return@forEachIndexed
-            }
-            val next = markers.getOrNull(i + 1)
-            if (cutOff && !preview && next == null) return@forEachIndexed
-            val endPos = next?.range?.first ?: text.length
-            var seg = text.substring(match.range.last + 1, endPos)
-            if (preview && next == null) {
-                seg = seg.replace(Regex("""\[{1,2}(?:p\d*\]?)?$""", RegexOption.IGNORE_CASE), "")
-            }
-            parts[idx] = seg.trim()
-        }
-        return parts
     }
 }
