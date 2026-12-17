@@ -81,7 +81,7 @@ class TranslationEngineEndToEndTest {
                 AppSettings(
                     translation = TranslationPrefs(
                         primary = ApiConfig(
-                            name = "mock-primary",
+                            providerId = "custom",
                             baseUrl = baseUrl,
                             apiKey = "sk-local-test",
                             model = "mock-gpt",
@@ -141,13 +141,28 @@ class TranslationEngineEndToEndTest {
             original: String,
             oldTranslation: String?,
             newTranslation: String,
-        ) = RenamePreview(original, oldTranslation, newTranslation, 0, 0, emptyList())
+        ) = RenamePreview(
+            bookId = bookId,
+            original = original,
+            oldTranslation = oldTranslation.orEmpty(),
+            newTranslation = newTranslation,
+            matchedBlockCount = 0,
+            matchedChapterTitleCount = 0,
+            worldviewMatched = false,
+            skippedNonOriginalCount = 0,
+        )
         override suspend fun applySafeRenameAcrossBook(
             bookId: String,
             original: String,
             oldTranslation: String?,
             newTranslation: String,
-        ) = RenameApplyResult(0, 0, 0, false, null)
+        ) = RenameApplyResult(
+            undoId = null,
+            replacedBlocks = 0,
+            replacedTitles = 0,
+            worldviewUpdated = false,
+            skippedNonOriginalCount = 0,
+        )
         override suspend fun undoRenameAcrossBook(undoId: String): Int = 0
     }
 
